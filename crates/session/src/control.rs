@@ -427,12 +427,55 @@ impl ControlClient {
         password: &str,
         invite: Option<&str>,
     ) -> Result<Value> {
+        self.register_account_with_email_code(email, password, invite, None)
+            .await
+    }
+
+    pub async fn register_account_with_email_code(
+        &self,
+        email: &str,
+        password: &str,
+        invite: Option<&str>,
+        email_code: Option<&str>,
+    ) -> Result<Value> {
         let mut body = serde_json::json!({"email":email,"password":password});
         if let Some(code) = invite {
             body["invite_code"] = Value::String(code.to_owned());
         }
+        if let Some(code) = email_code {
+            body["email_code"] = Value::String(code.to_owned());
+        }
         self.request(Method::POST, "/auth/register", Some(body), false)
             .await
+    }
+
+    pub async fn registration_email_code(
+        &self,
+        email: &str,
+        invite: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = serde_json::json!({"email":email});
+        if let Some(code) = invite {
+            body["invite_code"] = Value::String(code.to_owned());
+        }
+        self.request(Method::POST, "/auth/register/email-code", Some(body), false)
+            .await
+    }
+
+    pub async fn registration_policy(&self) -> Result<Value> {
+        let instance = match self.instance().await {
+            Ok(instance) => instance,
+            Err(ControlError::Status { status: 404, .. }) => Value::Null,
+            Err(e) => return Err(e),
+        };
+        let mut policy = serde_json::json!({
+            "registration_email_verification": instance["registration_email_verification"].as_bool() == Some(true)
+        });
+        if let Some(mode @ ("closed" | "invite" | "open")) = instance["registration_mode"].as_str()
+        {
+            policy["registration_mode"] = Value::from(mode);
+        }
+        Ok(policy)
     }
 
     pub async fn change_password(&self, old: &str, new: &str) -> Result<Value> {
@@ -559,6 +602,62 @@ mod directory_tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn registration_policy_accepts_legacy_instances_and_surfaces_service_failures() {
+        for (status, body, expected) in [
+            ("200 OK", "{}", Some(false)),
+            ("404 Not Found", "not found", Some(false)),
+            (
+                "200 OK",
+                r#"{"registration_email_verification":false}"#,
+                Some(false),
+            ),
+            (
+                "200 OK",
+                r#"{"registration_email_verification":true}"#,
+                Some(true),
+            ),
+            ("503 Service Unavailable", "unavailable", None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let control =
+                ControlClient::new(format!("http://{}/v1", listener.local_addr().unwrap()));
+            let server = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(s);
+                let mut headers = String::new();
+                loop {
+                    let mut line = String::new();
+                    assert!(stream.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    headers.push_str(&line);
+                }
+                assert!(headers.starts_with("GET /v1/instance HTTP/1.1\r\n"));
+                assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            });
+            assert_eq!(
+                control
+                    .registration_policy()
+                    .await
+                    .ok()
+                    .and_then(|value| value["registration_email_verification"].as_bool()),
+                expected
+            );
+            server.await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn directory_follows_opaque_cursors_and_excludes_other_accounts() {

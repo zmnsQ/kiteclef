@@ -9,6 +9,10 @@ on:
         options:
           - windows-latest
           - windows-11-arm
+      version:
+        description: Windows 4-part package version (matches MSIX/Inno)
+        type: string
+        default: '0.2.0.2'
 permissions:
   contents: read
 jobs:
@@ -164,12 +168,14 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          .\deploy\windows\package.ps1 -Arch ${{ matrix.arch }} -Format All -Version 0.1.0.1 -OutputDir "$env:RUNNER_TEMP/kiteclef-output"
+          $ver = '${{ inputs.version }}'
+          if (-not $ver) { $ver = '0.2.0.2' }
+          .\deploy\windows\package.ps1 -Arch ${{ matrix.arch }} -Format All -Version $ver -OutputDir "$env:RUNNER_TEMP/kiteclef-output"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: Kiteclef-${{ matrix.label }}
-          path: ${{ runner.temp }}/kiteclef-output/Kiteclef-0.1.0.1-${{ matrix.arch }}.*
+          path: ${{ runner.temp }}/kiteclef-output/Kiteclef-*-${{ matrix.arch }}.*
           if-no-files-found: error
           compression-level: 0
 

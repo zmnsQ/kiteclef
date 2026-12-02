@@ -1,11 +1,16 @@
 :root {
   color-scheme: light;
-  --bg: #fbf7f2;
-  --paper: #fffdf9;
-  --ink: #292521;
-  --muted: #70675f;
-  --red: #a63a2d;
-  --line: #ded6cb;
+  --bg: #f7f8fa;
+  --paper: #ffffff;
+  --ink: #0f172a;
+  --muted: #475467;
+  --red: #d63f2a;
+  --red-ink: #c2351f;
+  --line: #e4e7ec;
+  --soft: #f2f4f7;
+  --tint: #fdefeb;
+  --ok: #067647;
+  --ok-soft: #ecfdf3;
   font-family:
     -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC",
     sans-serif;
@@ -68,11 +73,10 @@ summary:focus-visible {
   letter-spacing: 0.04em;
 }
 .mast small {
-  font:
-    500 16px/1.2 Georgia,
-    serif;
-  letter-spacing: 0.02em;
-  color: #6f5549;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--muted);
   margin-left: 3px;
 }
 .mast .site-link {
@@ -144,13 +148,14 @@ h2 {
   width: 100%;
   height: clamp(90px, 17vh, 150px);
   object-fit: cover;
+  object-position: 50% 18%;
   border-radius: 12px;
   margin: 0 0 16px;
 }
 label {
   display: block;
-  color: #574e45;
-  font-size: 14px;
+  color: var(--ink);
+  font-size: 13.5px;
   font-weight: 600;
   margin-top: 14px;
 }
@@ -158,13 +163,27 @@ input,
 textarea {
   width: 100%;
   background: var(--paper);
-  border: 1px solid #c9beb1;
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
   padding: 12px;
   color: var(--ink);
   margin-top: 6px;
   font-size: 16px;
   min-width: 0;
+}
+.code-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: stretch;
+  margin-top: 6px;
+}
+.code-row input {
+  margin: 0;
+  letter-spacing: .12em;
+}
+.code-row button {
+  font-variant-numeric: tabular-nums;
 }
 .link {
   color: var(--red);
@@ -214,8 +233,9 @@ details button {
   position: absolute;
   top: 12px;
   left: 12px;
-  background: #fffdf9;
-  color: #696157;
+  background: var(--paper);
+  color: var(--muted);
+  border: 1px solid var(--line);
   border-radius: 20px;
   font-size: 12px;
   font-weight: 650;
@@ -232,7 +252,9 @@ details button {
   background: currentColor;
 }
 .online {
-  color: #31694c;
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: #abefc6;
 }
 .deviceText {
   display: flex;
@@ -268,13 +290,13 @@ p {
   padding: 15px 45px 15px 16px;
   margin: 20px auto 0;
   max-width: 800px;
-  border-left: 3px solid var(--red);
-  background: #f1e8dd;
-  border-radius: 3px 10px 10px 3px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  border-radius: 14px;
 }
 #install p {
   font-size: 13px;
-  color: #685b50;
+  color: var(--muted);
   margin-top: 4px;
 }
 #dismiss {
@@ -285,19 +307,21 @@ p {
   background: transparent;
   font-size: 20px;
 }
-#notice {
-  color: #833d30;
+#notice,
+#registrationNotice {
+  color: var(--red-ink);
   margin-top: 12px;
   overflow-wrap: anywhere;
 }
-#notice:empty {
+#notice:empty,
+#registrationNotice:empty {
   display: none;
 }
 .screen {
   position: relative;
   aspect-ratio: 16/10;
-  background: #191817;
-  border-radius: 12px;
+  background: #0f172a;
+  border-radius: 14px;
   overflow: hidden;
   display: grid;
   place-items: center;
@@ -317,7 +341,7 @@ video {
   z-index: 1;
   pointer-events: none;
   color: white;
-  background: #302c29;
+  background: rgba(15, 23, 42, 0.72);
   padding: 7px 13px;
   border-radius: 6px;
   font-size: 14px;
@@ -422,3 +446,27 @@ video {
     font-size: 14px;
   }
 }
+.check-row { display: flex; align-items: center; gap: .6rem; }
+.check-row input { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--red); }
+.trust-row { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .65rem 0; }
+.trust-row small { display: block; }
+#mfaNotice:empty { display: none; }
+.account-tools { display: flex; gap: .45rem; }
+#accountSettings {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(26rem, 100%);
+  max-width: 100vw;
+  height: 100%;
+  max-height: 100%;
+  margin: 0;
+  padding: max(1.5rem, env(safe-area-inset-top)) 1.4rem max(1.5rem, env(safe-area-inset-bottom));
+  border: 0;
+  border-left: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+}
+#accountSettings::backdrop { background: rgb(31 28 24 / 28%); }
+#accountEmail { color: var(--muted); overflow-wrap: anywhere; margin: .4rem 0 2rem; }
+#trustedDevices { margin: .8rem 0 1.5rem; }
+#drawerLogout { margin-top: 1.2rem; }

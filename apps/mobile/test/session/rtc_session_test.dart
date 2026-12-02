@@ -447,6 +447,11 @@ void main() {
   test(
     'fully matched actual mobile capture rate wins; older peers receive lowest offered profile',
     () {
+      expect(viewerFormats.length, lessThanOrEqualTo(16));
+      expect(
+        viewerFormats.where((f) => f['width'] == 1920).map((f) => f['fps']),
+        containsAll([60, 90, 120, 144]),
+      );
       expect(mobileCaptureFormat(viewerFormats)['fps'], 8);
       final legacy = viewerFormats.where((v) => v['width'] != 1280).toList();
       expect(mobileCaptureFormat(legacy), containsPair('width', 320));

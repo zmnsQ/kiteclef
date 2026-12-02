@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.hardware.input.InputManager
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -66,6 +67,25 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
 
     private fun handle(engine: FlutterEngine, call: MethodCall, reply: MethodChannel.Result) {
         when (call.method) {
+            "installedUpdateInfo" -> {
+                @Suppress("DEPRECATION")
+                val version = packageManager.getPackageInfo(packageName, 0).versionName
+                reply.success(mapOf("version" to version, "abis" to Build.SUPPORTED_ABIS.toList()))
+            }
+            "openUpdateUrl" -> {
+                val raw = requireNotNull(call.argument<String>("url"))
+                val link = java.net.URI(raw)
+                require(raw.length <= 4096 && link.scheme.equals("https", ignoreCase = true) &&
+                    !link.host.isNullOrBlank() && link.rawUserInfo == null && !link.isOpaque)
+                val view = Intent(Intent.ACTION_VIEW, Uri.parse(link.toASCIIString()))
+                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                // Resolve a general web browser, even when a native app claims the release domain.
+                // Android uses the selector for resolution and delivers the original download URL.
+                view.selector = Intent(Intent.ACTION_VIEW, Uri.parse("https://browser.invalid/"))
+                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                startActivity(view)
+                reply.success(null)
+            }
             "readSecret", "writeSecret", "deleteSecret" -> {
                 val key = requireNotNull(call.argument<String>("key"))
                 require(key.isNotEmpty() && key.toByteArray().size <= 1024)

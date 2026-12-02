@@ -6,7 +6,12 @@ import FlutterMacOS
 enum HostPermissions {
   /// These preflight calls inspect this process's TCC identity without prompting.
   static func status() -> [String: Bool] {
-    ["screen": CGPreflightScreenCaptureAccess(), "input": AXIsProcessTrusted()]
+    [
+      "screen": CGPreflightScreenCaptureAccess(),
+      "input": AXIsProcessTrusted(),
+      // Read-only: authorizationStatus never shows a prompt.
+      "microphone": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+    ]
   }
 
   static func handle(_ call: FlutterMethodCall, reply: @escaping FlutterResult) {

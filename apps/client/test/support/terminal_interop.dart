@@ -54,7 +54,9 @@ Future<void> exerciseTerminal(
       for (var i = 0; i < 64; i++) {
         final chunk = await viewerEvent(
           'terminal.output',
-          (e) => e['term_id'] == id && (e['seq'] as int) >= expectedSeq,
+          // A detached terminal may still have queued live events. Replay must
+          // resume from the requested byte, even when those events arrive first.
+          (e) => e['term_id'] == id && e['seq'] == expectedSeq,
         );
         expect(chunk['truncated'], false);
         final decoded = base64Decode(chunk['data'] as String);

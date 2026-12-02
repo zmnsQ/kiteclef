@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../state/desk_controller.dart';
 import '../rpc/node_rpc_client.dart';
 import 'design.dart';
+import 'flat_art.dart';
 import 'login.dart';
 import 'devices.dart' show showPair;
 import 'file_browser.dart';
@@ -15,67 +16,67 @@ String _size(num n) {
   return '$n B';
 }
 
+Future<void> showFileBrowser(BuildContext context, DeskController d) async {
+  final sid = d.sid;
+  if (!d.ready || sid == null) return;
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => Dialog(
+      insetPadding: const EdgeInsets.all(18),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1060, maxHeight: 680),
+        child: Padding(
+          padding: const EdgeInsets.all(18),
+          child: Column(
+            children: [
+              Row(
+                children: [
+                  const Expanded(child: TitleText('双栏文件管理', size: 20)),
+                  IconButton(
+                    tooltip: '关闭文件管理',
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Expanded(
+                child: ListenableBuilder(
+                  listenable: d,
+                  builder: (_, _) {
+                    if (!d.ready ||
+                        d.sid != sid ||
+                        (!d.canReceive('file') && !d.canSend('file'))) {
+                      return const Center(child: Text('本次文件访问已结束'));
+                    }
+                    return FileBrowser(
+                      key: ValueKey(sid),
+                      maySend: d.canSend('file'),
+                      mayReceive: d.canReceive('file'),
+                      pickDirectory: () =>
+                          getDirectoryPath(confirmButtonText: '选择文件夹'),
+                      rpc: (method, [params = const {}]) {
+                        if (d.sid != sid || !d.ready) {
+                          throw const RpcFailure('FORBIDDEN', '文件访问已结束');
+                        }
+                        return d.active(method, params);
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 class TransfersPage extends StatelessWidget {
   const TransfersPage(this.d, {super.key});
   final DeskController d;
   static const finished = {'已完成', '已拒绝', '失败', '会话已结束'};
-  Future<void> _browse(BuildContext context) async {
-    final sid = d.sid;
-    if (!d.ready || sid == null) return;
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => Dialog(
-        insetPadding: const EdgeInsets.all(18),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 1060, maxHeight: 680),
-          child: Padding(
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    const Expanded(child: TitleText('双栏文件管理', size: 20)),
-                    IconButton(
-                      tooltip: '关闭文件管理',
-                      onPressed: () => Navigator.pop(ctx),
-                      icon: const Icon(Icons.close),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Expanded(
-                  child: ListenableBuilder(
-                    listenable: d,
-                    builder: (_, _) {
-                      if (!d.ready ||
-                          d.sid != sid ||
-                          (!d.canReceive('file') && !d.canSend('file'))) {
-                        return const Center(child: Text('本次文件访问已结束'));
-                      }
-                      return FileBrowser(
-                        key: ValueKey(sid),
-                        maySend: d.canSend('file'),
-                        mayReceive: d.canReceive('file'),
-                        pickDirectory: () =>
-                            getDirectoryPath(confirmButtonText: '选择文件夹'),
-                        rpc: (method, [params = const {}]) {
-                          if (d.sid != sid || !d.ready) {
-                            throw const RpcFailure('FORBIDDEN', '文件访问已结束');
-                          }
-                          return d.active(method, params);
-                        },
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
   Future<void> _send(BuildContext context) => action(context, () async {
     final session = d.sid;
     final file = await openFile();
@@ -200,7 +201,7 @@ class TransfersPage extends StatelessWidget {
             alignment: Alignment.centerLeft,
             child: OutlinedButton.icon(
               key: const Key('open-file-browser'),
-              onPressed: () => _browse(context),
+              onPressed: () => showFileBrowser(context, d),
               icon: const Icon(Icons.folder_copy_outlined),
               label: const Text('双栏文件管理'),
             ),
@@ -212,19 +213,9 @@ class TransfersPage extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(16, 22, 16, 32),
               child: Column(
                 children: [
-                  Image.asset(
-                    'assets/studio/transfer_empty.png',
-                    width: 204,
-                    height: 148,
-                    fit: BoxFit.contain,
-                    errorBuilder: (_, _, _) => const SizedBox(
-                      height: 148,
-                      child: Icon(
-                        Icons.drive_file_move_outline,
-                        size: 78,
-                        color: primary,
-                      ),
-                    ),
+                  const FlatIllustration(
+                    icon: Icons.drive_file_move_outline,
+                    size: 148,
                   ),
                   const SizedBox(height: 14),
                   const TitleText('还没有传输记录', size: 20),

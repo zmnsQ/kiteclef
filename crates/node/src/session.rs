@@ -5,7 +5,7 @@ use rd_media::{
     desktop::{self, Profile, SwitchCapture},
     format, Kind, Track,
 };
-use rd_rtc::{RtcConfig, RtcEngine, CTRL, FILE, MOTION};
+use rd_rtc::{sdp_supports_high_video, RtcConfig, RtcEngine, VideoLevels, CTRL, FILE, MOTION};
 use rd_session::{verify_three_way, GenerationGuard};
 use std::{collections::VecDeque, time::Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -52,7 +52,7 @@ pub(super) async fn probe(p: &Value, host: bool, source: &str, guest: bool) -> R
         vec![format()]
     } else {
         desktop::formats_for(if host {
-            cfg!(target_os = "macos") && source == "screen"
+            cfg!(any(windows, target_os = "macos")) && source == "screen"
         } else {
             rd_media::native_hevc()
         })
@@ -67,27 +67,15 @@ pub(super) async fn probe(p: &Value, host: bool, source: &str, guest: bool) -> R
         json!({"engines":[{"mode":"builtin.rtc","features":["video","audio","input","clipboard","file"],"available":true,"formats":formats},{"mode":"bridge.gamestream","features":[],"available":false,"reason":"CAPABILITY_UNAVAILABLE","formats":[]}],"gamestream_port_open":bridge.port_open,"gamestream_serverinfo":bridge.serverinfo,"authenticated_overlay":false,"selected":if p["preferred"]=="bridge.gamestream" && p["allow_fallback"]!=true {Value::Null}else{json!("builtin.rtc")}}),
     )
 }
-fn preset_profile(preset: &str, codec: &str) -> Profile {
-    let (width, height, fps, bitrate) = match preset {
-        "smooth" => (1920, 1080, 30, 8_000_000),
-        "qhd" => (2560, 1440, 60, 28_000_000),
-        "uhd" => (3840, 2160, 60, 45_000_000),
-        _ => (1920, 1080, 60, 18_000_000),
-    };
-    Profile {
-        width,
-        height,
-        fps,
-        bitrate,
-        codec: codec.to_owned(),
-    }
-}
 async fn initial_capture(formats: &[Value], preferred: &str) -> Result<desktop::CaptureSettings> {
     let mut last = anyhow!("CAPABILITY_UNAVAILABLE: no mutually supported screen format");
     for codec in ["hevc", "h264"] {
         let mut settings = desktop::CaptureSettings {
             display: None,
-            profile: preset_profile(preferred, codec),
+            profile: crate::profiles::preset(preferred, codec).unwrap_or_else(|_| Profile {
+                codec: codec.to_owned(),
+                ..Default::default()
+            }),
         };
         if formats.contains(&settings.profile.format()) && settings.fit().await.is_ok() {
             return Ok(settings);
@@ -257,11 +245,11 @@ impl Peer {
     )> {
         let scopes = self.opts.scopes.clone();
         let hevc = if self.opts.host {
-            cfg!(target_os = "macos") && self.opts.source == "screen"
+            cfg!(any(windows, target_os = "macos")) && self.opts.source == "screen"
         } else {
             rd_media::native_hevc()
         };
-        let supported = desktop::formats_for(hevc);
+        let supported = desktop::legacy_formats_for(hevc);
         let inv = if let Some(f) = invite {
             self.guard.accept(&f)?;
             until(&f["payload"], 60)?;
@@ -275,7 +263,7 @@ impl Peer {
             "CAPABILITY_UNAVAILABLE: unsupported engine"
         );
         let signed_formats = b["formats"].as_array().context("missing formats")?;
-        let available: Vec<_> = supported
+        let baseline: Vec<_> = supported
             .into_iter()
             .filter(|f| signed_formats.contains(f))
             .collect();
@@ -319,7 +307,8 @@ impl Peer {
             cfg.ice_servers.extend(self.opts.login.stun.iter().cloned());
             None
         };
-        let capture = if self.opts.host && self.opts.source == "screen" {
+        let mut preferred_name = String::from("hd");
+        let mut capture = if self.opts.host && self.opts.source == "screen" {
             let config = if self.opts.login.guest {
                 None
             } else {
@@ -336,7 +325,8 @@ impl Peer {
                 .and_then(|c| c.preferences.extra.get("desktop_settings"))
                 .and_then(|p| p["quality"].as_str())
                 .unwrap_or("hd");
-            Some(initial_capture(&available, preferred).await?)
+            preferred_name = preferred.to_owned();
+            Some(initial_capture(&baseline, preferred).await?)
         } else {
             None
         };
@@ -348,35 +338,54 @@ impl Peer {
         } else {
             vec![false]
         };
-        let pc = Arc::new(if self.opts.login.guest {
-            RtcEngine::with_base_channels(cfg, credentials, &codecs).await?
+        let ah = frame_hash(&accept)?;
+        let offer = if self.opts.host {
+            let f = self.expect("rtc.offer").await?;
+            ensure!(
+                f["payload"]["accept_hash"] == ah,
+                "offer transcript mismatch"
+            );
+            Some(f)
         } else {
-            RtcEngine::with_codecs(cfg, credentials, &codecs).await?
-        });
+            None
+        };
+        let levels = if let Some(f) = &offer {
+            let sdp = check_sdp(f)?;
+            if crate::profiles::announced(sdp) && sdp_supports_high_video(sdp, host_hevc) {
+                VideoLevels::High
+            } else {
+                VideoLevels::Legacy
+            }
+        } else {
+            VideoLevels::OfferBoth
+        };
+        let pc = Arc::new(
+            RtcEngine::with_video_levels(cfg, credentials, &codecs, self.opts.login.guest, levels)
+                .await?,
+        );
         let mut video = None;
         let mut audio = None;
-        let ah = frame_hash(&accept)?;
-        let (remote, answer_hash, local_sdp) = if self.opts.host {
+        let (remote, answer_hash, local_sdp) = if let Some(offer) = offer {
             video = Some(Track::attach_codec(&pc, Kind::Video, host_hevc).await?);
             if has_audio {
                 audio = Some(Track::attach(&pc, Kind::Audio).await?)
             }
-            let offer = self.expect("rtc.offer").await?;
-            ensure!(
-                offer["payload"]["accept_hash"] == ah,
-                "offer transcript mismatch"
-            );
             let s = check_sdp(&offer)?;
             let local = pc.trickle_sdp(Some(s)).await?.replacen(
                 "\r\nm=",
                 &format!("\r\na=x-rd-source:{}\r\nm=", self.opts.source),
                 1,
             );
+            let local = if matches!(levels, VideoLevels::High) {
+                crate::profiles::announce(&local)
+            } else {
+                local
+            };
             let answer=self.send("rtc.answer",json!({"offer_hash":frame_hash(&offer)?,"sdp":local,"fingerprint_sha256":sdp_fingerprint_sha256(&local)?})).await?;
             (offer, frame_hash(&answer)?, local)
         } else {
             pc.receive_media(has_audio).await?;
-            let local = pc.trickle_sdp(None).await?;
+            let local = crate::profiles::announce(&pc.trickle_sdp(None).await?);
             #[cfg(feature = "interop-tests")]
             let local = if fault("fingerprint") {
                 local
@@ -429,6 +438,12 @@ impl Peer {
             self.candidates(&pc, &local_sdp).await?;
         }
         let rem = check_sdp(&remote)?;
+        let extended = crate::profiles::announced(rem)
+            && crate::profiles::announced(&local_sdp)
+            && [false, true].into_iter().any(|hevc| {
+                sdp_supports_high_video(rem, hevc) && sdp_supports_high_video(&local_sdp, hevc)
+            });
+        let available = crate::profiles::catalog(&baseline, &desktop::formats_for(hevc), extended);
         let (mid, uf) = ice_fields(rem)?;
         loop {
             let f = if let Some(f) = self.backlog.pop_front() {
@@ -504,6 +519,28 @@ impl Peer {
         office.live_permissions = live_permissions && ready["payload"]["live_permissions"] == true;
 
         office.formats = available;
+        office.display.extended = extended;
+        office.display.windows_host = self.opts.host
+            && cfg!(windows)
+            && self.opts.source == "screen"
+            && !self.opts.login.guest;
+        if extended {
+            if let Some(current) = capture.as_mut() {
+                if let Ok(profile) =
+                    crate::profiles::preset(&preferred_name, &current.profile.codec)
+                {
+                    if profile != current.profile && office.formats.contains(&profile.format()) {
+                        let mut requested = desktop::CaptureSettings {
+                            display: current.display.clone(),
+                            profile,
+                        };
+                        if requested.fit().await.is_ok() {
+                            *current = requested;
+                        }
+                    }
+                }
+            }
+        }
         let initial_format;
         if self.opts.host {
             if self.opts.os_input && office.allowed("input") {
@@ -551,6 +588,26 @@ impl Peer {
         office
             .formats
             .retain(|f| f["codec"] == initial_format["codec"]);
+        if extended {
+            if self.opts.host {
+                Self::refresh_profiles(&mut office, self.opts.source == "screen").await;
+                office
+                    .send(&pc, "display.capabilities", office.display.snapshot())
+                    .await?;
+            } else {
+                let caps = office.read(&pc, "display.capabilities").await?;
+                office.accept_display(&caps["payload"])?;
+            }
+        } else {
+            office.display.profiles = ["smooth", "hd", "qhd", "uhd"]
+                .iter()
+                .filter_map(|name| {
+                    let p =
+                        crate::profiles::preset(name, initial_format["codec"].as_str()?).ok()?;
+                    office.formats.contains(&p.format()).then(|| json!(p))
+                })
+                .collect();
+        }
         let d = self.opts.login.control.get_device(self.opts.peer).await?;
         ensure!(
             !d.revoked && d.public_key == self.opts.public && d.key_version == self.opts.version,
@@ -573,7 +630,7 @@ impl Peer {
         }
         event(
             "session.ready",
-            json!({"sid":self.opts.sid,"role":if self.opts.host{"host"}else{"viewer"},"scopes":office.scopes,"permissions":office.permission_snapshot(),"extensions":office.extensions,"path":path,"remote_profiles":office.remote_profiles,"input_target":office.injection.as_ref().and_then(|i|i.input_target.as_ref()),"source":if self.opts.host{&self.opts.source}else{&self.opts.remote_source},"capture":if self.opts.host&&self.opts.source=="screen"{json!({"display_id":office.capture.display,"profile":office.capture.profile})}else{Value::Null}}),
+            json!({"sid":self.opts.sid,"role":if self.opts.host{"host"}else{"viewer"},"scopes":office.scopes,"permissions":office.permission_snapshot(),"extensions":office.extensions,"path":path,"remote_profiles":office.remote_profiles,"extended_profiles":office.display.extended,"profile_formats":office.display.profiles,"remote_virtual_display":office.display.windows_host,"virtual_display_authorized":office.display.authorized,"input_target":office.injection.as_ref().and_then(|i|i.input_target.as_ref()),"source":if self.opts.host{&self.opts.source}else{&self.opts.remote_source},"capture":if self.opts.host&&self.opts.source=="screen"{json!({"display_id":office.capture.display,"profile":office.capture.profile})}else{Value::Null}}),
         );
         Ok((pc, office, video, audio, deadline))
     }
@@ -584,6 +641,26 @@ impl Peer {
                 .await?;
         }
         self.send("ice.end", json!({"mid":mid,"ufrag":uf})).await
+    }
+    async fn refresh_profiles(office: &mut Office, screen: bool) {
+        let display = if screen {
+            desktop::query(&["--displays"]).await.ok().and_then(|d| {
+                d["displays"]
+                    .as_array()?
+                    .iter()
+                    .find(|d| d["display_id"].as_str() == office.capture.display.as_deref())
+                    .cloned()
+            })
+        } else {
+            None
+        };
+        office.display.profiles = if screen && display.is_none() {
+            Vec::new()
+        } else if screen {
+            crate::profiles::profiles(&office.formats, display.as_ref())
+        } else {
+            crate::profiles::profiles(&[format()], None)
+        };
     }
     async fn configure_capture(
         &self,
@@ -603,10 +680,17 @@ impl Peer {
             "CONFLICT: finish pending switch or disable privacy"
         );
         let mut next = office.capture.clone();
+        if let Some(id) = p.get("display_id") {
+            next.display = Some(id.as_str().context("invalid display_id")?.to_owned());
+        }
         if method == "display.select" {
-            next.display = Some(val(p, "display_id")?.into());
+            ensure!(p.get("display_id").is_some(), "missing display_id");
         } else {
-            next.profile = serde_json::from_value(p.clone())?;
+            let mut fields = p.clone();
+            if let Some(o) = fields.as_object_mut() {
+                o.remove("display_id");
+            }
+            next.profile = crate::profiles::request(&fields, &next.profile.codec)?;
         }
         next.fit().await?;
         let fmt = next.profile.format();
@@ -632,12 +716,189 @@ impl Peer {
             }
             return Err(e);
         }
+        let changed_display = office.capture.display != next.display;
         office.capture = next;
+        office.display.restore = None;
+        if method != "adaptive.bitrate" {
+            office.bitrate.reset(office.capture.profile.bitrate);
+        }
+        if changed_display {
+            Self::refresh_profiles(office, true).await;
+            office.publish_display(pc).await?;
+        }
         let result = json!({"display_id":office.capture.display,"profile":office.capture.profile});
         event(
             "capture.changed",
             json!({"sid":self.opts.sid,"generation":1,"settings":result}),
         );
+        Ok(result)
+    }
+    async fn release_display(
+        &self,
+        office: &mut Office,
+        pc: &RtcEngine,
+        switch: &mpsc::Sender<SwitchCapture>,
+    ) -> Result<Value> {
+        let lease = office.display.lease.take().context("no leased display")?;
+        let id = lease.id.clone();
+        let previous = lease
+            .previous
+            .clone()
+            .filter(|_| office.capture.display.as_deref() == Some(&id));
+        lease.release().await?;
+        let mut result = json!({"display_id":id,"state":"removed","selected":false});
+        if let Some(previous) = previous {
+            let mut settings = json!(previous.profile);
+            settings["display_id"] = json!(previous.display);
+            if let Err(err) = self
+                .configure_capture(office, pc, switch, "media.profile.set", &settings)
+                .await
+            {
+                result["selection_error"] = json!(err.to_string());
+                office.display.restore = Some((settings, Instant::now()));
+                Self::refresh_profiles(office, true).await;
+                office.publish_display(pc).await?;
+            }
+        }
+        Ok(result)
+    }
+    async fn virtual_display(
+        &self,
+        office: &mut Office,
+        pc: &RtcEngine,
+        switch: &mpsc::Sender<SwitchCapture>,
+        method: &str,
+        p: &Value,
+        remote: bool,
+    ) -> Result<Value> {
+        use crate::virtual_display::{self, Mode};
+        if self.opts.host && !remote && method == "virtual_display.list" && !cfg!(windows) {
+            return crate::platform_inventory(method).await;
+        }
+        ensure!(
+            self.opts.host && office.display.windows_host,
+            "CAPABILITY_UNAVAILABLE: authenticated Windows screen Host required"
+        );
+        if method == "virtual_display.allow" {
+            ensure!(!remote, "FORBIDDEN: local Host only");
+            let enabled = p["enabled"]
+                .as_bool()
+                .context("INVALID_MESSAGE: expected enabled")?;
+            ensure!(
+                !enabled || (office.display.extended && office.allowed("input")),
+                "FORBIDDEN: input grant required"
+            );
+            office.display.authorized = enabled;
+            office.publish_display(pc).await?;
+            if !enabled
+                && office
+                    .display
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.viewer_created)
+            {
+                self.release_display(office, pc, switch).await?;
+            }
+            return Ok(office.display_snapshot());
+        }
+        if method == "virtual_display.list" {
+            let mut list = desktop::query(&["--virtual-list"]).await?;
+            list["leased_display_id"] = json!(office.display.lease.as_ref().map(|l| &l.id));
+            return Ok(list);
+        }
+        ensure!(
+            !remote
+                || (office.display.extended
+                    && office.display.authorized
+                    && office.allowed("input")),
+            "FORBIDDEN: remote display changes not authorized"
+        );
+        ensure!(
+            office.can_switch(),
+            "CONFLICT: finish pending switch or disable privacy"
+        );
+        let mode = Mode::read(p)?;
+        let boolean = |key: &str, default: bool| {
+            p.get(key).map_or(Ok(default), |v| {
+                v.as_bool().context("INVALID_MESSAGE: expected a boolean")
+            })
+        };
+        if method == "virtual_display.remove" {
+            if let Some(lease) = office.display.lease.as_ref() {
+                ensure!(
+                    p.get("display_id")
+                        .map_or(!remote, |id| id.as_str() == Some(&lease.id)),
+                    "FORBIDDEN: expected this session's leased display ID"
+                );
+                return self.release_display(office, pc, switch).await;
+            }
+            ensure!(
+                !remote && p.get("display_id").is_none(),
+                "FORBIDDEN: no matching temporary display in this session"
+            );
+            return virtual_display::persistent(false, mode).await;
+        }
+        ensure!(
+            method == "virtual_display.create",
+            "unsupported VDD operation"
+        );
+        ensure!(
+            office.display.lease.is_none(),
+            "CONFLICT: session already holds a temporary display"
+        );
+        let temporary = boolean("auto_remove_on_disconnect", true)?;
+        let select = boolean("select", false)?;
+        ensure!(
+            temporary || !remote,
+            "FORBIDDEN: persistent create requires local Host"
+        );
+        let profile = select
+            .then(|| crate::profiles::for_monitor(&office.formats, mode))
+            .transpose()?;
+        if !temporary {
+            // Persistence is an explicit local action independent of the media switch.
+            let mut result = virtual_display::persistent(true, mode).await?;
+            result["auto_remove_on_disconnect"] = json!(false);
+            result["selected"] = json!(false);
+            if let Some(mut p) = profile {
+                p["display_id"] = result["display_id"].clone();
+                match self
+                    .configure_capture(office, pc, switch, "media.profile.set", &p)
+                    .await
+                {
+                    Ok(confirmed) => {
+                        result["selected"] = json!(true);
+                        result["profile"] = confirmed["profile"].clone();
+                    }
+                    Err(e) => result["selection_error"] = json!(e.to_string()),
+                }
+            }
+            return Ok(result);
+        }
+        let previous = office.capture.clone();
+        let (mut lease, mut result) =
+            virtual_display::Lease::create(&desktop::helper()?, mode).await?;
+        lease.previous = Some(previous);
+        lease.viewer_created = remote;
+        if let Some(mut settings) = profile {
+            settings["display_id"] = json!(lease.id);
+            match self
+                .configure_capture(office, pc, switch, "media.profile.set", &settings)
+                .await
+            {
+                Ok(confirmed) => result["profile"] = confirmed["profile"].clone(),
+                Err(err) => {
+                    lease
+                        .release()
+                        .await
+                        .context("VDD rollback after capture switch failure")?;
+                    return Err(err);
+                }
+            }
+        }
+        result["auto_remove_on_disconnect"] = json!(true);
+        result["selected"] = json!(select);
+        office.display.lease = Some(lease);
         Ok(result)
     }
     async fn live(
@@ -693,6 +954,7 @@ impl Peer {
         let mut stats = json!({"sid":self.opts.sid,"generation":1});
         let mut report = tokio::time::interval(Duration::from_secs(1));
         let mut last_profile_change = None;
+        office.bitrate.reset(office.capture.profile.bitrate);
         let (path_tx, mut paths) = tokio::sync::watch::channel(String::new());
         if !self.opts.host {
             let control = self.opts.login.control.clone();
@@ -741,7 +1003,17 @@ impl Peer {
                 Some(done)=tasks.join_next() => {done??;bail!("media stream ended")}
                 Some(req)=commands.recv() => {
                     if crate::features::family(&req.method).is_some() { features.dispatch(req); continue; }
+                    if req.method.starts_with("virtual_display.") && req.params["target"]=="host" && !self.opts.host {
+                        office.submit_display(&pc,req).await;continue;
+                    }
                     let result=match req.method.as_str() {
+                        m if m.starts_with("virtual_display.")=>{
+                            if req.params.get("target").is_some_and(|v|!matches!(v.as_str(),Some("host"|"local"))) {
+                                Err(anyhow!("INVALID_MESSAGE: invalid display target"))
+                            } else {
+                                self.virtual_display(&mut office,&pc,&switch,m,&req.params,false).await
+                            }
+                        }
                         "display.select"|"media.profile.set"=>self.configure_capture(&mut office,&pc,&switch,&req.method,&req.params).await,
                         "stats" => {
                             stats["path"]=pc.path().await.unwrap_or(Value::Null);
@@ -761,16 +1033,7 @@ impl Peer {
                 }
                 raw=pc.recv_text(CTRL,Duration::from_secs(3600)) => {
                     office.control(&pc,&raw?,CTRL).await?;
-                    if let Some(preset)=office.requested_profile.take() {
-                        let can_change=last_profile_change.is_none_or(|at:Instant|at.elapsed()>=Duration::from_secs(2));
-                        let mut applied = false;
-                        if self.opts.source == "screen" && can_change {
-                            last_profile_change=Some(Instant::now());
-                            let profile=serde_json::to_value(preset_profile(&preset,&office.capture.profile.codec))?;
-                            applied=self.configure_capture(&mut office,&pc,&switch,"media.profile.set",&profile).await.is_ok();
-                        }
-                        office.send(&pc,"media.profile.result",json!({"preset":preset,"applied":applied})).await?;
-                    }
+
                 }
                 raw=pc.recv_text(MOTION,Duration::from_secs(3600)) => office.motion(&raw?).await?,
                 msg=pc.file_message() => {
@@ -779,6 +1042,7 @@ impl Peer {
                     else {office.chunk(&pc,&raw).await?;}
                 }
                 _=report.tick() => {
+                    office.display.expire();
                     stats["path"]=pc.path().await.unwrap_or(Value::Null);
                     let now = Instant::now();
                     stats["hud"] = office.telemetry.hud(&stats["path"],now);
@@ -798,6 +1062,22 @@ impl Peer {
                     event("media.stats",hud);
                     event("session.stats",stats.clone());
                     // Start the next interval after sending. A delayed tick cannot cause a burst.
+                    if office.can_switch() && office.display.restore.as_ref().is_some_and(|(_,at)| at.elapsed()>=Duration::from_secs(5)) {
+                        // Retry only the original selected monitor if it reconnects after topology rollback.
+                        let (settings,_) = office.display.restore.take().expect("checked pending restore");
+                        if self.configure_capture(&mut office,&pc,&switch,"media.profile.set",&settings).await.is_err() {
+                            office.display.restore=Some((settings,Instant::now()));
+                        }
+                    }
+                    if self.opts.host && self.opts.source == "screen" && office.can_switch() {
+                        if let Some(rate) = office.bitrate.sample(&stats["path"], &office.capture.profile, now) {
+                            let mut adjusted = office.capture.profile.clone();
+                            adjusted.bitrate = rate;
+                            if let Err(e) = self.configure_capture(&mut office, &pc, &switch, "adaptive.bitrate", &json!(adjusted)).await {
+                                event("capture.adjustment_failed",json!({"sid":self.opts.sid,"generation":1,"bitrate":rate,"reason":e.to_string()}));
+                            }
+                        }
+                    }
                     report.reset();
                 }
                 Some(mut m)=media.recv() => {
@@ -820,6 +1100,69 @@ impl Peer {
                     else if k!="pcm" {stats[&k]=m.clone();}
                     if !k.starts_with("sent.") {event(&format!("media.{k}"),m);}
                 }
+            }
+            if self.opts.host && office.display.authorized && !office.allowed("input") {
+                office.display.authorized = false;
+                office.publish_display(&pc).await?;
+                if office
+                    .display
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.viewer_created)
+                {
+                    if let Err(e) = self.release_display(&mut office, &pc, &switch).await {
+                        event(
+                            "virtual_display.recovery_failed",
+                            json!({"sid":self.opts.sid,"generation":1,"reason":e.to_string()}),
+                        );
+                    }
+                }
+            }
+            if let Some(body) = office.requested_profile.take() {
+                let can_change = last_profile_change
+                    .is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(2));
+                let result = async {
+                    ensure!(can_change, "CONFLICT: profile change in progress");
+                    let profile = crate::profiles::request(&body, &office.capture.profile.codec)?;
+                    ensure!(
+                        office.formats.contains(&profile.format()),
+                        "CAPABILITY_UNAVAILABLE: unnegotiated profile"
+                    );
+                    last_profile_change = Some(Instant::now());
+                    self.configure_capture(
+                        &mut office,
+                        &pc,
+                        &switch,
+                        "media.profile.set",
+                        &serde_json::to_value(&profile)?,
+                    )
+                    .await?;
+                    Ok::<_, anyhow::Error>(profile)
+                }
+                .await;
+                let mut reply = json!({"preset":body["preset"],"applied":result.is_ok()});
+                let method = if office.display.extended {
+                    match result {
+                        Ok(profile) => reply["profile"] = json!(profile),
+                        Err(e) => reply["reason"] = json!(e.to_string()),
+                    }
+                    "display.profile.result"
+                } else {
+                    "media.profile.result"
+                };
+                office.send(&pc, method, reply).await?;
+            }
+            if let Some((id, method, p)) = office.display.incoming.take() {
+                office.display_operation = true;
+                let result = self
+                    .virtual_display(&mut office, &pc, &switch, &method, &p, true)
+                    .await;
+                office.display_operation = false;
+                let reply = match result {
+                    Ok(v) => json!({"request_id":id,"result":v}),
+                    Err(e) => json!({"request_id":id,"error":e.to_string()}),
+                };
+                office.send(&pc, "display.vdd.result", reply).await?;
             }
         }
     }

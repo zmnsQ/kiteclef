@@ -10,6 +10,10 @@ class LoginFixture extends Account {
   @override
   Future<void> restore() async {}
   @override
+  Future<Json> registrationInstance(String endpoint) async => {
+    'registration_mode': 'open',
+  };
+  @override
   Future<void> login({
     required String endpoint,
     required String user,
@@ -17,6 +21,7 @@ class LoginFixture extends Account {
     required String deviceName,
     bool register = false,
     String? inviteCode,
+    String? emailCode,
   }) async {
     email = user;
     server = endpoint;

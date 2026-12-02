@@ -83,7 +83,7 @@ func TestVectors(t *testing.T) {
 			}
 		}
 	}
-	if len(w.Operations) != 25 {
+	if len(w.Operations) != 31 {
 		t.Fatal("REST route count", len(w.Operations))
 	}
 }
@@ -160,9 +160,9 @@ func (l *lab) raw(method, path, access string, b []byte, key string, want int) M
 			if op.Pattern != pattern {
 				continue
 			}
-			if op.Output != "" {
-				if err := l.s.wire.Schemas[op.Output].Validate(o); err != nil {
-					l.t.Fatalf("invalid %s response: %v", op.Output, err)
+			if model := op.Outputs[want]; model != "" {
+				if err := l.s.wire.Schemas[model].Validate(o); err != nil {
+					l.t.Fatalf("invalid %s response: %v", model, err)
 				}
 			} else if len(data) != 0 {
 				l.t.Fatal("unexpected response body")

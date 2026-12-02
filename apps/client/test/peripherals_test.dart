@@ -7,7 +7,7 @@ import 'package:remote_desktop/state/desk_controller.dart';
 import 'package:remote_desktop/ui/design.dart';
 import 'package:remote_desktop/ui/peripherals.dart';
 
-const offerId = '1a2cc269-e685-428d-8ca0-dfa4c90f1e1f';
+const token = '1a2cc269-e685-428d-8ca0-dfa4c90f1e1f';
 Obj device(String name, {String? bus, String? offer}) => {
   'name': name,
   'bus_id': bus,
@@ -103,7 +103,7 @@ void main() {
         local: [device('本机采集卡')],
         remote: [
           device('对端 IOKit 相机'),
-          device('已共享的对端手柄', bus: '3-1', offer: offerId),
+          device('已共享的对端手柄', bus: '3-1', offer: token),
         ],
         drivers: false,
       );
@@ -159,14 +159,14 @@ void main() {
       expect(d.calls.where((v) => v.method == 'usb.unmount').single.params, {
         'bus_id': '1-2',
       });
-      data['remote'] = [device('测试读取器', bus: '1-2', offer: offerId)];
+      data['remote'] = [device('测试读取器', bus: '1-2', offer: token)];
       await t.pump(const Duration(seconds: 2));
       await t.pumpAndSettle();
       await t.tap(find.text('挂载到本机'));
       await t.pumpAndSettle();
       expect(d.calls.where((v) => v.method == 'usb.mount').last.params, {
         'bus_id': '1-2',
-        'expected_offer': offerId,
+        'expected_offer': token,
       });
       expect(find.text('已挂载'), findsOneWidget);
       await t.tap(find.text('安全卸载'));
@@ -184,7 +184,7 @@ void main() {
       final d = _UsbController();
       d.sessions['first'] = inventory(
         local: [],
-        remote: [device('旧的对端设备', bus: '1-2', offer: offerId)],
+        remote: [device('旧的对端设备', bus: '1-2', offer: token)],
         drivers: true,
       );
       d.sessions['second'] = inventory(

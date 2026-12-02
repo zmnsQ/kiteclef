@@ -52,7 +52,7 @@ func (s *Server) installWeb() {
 				http.NotFound(w, r)
 				return
 			}
-			types := map[string]string{".html": "text/html; charset=utf-8", ".webmanifest": "application/manifest+json", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg"}
+			types := map[string]string{".html": "text/html; charset=utf-8", ".webmanifest": "application/manifest+json", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml"}
 			mime := types[path.Ext(name)]
 			if mime == "" {
 				mime = "text/plain; charset=utf-8"
@@ -103,5 +103,5 @@ func (s *Server) webSocket(w http.ResponseWriter, r *http.Request) {
 		s.sendHTTP(w, fail("UNAUTHENTICATED"))
 		return
 	}
-	s.authorizedSocket(w, r, t)
+	s.authorizedSocket(w, r, t, webViewer)
 }

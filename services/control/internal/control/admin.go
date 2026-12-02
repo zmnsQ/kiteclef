@@ -1,176 +1,251 @@
 package control
 
 import (
-	"crypto/subtle"
-	_ "embed"
-	"fmt"
+	"crypto/hmac"
+	"embed"
 	"html/template"
-	"net"
 	"net/http"
-	"net/url"
-	"sort"
-	"strconv"
-	"time"
+	"strings"
 )
 
-//go:embed admin.html
-var adminHTML string
-var dashboard = template.Must(template.New("admin").Parse(adminHTML))
+//go:embed admin.html admin_login.html admin_setup.html
+var adminFiles embed.FS
+
+//go:embed admin.css
+var adminCSS string
+
+//go:embed admin.js
+var adminJS string
+var adminTemplates = template.Must(template.New("").ParseFS(adminFiles, "*.html"))
 
 type adminAudit struct {
 	Account string
+	Actor   string `json:",omitempty"`
 	auditEvent
 }
-type adminAccount struct {
-	ID, Email   string
-	Used, Quota int
-}
-type adminOverview struct {
-	CSRF, Period, Registration, Flash, NewCode, Next string
-	P2P, Relay, Unreported, Online                   int
-	DirectPercent, RelayPercent                      string
-	Nodes                                            []M
-	Devices                                          []device
-	Accounts                                         []adminAccount
-	Audit                                            []adminAudit
+
+var adminRoutes = map[string]struct{ section, success string }{
+	"/admin/security/password":        {"security", "管理员密码已更新，其他浏览器已退出。"},
+	"/admin/security/recovery":        {"security", "请保存新的应急恢复码，之前的恢复码已失效。"},
+	"/admin/security/passkeys/rename": {"security", "通行证名称已更新。"},
+	"/admin/security/passkeys/remove": {"security", "通行证已移除。"},
+	"/admin/quota":                    {"accounts", "月度中转配额已更新。"},
+	"/admin/accounts/create":          {"accounts", "账号已创建。"},
+	"/admin/accounts/status":          {"accounts", "账号状态已更新。"},
+	"/admin/accounts/password":        {"accounts", "密码已重置，原登录会话已撤销。"},
+	"/admin/accounts/revoke-sessions": {"accounts", "账号已从所有设备下线。"},
+	"/admin/devices/disconnect":       {"devices", "设备已断开。"},
+	"/admin/devices/revoke":           {"devices", "设备已吊销。"},
+	"/admin/sessions/terminate":       {"devices", "远控会话已终止。"},
+	"/admin/settings/registration":    {"registration", "注册策略已生效。"},
+	"/admin/invites":                  {"registration", "请复制本次邀请码，离开本页后仅显示前缀。"},
+	"/admin/invites/revoke":           {"registration", "邀请码已作废。"},
 }
 
 func (s *Server) installAdmin() {
+	s.installAdminSecurity()
 	s.mux.HandleFunc("GET /admin", s.admin)
-	s.mux.HandleFunc("POST /admin/quota", s.admin)
-	s.mux.HandleFunc("POST /admin/invites", s.admin)
+	s.mux.HandleFunc("GET /admin/login", s.adminLogin)
+	s.mux.HandleFunc("POST /admin/login", s.adminLogin)
+	s.mux.HandleFunc("POST /admin/logout", s.admin)
+	s.mux.HandleFunc("GET /admin/style.css", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write([]byte(adminCSS))
+	})
+	for path := range adminRoutes {
+		s.mux.HandleFunc("POST "+path, s.admin)
+	}
 }
+
+func wantsAdminHTML(r *http.Request) bool {
+	for _, item := range strings.Split(strings.ToLower(r.Header.Get("Accept")), ",") {
+		media, _, _ := strings.Cut(item, ";")
+		if strings.TrimSpace(media) == "text/html" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) denyAdmin(w http.ResponseWriter, r *http.Request, status int) {
+	if status == 429 {
+		w.Header().Set("Retry-After", "600")
+		s.loginPage(w, status, "尝试次数过多，请在十分钟后重试。")
+		return
+	}
+	if wantsAdminHTML(r) {
+		s.loginPage(w, 401, "")
+		return
+	}
+	w.Header().Set("WWW-Authenticate", `Basic realm="Remote Desktop Admin", charset="UTF-8"`)
+	http.Error(w, "需要管理员凭据", 401)
+}
+
 func (s *Server) admin(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	if s.cfg.AdminToken == "" {
+	s.adminHeaders(w)
+	session := cookieValue(r, "rd_admin_session")
+	name, password, basic := r.BasicAuth()
+	status := http.StatusUnauthorized
+	var profile adminProfile
+	next := ""
+	if err := s.transaction(r.Context(), func(u *unit) {
+		profile = readProfile(u)
+		if !profile.Initialized && s.cfg.AdminToken == "" {
+			status = 404
+			return
+		}
+		if flow, ok := s.readFlow(u, r, profile); ok {
+			next = flow.page()
+			return
+		}
+		if profile.Initialized && s.activeAdminSession(u, session) {
+			status = 200
+			basic = false
+			return
+		}
+		legacy := (r.URL.Path == "/admin" && r.URL.Query().Get("section") == "") || r.URL.Path == "/admin/quota" || r.URL.Path == "/admin/invites"
+		if basic && legacy && !profile.Initialized && !wantsAdminHTML(r) {
+			status = s.adminCredential(u, s.requestSource(r), name, password)
+		}
+	}); err != nil {
+		http.Error(w, "存储暂不可用", 503)
+		return
+	}
+	if next != "" {
+		http.Redirect(w, r, next, 303)
+		return
+	}
+	if status == 404 {
 		http.NotFound(w, r)
 		return
 	}
-	name, pass, ok := r.BasicAuth()
-	if !ok || name != "admin" || subtle.ConstantTimeCompare([]byte(keyHash(pass)), []byte(keyHash(s.cfg.AdminToken))) != 1 {
-		w.Header().Set("WWW-Authenticate", `Basic realm="Remote Desktop Admin", charset="UTF-8"`)
-		http.Error(w, "需要管理员凭据", 401)
+	if status != 200 {
+		s.denyAdmin(w, r, status)
 		return
 	}
-	cookie, err := r.Cookie("rd_admin_csrf")
-	csrf := ""
-	if err == nil && len(cookie.Value) == 43 && !containsInvalidToken(cookie.Value) {
-		csrf = cookie.Value
+	csrf := cookieValue(r, "rd_admin_csrf")
+	if containsInvalidToken(csrf) {
+		csrf = ""
 	}
-	if r.Method == "POST" {
-		r.Body = http.MaxBytesReader(w, r.Body, 8192)
-		if r.ParseForm() != nil || csrf == "" || subtle.ConstantTimeCompare([]byte(s.mac("admin-csrf:"+csrf)), []byte(r.PostForm.Get("csrf"))) != 1 {
-			http.Error(w, "操作校验失败，请刷新页面", 403)
-			return
-		}
-		if origin := r.Header.Get("Origin"); origin != "" {
-			u, e := url.Parse(origin)
-			if e != nil || u.Host != r.Host {
-				http.Error(w, "来源不匹配", 403)
-				return
-			}
-		}
-	} else if csrf == "" {
+	if r.Method != http.MethodPost && csrf == "" {
 		csrf = token()
-		// Caddy terminates TLS in production; it overwrites the scheme header.
-		remote, _, _ := net.SplitHostPort(r.RemoteAddr)
-		proxy := fromTunnelSocket(r) || s.cfg.TrustedProxy != "" && remote == s.cfg.TrustedProxy
-		secure := r.TLS != nil || proxy && r.Header.Get("X-Forwarded-Proto") == "https"
-		http.SetCookie(w, &http.Cookie{Name: "rd_admin_csrf", Value: csrf, Path: "/admin", SameSite: http.SameSiteStrictMode, HttpOnly: true, Secure: secure, MaxAge: 3600})
+		s.adminCookie(w, r, "rd_admin_csrf", csrf, int(adminSessionTTL.Seconds()))
 	}
+	binding := "basic"
+	if !basic {
+		binding = keyHash(session)
+	}
+	v := adminOverview{Section: r.URL.Query().Get("section"), CSRF: s.mac("admin-csrf:" + binding + ":" + csrf)}
 	cursor := r.URL.Query().Get("cursor")
 	if cursor != "" && !validID(cursor) {
 		http.Error(w, "账号分页游标无效", 400)
 		return
 	}
-	v := adminOverview{CSRF: s.mac("admin-csrf:" + csrf)}
-	var bad bool
-	e := s.transaction(r.Context(), func(u *unit) {
-		if r.Method == "POST" {
-			switch r.URL.Path {
-			case "/admin/quota":
-				owner := r.PostForm.Get("account_id")
-				n, err := strconv.Atoi(r.PostForm.Get("limit"))
-				var email string
-				if !validID(owner) || err != nil || n < 0 || n > 100000000 || !u.get("account_index", owner, &email) {
-					bad = true
+	action := adminRoutes[r.URL.Path]
+	post := r.Method == http.MethodPost
+	var salt, digest []byte
+	if post {
+		if !s.readAdminForm(w, r) {
+			return
+		}
+		if csrf == "" || !hmac.Equal([]byte(r.PostForm.Get("csrf")), []byte(v.CSRF)) {
+			http.Error(w, "操作校验失败，请刷新页面。", 403)
+			return
+		}
+		v.Section = action.section
+		if r.URL.Path == "/admin/accounts/create" || r.URL.Path == "/admin/accounts/password" {
+			pass := r.PostForm.Get("password")
+			if s.wire.Schemas["PasswordChange"].Validate(M{"old_password": "_", "new_password": pass}) != nil {
+				v.Error = "密码须为 12 至 256 个字符。"
+			} else {
+				select {
+				case s.passwordSlots <- struct{}{}:
+					salt = random(16)
+					digest = derive(pass, salt)
+					<-s.passwordSlots
+				default:
+					http.Error(w, "正在处理其他密码请求，请稍后重试。", 429)
 					return
 				}
-				u.put("quota", owner, n, 0)
-				s.audit(u, owner, "quota.update", "", "")
-				v.Flash = "配额已更新"
-			case "/admin/invites":
-				if s.cfg.RegistrationMode != "invite" {
-					bad = true
+			}
+		}
+	}
+	logout := post && r.URL.Path == "/admin/logout"
+	redirect := false
+	err := s.transaction(r.Context(), func(u *unit) {
+		profile = readProfile(u)
+		if basic && profile.Initialized {
+			status = 401
+			return
+		}
+		if !basic && !s.activeAdminSession(u, session) {
+			status = 401
+			return
+		}
+		u.adminActor = profile.Username
+		if basic {
+			u.adminActor = "admin"
+		}
+		if logout {
+			if session != "" {
+				u.del("admin_session", keyHash(session))
+			}
+			s.audit(u, "admin", "admin.logout", "", "")
+			return
+		}
+		if post && v.Error == "" {
+			v.Error = s.adminWrite(u, r, salt, digest, &v)
+			if v.Error == "" {
+				v.Flash = action.success
+				if v.NewCode == "" && len(v.RecoveryCodes) == 0 {
+					redirect = true
 					return
 				}
-				v.NewCode = token()
-				until := after(u.now, 24*time.Hour)
-				u.put("register_invite", s.mac("registration:"+v.NewCode), invitation{Until: until}, until)
-				s.audit(u, "admin", "invite.create", "", "")
 			}
 		}
-		v.Period = period(u.now)
-		v.Registration = s.cfg.RegistrationMode
-		v.Nodes = s.regions(u.now)
-		v.P2P = usage(u, "global_sessions", "p2p")
-		v.Relay = usage(u, "global_sessions", "relay")
-		v.DirectPercent, v.RelayPercent = "—", "—"
-		if total := v.P2P + v.Relay; total > 0 {
-			v.DirectPercent = fmt.Sprintf("%.1f%%", 100*float64(v.P2P)/float64(total))
-			v.RelayPercent = fmt.Sprintf("%.1f%%", 100*float64(v.Relay)/float64(total))
+		if post && len(v.RecoveryCodes) > 0 {
+			profile = readProfile(u)
 		}
-		for _, z := range s.sessions {
-			if z.expires > u.now.Unix() && z.answer != "" {
-				var path string
-				if !u.get("path", quotaKey(z.invite, u), &path) {
-					v.Unreported++
-				}
-			}
+		v.Username = "admin"
+		if profile.Initialized {
+			v.Username = profile.Username
+			v.Passkeys = profile.Passkeys
+			v.RecoveryCount = len(profile.RecoveryHashes)
 		}
-		for id := range s.peers {
-			if d, exists := deviceBy(u, id); exists && !d.Revoked {
-				v.Devices = append(v.Devices, d)
-			}
-		}
-		sort.Slice(v.Devices, func(i, j int) bool { return v.Devices[i].Name < v.Devices[j].Name })
-		v.Online = len(v.Devices)
-		ids := u.keys("account_index")
-		sort.Strings(ids)
-		for _, id := range ids {
-			if id <= cursor {
-				continue
-			}
-			if len(v.Accounts) == 100 {
-				v.Next = v.Accounts[len(v.Accounts)-1].ID
-				break
-			}
-			var email string
-			if u.get("account_index", id, &email) {
-				v.Accounts = append(v.Accounts, adminAccount{id, email, usage(u, "tickets", id), s.quota(u, id)})
-			}
-		}
-		u.get("admin", "recent", &v.Audit)
+		s.adminRead(u, cursor, &v)
 	})
-	if e != nil {
-		http.Error(w, "存储暂不可用", 503)
+	if err != nil {
+		http.Error(w, "存储暂不可用，请稍后重试。", 503)
 		return
 	}
-	if bad {
-		http.Error(w, "无效的操作或账号", 400)
+	if status == 401 {
+		s.denyAdmin(w, r, status)
 		return
 	}
-	if r.Method == "POST" && r.URL.Path == "/admin/quota" {
-		http.Redirect(w, r, "/admin", http.StatusSeeOther)
+	if logout {
+		for _, n := range []string{"rd_admin_session", "rd_admin_csrf"} {
+			s.adminCookie(w, r, n, "", -1)
+		}
+		s.setAdminNotice(w, r, "logout")
+		http.Redirect(w, r, "/admin/login", 303)
 		return
+	}
+	if redirect {
+		s.setAdminNotice(w, r, strings.TrimPrefix(r.URL.Path, "/admin/"))
+		dest := "/admin?section=" + action.section
+		if basic {
+			dest = "/admin"
+		}
+		http.Redirect(w, r, dest, 303)
+		return
+	}
+	if notice := s.takeAdminNotice(w, r); !post && notice != "" {
+		v.Flash = notice
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = dashboard.Execute(w, v)
-}
-func containsInvalidToken(s string) bool {
-	v, e := b64.DecodeString(s)
-	return e != nil || len(v) != 32
+	if v.Error != "" {
+		w.WriteHeader(400)
+	}
+	_ = adminTemplates.ExecuteTemplate(w, "admin.html", v)
 }

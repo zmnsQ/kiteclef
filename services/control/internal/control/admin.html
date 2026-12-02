@@ -1,236 +1,559 @@
 <!doctype html>
 <html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- Same-origin form POSTs need their Origin for the handler's origin check. -->
-  <meta name="referrer" content="same-origin">
-  <title>筝序 · Kiteclef · 控制面运维台</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Cpath%20fill%3D%22%23D9483B%22%20d%3D%22M54%203%2052.8%2026.2%2028.7%2040.5%2021.2%2021.3Z%22%2F%3E%3Cpath%20fill%3D%22%23AA392F%22%20d%3D%22m54%203-17.8%2020.8-15-2.5Z%22%2F%3E%3Cpath%20fill%3D%22%23E9AA57%22%20d%3D%22m21.2%2021.3%2015%202.5-7.5%2016.7Z%22%2F%3E%3Cpath%20fill%3D%22%23EA604E%22%20d%3D%22m36.2%2023.8%2016.6%202.4-24.1%2014.3Z%22%2F%3E%3Cpath%20fill%3D%22%23D9483B%22%20d%3D%22M30.2%2038.8c-.8%205.5-5.3%207.5-11.2%209.5%203.6%203.3%207.3%208.1%202.3%2012.1-6.3%204.9-16.3.9-13.3-6.4%201.2-3%204-5.6%207.2-7.2-1.4-4.2.3-7.8%202.1-11.6%201.1-2.3%201.4-3.8.7-5.8%204.6%204.4%202.5%208.1.6%2011.7-.9%201.7-1.1%203.2-.7%204.5%205.7-1.8%209.3-2.8%2012.3-6.8ZM16.4%2050.1c-2.3%201.2-5.2%204.4-4.9%206.8.4%203%205.4%203.4%207.6%201.3%202.6-2.5-.6-5.6-2.7-8.1Z%22%2F%3E%3C%2Fsvg%3E">
-  <style>
-    :root {
-      color-scheme: light;
-      --paper: #f7f7f5; --surface: #fff; --ink: #25282c; --muted: #626872;
-      --line: #e1e3df; --red: #d9483b; --deep-red: #a9362c; --tint: #f9e9e4;
-      font: 15px/1.55 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      color: var(--ink); background: var(--paper);
-    }
-    * { box-sizing: border-box }
-    body { margin: 0 }
-    a { color: var(--deep-red); text-underline-offset: .2em }
-    :focus-visible { outline: 3px solid var(--deep-red); outline-offset: 3px }
-    .skip { position: absolute; z-index: 3; top: 6px; left: 12px; padding: 6px 12px; background: white; transform: translateY(-150%) }
-    .skip:focus { transform: none }
-    .symbols { position: absolute; width: 0; height: 0; overflow: hidden }
-    .icon { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
-    .layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); min-height: 100vh }
-    .rail { min-width: 0; background: #f1f1ed; border-right: 1px solid var(--line) }
-    .rail-inner { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; padding: 31px 16px }
-    .brand { display: flex; align-items: center; gap: 8px; color: var(--ink); text-decoration: none; margin: 0 7px 39px }
-    .brand > svg { width: 41px; height: 48px }
-    .brand strong { display: block; font-size: 20px; letter-spacing: -.5px; line-height: 1.2 }
-    .brand small { color: var(--muted); font-size: 12px }
-    nav { display: grid; gap: 3px }
-    nav h2 { margin: 20px 12px 5px; color: var(--muted); font-size: 12px; font-weight: 550 }
-    nav h2:first-child { margin-top: 0 }
-    nav a { display: flex; align-items: center; gap: 12px; padding: 10px 13px; border-radius: 8px; text-decoration: none; color: #4b5157; font-weight: 520 }
-    nav a:hover { background: #e8e8e3 }
-    body:not(:has(main :target)) nav a[href="#overview"],
-    body:has(#overview:target) nav a[href="#overview"],
-body:has(#devices:target) nav a[href="#devices"],
-body:has(#nodes:target) nav a[href="#nodes"],
-body:has(#quota:target) nav a[href="#quota"],
-body:has(#invite:target) nav a[href="#invite"],
-body:has(#audit:target) nav a[href="#audit"] { background: #f5e3dd; color: #97392f; font-weight: 650 }
-    main { width: 100%; max-width: 1530px; min-width: 0; margin: 0 auto; padding: 38px clamp(22px, 3.7vw, 68px) 60px }
-    [id] { scroll-margin-top: 15px }
-    h1,h2,p { margin: 0 }
-    h1 { font-size: clamp(28px, 3vw, 39px); line-height: 1.2; letter-spacing: -.055em }
-    h2 { font-size: 18px; font-weight: 650; letter-spacing: -.025em }
-    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 27px }
-    .date { display: inline-flex; align-items: center; gap: 8px; padding: 6px 11px; border: 1px solid #d9dbd8; background: var(--surface); border-radius: 7px; font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap }
-    .date .icon { width: 16px; height: 16px; color: var(--muted) }
-    .metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 14px }
-    .panel,.metric { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; min-width: 0 }
-    .metric { display: grid; grid-template-columns: 1fr auto; align-content: start; align-items: start; padding: 16px 19px }
-    .metric h2 { color: #575e63; font-size: 14px; font-weight: 530 }
-    .metric strong { font-size: clamp(30px,3.4vw,47px); font-weight: 600; letter-spacing: -.055em; line-height: 1.1; font-variant-numeric: tabular-nums }
-    .metric .icon { grid-column: 2; grid-row: 1/3; box-sizing: content-box; padding: 8px; border-radius: 11px; color: #53636e; background: #edf0f1 }
-    .metric.direct .icon { color: #b23d32; background: var(--tint) }
-    .metric.turn .icon { color: #97641f; background: #f6efdc }
-    .metric strong { margin-top: 8px }
-    .path { margin-top: 14px; padding: 19px 22px; color: #f6f4f1; background: #2b3035; border-color: #2b3035 }
-    .path-head,.panel-head,.legend,.path-label { display: flex; align-items: center; gap: 9px }
-    .path-head { justify-content: space-between }
-    .pending { color: #e0e1df; font-size: 13px }
-    .track { display: block; width: 100%; height: 8px; margin: 17px 0 10px; overflow: hidden; border-radius: 4px }
-    .legend { gap: 22px; font-size: 13px; flex-wrap: wrap }
-    .path-label::before { content: ""; width: 8px; height: 8px; border-radius: 2px; background: #f17a68 }
-    .path-label.turn::before { background: #e6b76d }
-    .legend strong { font-variant-numeric: tabular-nums }
-    .path-note { margin: 8px 0 0; color: #ccd0d2; font-size: 12px }
-    .pair { display: grid; grid-template-columns: minmax(0,.85fr) minmax(0,1.15fr); gap: 14px }
-    .pair,.section { margin-top: 16px }
-    .panel-head { padding: 16px 19px 12px }
-    .panel-head .icon { color: #636b72; width: 18px }
-    .scroll { overflow-x: auto }
-    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px }
-    td,th { padding: 11px 15px; border-top: 1px solid var(--line); vertical-align: middle }
-    td:first-child,th:first-child { padding-left: 19px }
-    th { font-size: 12px; font-weight: 550; color: var(--muted); background: #f8f8f6; white-space: nowrap }
-    .data { overflow-wrap: anywhere }
-    .measure { white-space: nowrap; font-variant-numeric: tabular-nums }
-    .empty { color: var(--muted); text-align: center; padding: 25px 14px }
-    .status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap }
-    .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor }
-    .good { color: #336b52 } .bad { color: #8a5b16 }
-    .detail { margin: -5px 19px 13px; font-size: 13px; color: var(--muted) }
-    .quota-form { display: inline-flex; align-items: center; gap: 8px }
-    button,input { font: inherit }
-    input[type="number"] { width: 8.4em; padding: 6px 9px; border-radius: 6px; border: 1px solid #bfc5c6; color: var(--ink); background: white; font-variant-numeric: tabular-nums }
-    button,.next { cursor: pointer; border-radius: 6px; padding: 6px 12px; font-size: 13px; font-weight: 620 }
-    button { color: #353a3f; background: white; border: 1px solid #c6cac8 }
-    button:hover { background: #f4f3ef }
-    .next { display: inline-flex; align-items: center; gap: 6px; margin: 8px 7px }
-    .invite { padding: 0 19px 19px }
-    .primary { background: #b63c31; color: white; border-color: #b63c31; padding: 8px 13px }
-    .primary:hover { background: #963328 }
-    .code { padding: 10px 13px; margin-top: 12px; background: #f8f3e8; border-radius: 7px }
-    small { font-size: 12px; color: var(--muted) }
-    code { overflow-wrap: anywhere; font-family: ui-monospace, Menlo, Consolas, monospace }
-    @media (max-width: 950px) {
-      .layout { grid-template-columns: 174px minmax(0,1fr) }
-      .rail-inner { padding-inline: 9px }
-      main { padding-inline: 20px }
-      .pair { grid-template-columns: 1fr }
-    }
-    @media (max-width: 720px) {
-      .layout { display: block }
-      .rail { border-right: none; border-bottom: 1px solid var(--line) }
-      .rail-inner { position: static; max-height: none; padding: 12px 16px 7px }
-      .brand { margin: 0 0 8px } .brand > svg { width: 29px; height: 33px }
-      .brand strong { font-size: 17px } .brand small { display: none }
-      nav { display: flex; gap: 2px; overflow-x: auto; padding: 2px 0 5px }
-      nav a { white-space: nowrap; padding: 6px 10px; font-size: 13px }
-      nav a .icon,nav h2 { display: none }
-      main { padding: 22px 13px 35px } header { margin-bottom: 17px }
-      .metrics { gap: 6px } .metric { display: block; padding: 11px 9px } .metric .icon { display: none }
-      .metric h2 { font-size: 12px } .metric strong { display: block; font-size: 29px }
-      .path { padding: 15px } td,th { padding: 9px 10px }
-      .audit-table { min-width: 550px } .quota-table { min-width: 450px }
-    }
-  </style>
-</head>
-<body>
-  <a class="skip" href="#overview">跳至运行概览</a>
-  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false"><defs>
-    <symbol id="i-overview" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
-    <symbol id="i-devices" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M12 17v4m-4 0h8"/></symbol>
-    <symbol id="i-nodes" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01m7-11h3m-3 11h3"/></symbol>
-    <symbol id="i-quota" viewBox="0 0 24 24"><circle cx="10" cy="8" r="3.3"/><path d="M3.5 20v-2a6.5 6.5 0 0 1 10.6-5m1.9 2h5m-5 4h3"/></symbol>
-    <symbol id="i-invite" viewBox="0 0 24 24"><path d="M3 7a1.8 1.8 0 0 1 2-2h14a2 2 0 0 1 2 2v3a2 2 0 0 0 0 4v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 0 0-4Z"/><path d="M15 8v1m0 3v1m0 3v.2"/></symbol>
-    <symbol id="i-audit" viewBox="0 0 24 24"><path d="m12 2.5 8 3.1v5.7c0 4.8-3.1 7.9-8 10.2-4.9-2.3-8-5.4-8-10.2V5.6Z"/><path d="m8.7 11.5 2.1 2.1 4.6-4.5"/></symbol>
-    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M7.5 3v4m9-4v4m-13 4h17"/></symbol>
-    <symbol id="i-p2p" viewBox="0 0 24 24"><path d="m8.9 15.1 6.2-6.2m-5.3-2L12.1 4a4.5 4.5 0 0 1 6.4 6.3l-2.6 2.5m-1.7 4.1-2.4 2.5a4.5 4.5 0 0 1-6.4-6.3l2.6-2.5"/></symbol>
-    <symbol id="i-relay" viewBox="0 0 24 24"><circle cx="5" cy="16.7" r="2.5"/><circle cx="12" cy="6" r="2.5"/><circle cx="19" cy="16.7" r="2.5"/><path d="m6.4 14.5 4.1-6.3m3 0 4.1 6.3"/></symbol>
-    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
-  </defs></svg>
-  <div class="layout">
-    <aside class="rail">
-      <div class="rail-inner">
-        <a class="brand" href="#overview" aria-label="筝序 · Kiteclef · 控制面运维台">
-          <svg aria-hidden="true" focusable="false" viewBox="0 0 64 64"><path fill="#D9483B" d="M54 3 52.8 26.2 28.7 40.5 21.2 21.3Z"/><path fill="#AA392F" d="m54 3-17.8 20.8-15-2.5Z"/><path fill="#E9AA57" d="m21.2 21.3 15 2.5-7.5 16.7Z"/><path fill="#EA604E" d="m36.2 23.8 16.6 2.4-24.1 14.3Z"/><path fill="#D9483B" d="M30.2 38.8c-.8 5.5-5.3 7.5-11.2 9.5 3.6 3.3 7.3 8.1 2.3 12.1-6.3 4.9-16.3.9-13.3-6.4 1.2-3 4-5.6 7.2-7.2-1.4-4.2.3-7.8 2.1-11.6 1.1-2.3 1.4-3.8.7-5.8 4.6 4.4 2.5 8.1.6 11.7-.9 1.7-1.1 3.2-.7 4.5 5.7-1.8 9.3-2.8 12.3-6.8ZM16.4 50.1c-2.3 1.2-5.2 4.4-4.9 6.8.4 3 5.4 3.4 7.6 1.3 2.6-2.5-.6-5.6-2.7-8.1Z"/></svg>
-          <span><strong>筝序 Kiteclef</strong><small>控制面运维台</small></span>
-        </a>
-        <nav aria-label="运维台导航">
-          <h2>监控</h2>
-          <a href="#overview"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-overview"/></svg>运行概览</a>
-          <a href="#devices"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-devices"/></svg>在线设备</a>
-          <a href="#nodes"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-nodes"/></svg>中转节点</a>
-          <h2>管理</h2>
-          <a href="#quota"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quota"/></svg>账号配额</a>
-          {{if eq .Registration "invite"}}<a href="#invite"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-invite"/></svg>注册邀请</a>{{end}}
-          <a href="#audit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-audit"/></svg>安全记录</a>
+  <head>
+    {{ template "head" }}
+    <title>超级管理后台 · 筝序 · Kiteclef</title>
+    <meta name="csrf-token" content="{{ .CSRF }}" />
+    <script src="/admin/assets/admin.js" defer></script>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="rail">
+        <a class="brand-link" href="/admin">{{ template "brand" }}</a><small>超级管理后台</small>
+        <nav aria-label="管理导航">
+          <a href="/admin" {{ if eq .Section "overview" }}aria-current="page"{{ end }}
+            ><span aria-hidden="true">◫</span>运行概览</a
+          >
+          <a href="/admin?section=accounts" {{ if eq .Section "accounts" }}aria-current="page"{{ end }}
+            ><span aria-hidden="true">◎</span>账号管理</a
+          >
+          <a href="/admin?section=devices" {{ if eq .Section "devices" }}aria-current="page"{{ end }}
+            ><span aria-hidden="true">▣</span>设备与会话</a
+          >
+          <a
+            href="/admin?section=registration"
+            {{ if eq .Section "registration" }}aria-current="page"{{ end }}
+            ><span aria-hidden="true">✉</span>注册与邀请</a
+          >
+          <a href="/admin?section=nodes" {{ if eq .Section "nodes" }}aria-current="page"{{ end }}
+            ><span aria-hidden="true">◇</span>中转节点</a
+          >
+          <a href="/admin?section=audit" {{ if eq .Section "audit" }}aria-current="page"{{ end }}
+            ><span aria-hidden="true">≡</span>安全审计</a
+          >
+          <a href="/admin?section=security" {{ if eq .Section "security" }}aria-current="page"{{ end }}
+            ><span aria-hidden="true">⚿</span>安全与通行证</a
+          >
         </nav>
-      </div>
-    </aside>
-    <main>
-      <header id="overview">
-        <h1>运行概览</h1>
-        <time class="date" datetime="{{.Period}}"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-calendar"/></svg>{{.Period}} UTC</time>
-      </header>
-      <div class="metrics">
-        <article class="metric"><h2>在线设备</h2><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-devices"/></svg><strong>{{.Online}}</strong></article>
-        <article class="metric direct"><h2>直连会话</h2><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-p2p"/></svg><strong>{{.P2P}}</strong></article>
-        <article class="metric turn"><h2>中转会话</h2><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-relay"/></svg><strong>{{.Relay}}</strong></article>
-      </div>
-      <section class="panel path" aria-labelledby="path-title">
-        <div class="path-head"><h2 id="path-title">连接路径分布</h2><span class="pending">待上报 {{.Unreported}} 场</span></div>
-        <svg class="track" aria-hidden="true" focusable="false">
-          {{if or .P2P .Relay}}<rect width="100%" height="100%" fill="#e6b76d"/><rect width="{{.DirectPercent}}" height="100%" fill="#f17a68"/>
-          {{else}}<rect width="100%" height="100%" fill="#51585e"/>{{end}}
-        </svg>
-        <div class="legend"><span class="path-label">直连占比 <strong>{{.DirectPercent}}</strong></span><span class="path-label turn">中转占比 <strong>{{.RelayPercent}}</strong></span></div>
-        <p class="path-note">按 UTC 自然月统计，以观看端最近一次确认的 ICE 路径为准。待上报会话单独计数。</p>
-      </section>
-      <div class="pair">
-        <section id="devices" class="panel" aria-labelledby="devices-title">
-          <div class="panel-head"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-devices"/></svg><h2 id="devices-title">在线设备</h2></div>
-          <div class="scroll"><table aria-labelledby="devices-title">
-            <thead><tr><th scope="col">设备</th><th scope="col">平台</th></tr></thead>
-            <tbody>{{range .Devices}}<tr><td class="data">{{.Name}}</td><td class="data">{{.Platform}}</td></tr>
-            {{else}}<tr><td class="empty" colspan="2">当前没有在线设备</td></tr>{{end}}</tbody>
-          </table></div>
-        </section>
-        <section id="nodes" class="panel" aria-labelledby="nodes-title">
-          <div class="panel-head"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-nodes"/></svg><h2 id="nodes-title">中转节点</h2></div>
-          <div class="scroll"><table aria-labelledby="nodes-title">
-            <thead><tr><th scope="col">节点</th><th scope="col">区域</th><th scope="col">STUN 探测</th><th scope="col">响应时间</th></tr></thead>
-            <tbody>{{range .Nodes}}<tr><td class="data">{{.id}}</td><td class="data">{{.region}}</td>
-              {{if .healthy}}<td><span class="status good">正常</span></td><td class="measure">{{.rtt_ms}} ms</td>
-              {{else}}<td><span class="status bad">待探测／不可达</span></td><td>—</td>{{end}}</tr>
-            {{else}}<tr><td class="empty" colspan="4">未配置区域探测</td></tr>{{end}}</tbody>
-          </table></div>
-        </section>
-      </div>
-      <section id="quota" class="panel section" aria-labelledby="quota-title">
-        <div class="panel-head"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-quota"/></svg><h2 id="quota-title">账号中转配额</h2></div>
-        <p class="detail">每月按账号计数，每签发一份 TURN 凭据计一票。将限额设为 0 会暂停签发新票。</p>
-        <div class="scroll"><table class="quota-table" aria-labelledby="quota-title">
-          <thead><tr><th scope="col">账号</th><th scope="col">本月已签发</th><th scope="col">本月限额</th></tr></thead>
-          <tbody>{{range .Accounts}}<tr><td class="data">{{.Email}}</td><td class="measure">{{.Used}}</td><td>
-            <form class="quota-form" action="/admin/quota" method="post">
-              <input type="hidden" name="csrf" value="{{$.CSRF}}">
-              <input type="hidden" name="account_id" value="{{.ID}}">
-              <input aria-label="{{.Email}} 月度票据限额" name="limit" type="number" min="0" max="100000000" value="{{.Quota}}" required>
-              <button type="submit" aria-label="保存 {{.Email}} 的配额">保存</button>
+        <a class="site-link" href="/">返回官网 ↗</a>
+      </aside>
+      <main class="work">
+        <div class="bar">
+          <span>平台控制台</span>
+          <div>
+            <strong>{{ .Username }}</strong>
+            <form action="/admin/logout" method="post">
+              {{ template "csrf" .CSRF }}<button class="quiet">退出登录</button>
             </form>
-          </td></tr>{{else}}<tr><td class="empty" colspan="3">此页暂无账号</td></tr>{{end}}</tbody>
-        </table></div>
-        {{if .Next}}<a class="next" href="/admin?cursor={{.Next}}">下一页账号 <svg class="icon" aria-hidden="true" focusable="false"><use href="#i-arrow"/></svg></a>{{end}}
-      </section>
-      {{if eq .Registration "invite"}}
-      <section id="invite" class="panel section" aria-labelledby="invite-title">
-        <div class="panel-head"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-invite"/></svg><h2 id="invite-title">注册邀请</h2></div>
-        <div class="invite">
-          <form action="/admin/invites" method="post">
-            <input type="hidden" name="csrf" value="{{.CSRF}}">
-            <button class="primary" type="submit">创建 24 小时单次邀请码</button>
-          </form>
-          {{if .NewCode}}<p class="code" role="status">本次邀请码　<code>{{.NewCode}}</code></p>{{end}}
+          </div>
         </div>
-      </section>
-      {{end}}
-      <section id="audit" class="panel section" aria-labelledby="audit-title">
-        <div class="panel-head"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-audit"/></svg><h2 id="audit-title">近期安全记录</h2></div>
-        <div class="scroll"><table class="audit-table" aria-labelledby="audit-title">
-          <thead><tr><th scope="col">时间（UTC）</th><th scope="col">账号</th><th scope="col">事件</th><th scope="col">结果</th></tr></thead>
-          <tbody>{{range .Audit}}<tr><td class="data">{{.At}}</td><td class="data">{{.Account}}</td><td class="data">{{.Action}}
-            {{if .Session}}<br><small>会话 <code>{{.Session}}</code></small>{{end}}</td><td class="data">{{.Outcome}}</td></tr>
-          {{else}}<tr><td class="empty" colspan="4">尚无记录</td></tr>{{end}}</tbody>
-        </table></div>
-      </section>
-    </main>
-  </div>
-</body>
+        {{ if .Flash }}<div class="alert" role="status">{{ .Flash }}</div>{{ end }}{{ if .Error }}
+          <div class="alert error" role="alert">{{ .Error }}</div>
+        {{ end }}
+        {{ if eq .Section "overview" }}
+          <header class="title">
+            <h1>运行概览</h1>
+            <time>{{ .Period }} · UTC</time>
+          </header>
+          <div class="metrics">
+            <article>
+              <small>注册账号</small><strong>{{ .AccountTotal }}</strong
+              ><a href="/admin?section=accounts">管理账号 ↗</a>
+            </article>
+            <article>
+              <small>在线设备</small><strong>{{ .Online }}<i> / {{ .DeviceTotal }}</i></strong
+              ><a href="/admin?section=devices">查看设备 ↗</a>
+            </article>
+            <article>
+              <small>活跃远控会话</small><strong>{{ .ActiveSessions }}</strong
+              ><a href="/admin?section=devices#sessions">查看会话 ↗</a>
+            </article>
+          </div>
+          <div class="split">
+            <section class="pathcard">
+              <h2>本月连接路径</h2>
+              <div class="pathstats">
+                <div><strong>{{ .P2P }}</strong><small>直连会话</small></div>
+                <div><strong>{{ .Relay }}</strong><small>中转会话</small></div>
+              </div>
+              <p>等待观看端上报路径的活跃会话 · {{ .Unreported }}</p>
+            </section>
+            <section class="card policy">
+              <h2>注册策略</h2>
+              <strong>{{ template "mode" .Registration }}</strong
+              ><a href="/admin?section=registration">管理注册与邀请 →</a>
+            </section>
+          </div>
+          <section class="card">
+            <div class="panel-title">
+              <h2>平台账号</h2>
+              <a href="/admin?section=accounts">查看全部 →</a>
+            </div>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th>状态</th>
+                    <th>设备</th>
+                    <th>本月中转票</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{ range $i,$a:=.Accounts }}
+                    {{ if lt $i 4 }}
+                      <tr>
+                        <td>{{ .Email }}</td>
+                        <td>{{ if .Disabled }}已禁用{{ else }}<span class="state">正常</span>{{ end }}</td>
+                        <td>{{ .Devices }}</td>
+                        <td>{{ .Used }} / {{ .Quota }}</td>
+                      </tr>
+                    {{ end }}
+                  {{ else }}
+                    <tr>
+                      <td colspan="4">暂无账号</td>
+                    </tr>
+                  {{ end }}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        {{ else if eq .Section "accounts" }}
+          <header class="title">
+            <h1>账号管理</h1>
+            <span>{{ .AccountTotal }} 个账号</span>
+          </header>
+          <section class="card">
+            <h2>新建账号</h2>
+            <form class="row" action="/admin/accounts/create" method="post">
+              {{ template "csrf" .CSRF }}<label
+                >电子邮箱<input type="email" name="email" autocomplete="off" required /></label
+              ><label
+                >初始密码<input
+                  type="password"
+                  name="password"
+                  autocomplete="new-password"
+                  minlength="12"
+                  maxlength="256"
+                  required /></label
+              ><label
+                >初始中转配额<input
+                  type="number"
+                  min="0"
+                  max="100000000"
+                  name="limit"
+                  placeholder="平台默认" /></label
+              ><button class="primary">创建账号</button>
+            </form>
+          </section>
+          <section class="card">
+            <h2>账号列表</h2>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>邮箱 / 状态</th>
+                    <th>设备</th>
+                    <th>已用 / 月度配额</th>
+                    <th>管理</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{ range .Accounts }}
+                    <tr>
+                      <td>
+                        {{ .Email }}<br /><small>{{ if .Disabled }}已禁用{{ else }}正常{{ end }}</small>
+                      </td>
+                      <td>{{ .Devices }}</td>
+                      <td>
+                        <form class="line" method="post" action="/admin/quota">
+                          {{ template "csrf" $.CSRF }}<input
+                            type="hidden"
+                            name="account_id"
+                            value="{{ .ID }}"
+                          />{{ .Used }} /
+                          <input
+                            type="number"
+                            name="limit"
+                            aria-label="月度配额"
+                            value="{{ .Quota }}"
+                            min="0"
+                            max="100000000"
+                            required
+                          /><button>保存</button>
+                        </form>
+                      </td>
+                      <td>
+                        <details>
+                          <summary>管理账号</summary>
+                          <form method="post" action="/admin/accounts/status">
+                            {{ template "csrf" $.CSRF }}<input
+                              type="hidden"
+                              name="account_id"
+                              value="{{ .ID }}"
+                            />{{ if .Disabled }}
+                              <button name="status" value="enabled">启用账号</button>
+                            {{ else }}
+                              <button name="status" value="disabled">禁用并下线</button>
+                            {{ end }}
+                          </form>
+                          <form method="post" action="/admin/accounts/revoke-sessions">
+                            {{ template "csrf" $.CSRF }}<input
+                              type="hidden"
+                              name="account_id"
+                              value="{{ .ID }}"
+                            /><button>全部设备下线</button>
+                          </form>
+                          <form method="post" action="/admin/accounts/password">
+                            {{ template "csrf" $.CSRF }}<input
+                              type="hidden"
+                              name="account_id"
+                              value="{{ .ID }}"
+                            /><label
+                              >新密码<input
+                                type="password"
+                                name="password"
+                                autocomplete="new-password"
+                                minlength="12"
+                                maxlength="256"
+                                required /></label
+                            ><button>重置密码并下线</button>
+                          </form>
+                        </details>
+                      </td>
+                    </tr>
+                  {{ else }}
+                    <tr>
+                      <td colspan="4">此页暂无账号</td>
+                    </tr>
+                  {{ end }}
+                </tbody>
+              </table>
+            </div>
+            {{ if .Cursor }}<a href="/admin?section=accounts">回到第一页</a>{{ end }}
+            {{ if .Next }}<a href="/admin?section=accounts&amp;cursor={{ .Next }}">下一页 →</a>{{ end }}
+          </section>
+        {{ else if eq .Section "devices" }}
+          <header class="title"><h1>设备与会话</h1></header>
+          <section class="card">
+            <h2>已注册设备</h2>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设备 / 平台</th>
+                    <th>归属</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{ range .Devices }}
+                    <tr>
+                      <td>{{ .Name }}<br /><small>{{ .Platform }}</small></td>
+                      <td>{{ .OwnerLabel }}</td>
+                      <td>{{ .State }}</td>
+                      <td>
+                        <div class="line">
+                          {{ if .Online }}
+                            <form method="post" action="/admin/devices/disconnect">
+                              {{ template "csrf" $.CSRF }}<input
+                                type="hidden"
+                                name="device_id"
+                                value="{{ .ID }}"
+                              /><button>踢下线</button>
+                            </form>
+                          {{ end }}{{ if not .Revoked }}
+                            <details>
+                              <summary>吊销</summary>
+                              <form method="post" action="/admin/devices/revoke">
+                                {{ template "csrf" $.CSRF }}<input
+                                  type="hidden"
+                                  name="device_id"
+                                  value="{{ .ID }}"
+                                /><button>确认吊销设备</button>
+                              </form>
+                            </details>
+                          {{ end }}
+                        </div>
+                      </td>
+                    </tr>
+                  {{ else }}
+                    <tr>
+                      <td colspan="4">暂无设备</td>
+                    </tr>
+                  {{ end }}
+                </tbody>
+              </table>
+            </div>
+          </section>
+          <section class="card" id="sessions">
+            <h2>活跃远控会话</h2>
+            <p>强制终止会关闭双方的信令连接，共用这些连接的其他会话也会中止。</p>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>发起端 → 被控端 / 会话 ID</th>
+                    <th>路径 / 授权</th>
+                    <th>剩余时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{ range .Sessions }}
+                    <tr>
+                      <td>{{ .Viewer }} → {{ .Host }}<br /><small>{{ .ID }}</small></td>
+                      <td>{{ .Path }} / {{ .Scopes }}</td>
+                      <td>{{ .Remaining }}</td>
+                      <td>
+                        <form method="post" action="/admin/sessions/terminate">
+                          {{ template "csrf" $.CSRF }}<input
+                            type="hidden"
+                            name="session_id"
+                            value="{{ .ID }}"
+                          /><button>强制终止</button>
+                        </form>
+                      </td>
+                    </tr>
+                  {{ else }}
+                    <tr>
+                      <td colspan="4">当前没有远控会话</td>
+                    </tr>
+                  {{ end }}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        {{ else if eq .Section "registration" }}
+          <header class="title"><h1>注册与邀请</h1></header>
+          <section class="card">
+            <h2>平台注册策略</h2>
+            <form class="row" method="post" action="/admin/settings/registration">
+              {{ template "csrf" .CSRF }}<label
+                >注册方式<select name="mode">
+                  <option value="closed" {{ if eq .Registration "closed" }}selected{{ end }}>关闭注册</option>
+                  <option value="invite" {{ if eq .Registration "invite" }}selected{{ end }}>仅邀请码</option>
+                  <option value="open" {{ if eq .Registration "open" }}selected{{ end }}>开放注册</option>
+                </select></label
+              ><button>保存策略</button>
+            </form>
+          </section>
+          {{ if eq .Registration "invite" }}
+            <section class="card">
+              <h2>签发单次邀请码</h2>
+              <form class="row" method="post" action="/admin/invites">
+                {{ template "csrf" .CSRF }}<label
+                  >指定邀请码（可选）<input
+                    name="code"
+                    type="text"
+                    pattern="[A-Z0-9]{6}"
+                    maxlength="6"
+                    placeholder="留空则随机生成"
+                    title="请输入 6 位大写字母或数字"
+                    autocapitalize="characters"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /></label
+                ><label
+                  >有效期<select name="duration">
+                    <option value="24h">24 小时</option>
+                    <option value="7d">7 天</option>
+                    <option value="30d">30 天</option>
+                  </select></label
+                ><label>备注<input name="note" maxlength="160" placeholder="用途或接收人（可选）" /></label
+                ><button class="primary">签发邀请码</button>
+              </form>
+              <p class="help">邀请码共 6 位，可使用 A–Z 和 0–9，每个码仅供一个账号注册。</p>
+              {{ if .NewCode }}<p class="recovery"><code>{{ .NewCode }}</code></p>{{ end }}
+            </section>
+          {{ end }}
+          <section class="card">
+            <h2>有效邀请码</h2>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>前缀</th>
+                    <th>备注</th>
+                    <th>到期时间（UTC）</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{ range .Invites }}
+                    <tr>
+                      <td><code>{{ .Prefix }}…</code></td>
+                      <td>{{ .Note }}</td>
+                      <td>{{ .Expires }}</td>
+                      <td>
+                        <form method="post" action="/admin/invites/revoke">
+                          {{ template "csrf" $.CSRF }}<input
+                            type="hidden"
+                            name="invite_id"
+                            value="{{ .ID }}"
+                          /><button>作废</button>
+                        </form>
+                      </td>
+                    </tr>
+                  {{ else }}
+                    <tr>
+                      <td colspan="4">暂无有效邀请码</td>
+                    </tr>
+                  {{ end }}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        {{ else if eq .Section "nodes" }}
+          <header class="title"><h1>中转节点</h1></header>
+          <section class="card">
+            <h2>节点健康状态</h2>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>节点</th>
+                    <th>区域</th>
+                    <th>STUN 探测</th>
+                    <th>响应时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{ range .Nodes }}
+                    <tr>
+                      <td>{{ .id }}</td>
+                      <td>{{ .region }}</td>
+                      {{ if .healthy }}
+                        <td>正常</td>
+                        <td>{{ .rtt_ms }} ms</td>
+                      {{ else }}
+                        <td>待探测 / 不可达</td>
+                        <td>—</td>
+                      {{ end }}
+                    </tr>
+                  {{ else }}
+                    <tr>
+                      <td colspan="4">尚未配置中转节点</td>
+                    </tr>
+                  {{ end }}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        {{ else if eq .Section "audit" }}
+          <header class="title"><h1>安全审计</h1></header>
+          <section class="card">
+            <h2>近期安全记录</h2>
+            <div class="table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间（UTC）</th>
+                    <th>账号 / 操作人</th>
+                    <th>事件 / 对象</th>
+                    <th>结果</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{ range .Audit }}
+                    <tr>
+                      <td>{{ .At }}</td>
+                      <td>{{ .Account }}{{ if .Actor }}<br><small>管理员 · {{ .Actor }}</small>{{ end }}</td>
+                      <td>{{ .Action }}<br /><small>{{ .Device }}{{ .Session }}</small></td>
+                      <td>{{ .Outcome }}</td>
+                    </tr>
+                  {{ else }}
+                    <tr>
+                      <td colspan="4">暂无安全记录</td>
+                    </tr>
+                  {{ end }}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        {{ else }}
+          <header class="title"><h1>安全与设备通行证</h1></header>
+          {{ if .Passkeys }}
+            <section class="card">
+              <h2>已绑定通行证</h2>
+              {{ range .Passkeys }}
+                <div class="key">
+                  <div><b>{{ .Name }}</b><br /><small>绑定于 {{ .CreatedAt }}</small></div>
+                  <details>
+                    <summary>管理</summary>
+                    <form method="post" action="/admin/security/passkeys/rename">
+                      {{ template "csrf" $.CSRF }}<input
+                        type="hidden"
+                        name="credential_id"
+                        value="{{ .ID }}"
+                      /><label>新名称<input name="name" maxlength="60" required /></label
+                      ><button>重命名</button>
+                    </form>
+                    {{ if gt (len $.Passkeys) 1 }}
+                      <form method="post" action="/admin/security/passkeys/remove">
+                        {{ template "csrf" $.CSRF }}<input
+                          type="hidden"
+                          name="credential_id"
+                          value="{{ .ID }}"
+                        /><button>移除通行证</button>
+                      </form>
+                    {{ end }}
+                  </details>
+                </div>
+              {{ end }}
+              <div class="row">
+                <label
+                  >新设备名称<input
+                    id="passkey-name"
+                    maxlength="60"
+                    placeholder="例如，办公室安全密钥" /></label
+                ><button type="button" data-passkey="security">添加通行证</button>
+              </div>
+              <p id="key-result" role="status"></p>
+            </section>
+            <section class="card">
+              <h2>应急恢复码</h2>
+              <p>剩余 {{ .RecoveryCount }} 枚。重新生成会立即作废之前的恢复码。</p>
+              <form method="post" action="/admin/security/recovery">
+                {{ template "csrf" .CSRF }}<button>重新生成恢复码</button>
+              </form>
+              {{ if .RecoveryCodes }}
+                <div class="codes">{{ range .RecoveryCodes }}<code>{{ . }}</code>{{ end }}</div>
+              {{ end }}
+            </section>
+            <section class="card">
+              <h2>修改管理员密码</h2>
+              <form class="row" method="post" action="/admin/security/password">
+                {{ template "csrf" .CSRF }}<label
+                  >当前密码<input
+                    type="password"
+                    name="old_password"
+                    autocomplete="current-password"
+                    required /></label
+                ><label
+                  >新密码<input
+                    type="password"
+                    name="password"
+                    minlength="12"
+                    maxlength="256"
+                    autocomplete="new-password"
+                    required /></label
+                ><button>修改密码</button>
+              </form>
+            </section>
+          {{ else }}
+            <section class="card">
+              <h2>首次安全设置</h2>
+              <p>通过浏览器登录，设置新凭据并绑定身份验证器和通行证。</p>
+              <a href="/admin/login">进入登录页 →</a>
+            </section>
+          {{ end }}
+        {{ end }}
+      </main>
+    </div>
+  </body>
 </html>
+{{ define "mode" }}
+  {{ if eq . "open" }}开放注册{{ else if eq . "invite" }}仅邀请码{{ else }}关闭注册{{ end }}
+{{ end }}

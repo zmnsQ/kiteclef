@@ -1,5 +1,6 @@
 import 'avinput.dart';
 import 'desktop_tools.dart';
+import 'device_session_tools.dart';
 import 'ports.dart';
 import 'peripherals.dart';
 import 'session_tool.dart';
@@ -7,7 +8,7 @@ import 'session_metrics.dart';
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show ImageFilter;
+import 'dart:ui' show FontFeature, ImageFilter;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
@@ -20,6 +21,7 @@ import '../state/desk_controller.dart';
 import '../state/session_clipboard.dart';
 import 'design.dart';
 import 'local_role.dart';
+import 'viewer_display.dart';
 import 'transfers.dart';
 
 /// Translates a point through the same BoxFit.contain rectangle as the renderer.
@@ -41,7 +43,8 @@ Offset? displayPoint(
 }
 
 class SessionPage extends StatefulWidget {
-  const SessionPage(this.d, {super.key});
+  const SessionPage(this.d, {super.key, this.onWorkspace});
+  final VoidCallback? onWorkspace;
   final DeskController d;
   @override
   State<SessionPage> createState() => _SessionState();
@@ -158,10 +161,8 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
       final sid = d.sid;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && d.ready && d.sid == sid) {
-          if (d.scopes.contains(tool)) {
-            unawaited(openDesktopTool(context, d, tool));
-          } else {
-            d.alert('对方未批准本次${nameFor(tool)}访问');
+          if (d.peer case final String peer) {
+            unawaited(openDeviceSessionTool(context, d, peer, tool));
           }
         }
       });
@@ -468,30 +469,39 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
             child: Align(
               alignment: Alignment.topCenter,
               child: Theme(
-                data: ThemeData.dark(useMaterial3: true).copyWith(
+                data: deskTheme().copyWith(
                   iconButtonTheme: IconButtonThemeData(
-                    style: IconButton.styleFrom(
-                      foregroundColor: const Color(0xfff2f4f8),
+                    style: ButtonStyle(
+                      foregroundColor: WidgetStateProperty.resolveWith(
+                        (states) => states.contains(WidgetState.disabled)
+                            ? const Color(0xff98a2b3)
+                            : states.contains(WidgetState.selected)
+                            ? primary
+                            : const Color(0xff344054),
+                      ),
                     ),
                   ),
                   textButtonTheme: TextButtonThemeData(
-                    style: TextButton.styleFrom(
-                      foregroundColor: const Color(0xfff2f4f8),
-                    ),
+                    style: TextButton.styleFrom(foregroundColor: ink),
                   ),
                 ),
                 child: MouseRegion(
                   onEnter: (_) => expandHud(),
                   onExit: (_) => scheduleHide(),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(24),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(16),
+                      boxShadow: floatShadow,
+                    ),
+                    child: ClipRRect(
+                    borderRadius: BorderRadius.circular(16),
                     child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+                      filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
                       child: DecoratedBox(
                         decoration: BoxDecoration(
-                          color: const Color(0xe022242e),
-                          border: Border.all(color: Colors.white24),
-                          borderRadius: BorderRadius.circular(24),
+                          color: Colors.white.withValues(alpha: .88),
+                          border: Border.all(color: hairline),
+                          borderRadius: BorderRadius.circular(16),
                         ),
                         child: Padding(
                           padding: EdgeInsets.symmetric(
@@ -513,8 +523,8 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                                   Icons.circle,
                                   size: 8,
                                   color: metrics.route == 'Relay'
-                                      ? const Color(0xffefc880)
-                                      : const Color(0xff9dc9ed),
+                                      ? const Color(0xfff79009)
+                                      : onlineDot,
                                 ),
                                 label: Text(
                                   hudOpen
@@ -523,6 +533,16 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                                 ),
                               ),
                               if (hudOpen) ...[
+                                if (widget.onWorkspace != null && d.sid != null)
+                                  IconButton(
+                                    tooltip: '返回设备工作台',
+                                    key: const Key('session-workspace'),
+                                    icon: const Icon(Icons.dashboard_outlined),
+                                    onPressed: () {
+                                      release();
+                                      widget.onWorkspace!();
+                                    },
+                                  ),
                                 Padding(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 6,
@@ -543,13 +563,16 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                                           TextSpan(
                                             style: const TextStyle(
                                               fontSize: 12,
-                                              color: Colors.white,
+                                              color: ink,
+                                              fontFeatures: [
+                                                FontFeature.tabularFigures(),
+                                              ],
                                             ),
                                             children: [
                                               TextSpan(
                                                 text: '$label ',
                                                 style: const TextStyle(
-                                                  color: Colors.white60,
+                                                  color: faint,
                                                 ),
                                               ),
                                               TextSpan(text: value),
@@ -598,24 +621,17 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
 
                                 if (d.ready &&
                                     !d.isSessionHost &&
-                                    d.remoteProfiles)
-                                  PopupMenuButton<String>(
+                                    d.scopes.contains('view') &&
+                                    (d.remoteProfiles ||
+                                        d.remoteVirtualDisplay))
+                                  IconButton(
+                                    key: const Key('session-display'),
                                     tooltip: '画质预设',
                                     icon: const Icon(Icons.hd_outlined),
-                                    onSelected: (value) =>
-                                        action(context, () async {
-                                          await d.active(
-                                            'media.profile.request',
-                                            {'preset': value},
-                                          );
-                                        }),
-                                    itemBuilder: (_) => [
-                                      for (final e in qualityNames.entries)
-                                        PopupMenuItem(
-                                          value: e.key,
-                                          child: Text(e.value),
-                                        ),
-                                    ],
+                                    onPressed: () {
+                                      release();
+                                      showViewerDisplays(context, d);
+                                    },
                                   ),
                                 if (canInput)
                                   IconButton(
@@ -740,7 +756,7 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                                 IconButton(
                                   key: const Key('disconnect'),
                                   tooltip: '断开远程连接',
-                                  color: const Color(0xffffabab),
+                                  color: danger,
                                   icon: const Icon(Icons.call_end_rounded),
                                   onPressed: d.sid == null
                                       ? null
@@ -752,6 +768,7 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                         ),
                       ),
                     ),
+                  ),
                   ),
                 ),
               ),
@@ -811,12 +828,6 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
     );
   }
 
-  static const qualityNames = {
-    'smooth': '流畅 · 1080p30',
-    'hd': '高清 · 1080p60',
-    'qhd': '超清 · 2K60',
-    'uhd': '原画 · 4K60',
-  };
   void expandHud() {
     hudTimer?.cancel();
     if (!hudOpen) setState(() => hudOpen = true);

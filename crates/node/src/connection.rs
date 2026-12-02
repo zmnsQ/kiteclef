@@ -14,6 +14,54 @@ pub(super) struct Connection {
     pub guest: bool,
 }
 
+pub(super) struct Renewal {
+    account: Option<auth::Account>,
+    guest: Option<String>,
+    at: Option<Instant>,
+}
+impl Renewal {
+    pub fn new(account: Option<auth::Account>, guest: Option<String>) -> Self {
+        let delay = account
+            .as_ref()
+            .and_then(|a| a.delay)
+            .or_else(|| guest.as_ref().map(|_| Duration::from_secs(810)));
+        Self {
+            account,
+            guest,
+            at: delay.map(|d| Instant::now() + d),
+        }
+    }
+    async fn refresh(&mut self, control: &ControlClient) -> Result<()> {
+        let delay = if let Some(token) = self.guest.as_mut() {
+            let t = control.refresh(token).await?;
+            *token = t.refresh_token;
+            Duration::from_secs(810)
+        } else if let Some(account) = &self.account {
+            match account.rotate().await {
+                Ok((delay, _)) => delay,
+                Err(e)
+                    if e.downcast_ref::<reqwest::Error>().is_some()
+                        || e.downcast_ref::<auth::HttpError>()
+                            .is_some_and(|e| e.status == 429 || e.status >= 500) =>
+                {
+                    Duration::from_secs(5)
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            return Ok(());
+        };
+        self.at = Some(Instant::now() + delay);
+        Ok(())
+    }
+}
+async fn due(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Connection {
     pub(super) async fn open(&self) -> Result<SignalClient> {
         let ch = self.control.create_challenge(self.id, "socket").await?;
@@ -40,12 +88,11 @@ impl Connection {
     pub(super) async fn run(
         self,
         mut ws: SignalClient,
-        mut refresh_token: String,
+        mut renewal: Renewal,
         mut out: mpsc::Receiver<Value>,
         tx: mpsc::Sender<Incoming>,
         targets: wake::Targets,
     ) -> Result<()> {
-        let mut refresh_at = Instant::now() + Duration::from_secs(810);
         let mut last_ack = Instant::now();
         let mut heartbeat = Uuid::nil();
         let mut tick = tokio::time::interval(Duration::from_secs(15));
@@ -70,10 +117,7 @@ impl Connection {
                                 tx.send(Incoming::Frame(self.epoch, frame)).await?;
                             }
                         }
-                        _ = tokio::time::sleep_until(refresh_at) => {
-                            refresh_token = self.control.refresh(&refresh_token).await?.refresh_token;
-                            refresh_at = Instant::now() + Duration::from_secs(810);
-                        }
+                        _ = due(renewal.at) => renewal.refresh(&self.control).await?,
                         frame = out.recv() => match frame {
                             Some(frame) => ws.send_frame(&frame).await?,
                             None => return Ok(()),
@@ -100,9 +144,8 @@ impl Connection {
             loop {
                 sleep(backoff).await;
                 let reconnect = timeout(Duration::from_secs(8), async {
-                    if Instant::now() >= refresh_at {
-                        refresh_token = self.control.refresh(&refresh_token).await?.refresh_token;
-                        refresh_at = Instant::now() + Duration::from_secs(810);
+                    if renewal.at.is_some_and(|at| Instant::now() >= at) {
+                        renewal.refresh(&self.control).await?;
                     }
                     self.open().await
                 })

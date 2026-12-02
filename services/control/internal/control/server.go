@@ -27,6 +27,10 @@ import (
 
 type M = map[string]any
 type Options struct {
+	EmailSender       CodeSender
+	LoginEmailSender  CodeSender
+	LatestRelease     M
+	EmailCodeKey      []byte
 	RegistrationMode  string
 	InviteCodes       []string
 	AdminToken        string
@@ -63,6 +67,9 @@ func New(st Store, c Options) (*Server, error) {
 	if len(c.Key) == 0 {
 		c.Key = random(32)
 	}
+	if len(c.EmailCodeKey) > 0 && len(c.EmailCodeKey) < 32 {
+		return nil, fmt.Errorf("email code key must be at least 32 bytes")
+	}
 	if len(c.Key) != 32 {
 		return nil, fmt.Errorf("control key must be 32 bytes")
 	}
@@ -80,6 +87,11 @@ func New(st Store, c Options) (*Server, error) {
 	w, e := contract.Load()
 	if e != nil {
 		return nil, e
+	}
+	if c.LatestRelease != nil {
+		if e := w.Schemas["LatestRelease"].Validate(c.LatestRelease); e != nil {
+			return nil, fmt.Errorf("invalid latest release: %w", e)
+		}
 	}
 	s := &Server{
 		relayHealth: map[string]nodeHealth{}, store: st, wire: w, cfg: c, aead: a, mux: http.NewServeMux(),
@@ -270,6 +282,8 @@ type call struct {
 	data                          M
 	dev, wake, sid, actor, source string
 	auth                          family
+	client                        string
+	trustCookie, trustID          string
 	cursor                        string
 	limit                         int
 }
@@ -281,24 +295,17 @@ type cached struct {
 }
 
 func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operation) {
-	o := call{op: op, dev: r.PathValue("device_id"), wake: r.PathValue("wake_id"), sid: r.PathValue("session_id"), limit: 100}
-	o.source, _, _ = net.SplitHostPort(r.RemoteAddr)
-	if fromTunnelSocket(r) {
-		// Only the connector group can open this Unix socket. TCP requests
-		// cannot supply the listener address stored by net/http in context.
-		o.source = "tunnel-unknown"
-		if ips := r.Header.Values("CF-Connecting-IP"); len(ips) == 1 {
-			if addr := net.ParseIP(ips[0]); addr != nil {
-				o.source = addr.String()
-			}
-		}
-	} else if s.cfg.TrustedProxy != "" && o.source == s.cfg.TrustedProxy {
-		if addr := net.ParseIP(r.Header.Get("X-Real-IP")); addr != nil {
-			o.source = addr.String()
+	o := call{op: op, dev: r.PathValue("device_id"), wake: r.PathValue("wake_id"), sid: r.PathValue("session_id"), limit: 100, trustID: r.PathValue("id")}
+	o.source = s.requestSource(r)
+	if op.ID == "registerDevice" {
+		o.client = nativeClient
+		origin := r.Header.Get("Origin")
+		if strings.EqualFold(origin, "https://"+r.Host) || strings.EqualFold(origin, "http://"+r.Host) {
+			o.client = webViewer
 		}
 	}
 	bad := func() { s.sendHTTP(w, fail("INVALID_MESSAGE")) }
-	if o.dev != "" && !validID(o.dev) || o.wake != "" && !validID(o.wake) || o.sid != "" && !validID(o.sid) {
+	if o.trustID != "" && !validID(o.trustID) || o.dev != "" && !validID(o.dev) || o.wake != "" && !validID(o.wake) || o.sid != "" && !validID(o.sid) {
 		bad()
 		return
 	}
@@ -335,6 +342,9 @@ func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operat
 		return
 	}
 	var j []byte
+	if (op.ID == "refresh" || op.ID == "logout") && len(raw) == 0 {
+		raw = []byte("{}")
+	}
 	if op.Input != "" {
 		o.data, j, e = contract.Decode(raw)
 		if e != nil || s.wire.Schemas[op.Input].Validate(o.data) != nil {
@@ -345,16 +355,30 @@ func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operat
 		bad()
 		return
 	}
+	if !s.readSessionCookies(w, r, &o) {
+		return
+	}
+	if op.ID == "resendLoginCode" {
+		s.sendHTTP(w, s.sendLoginCode(r.Context(), o, false))
+		return
+	}
+	if op.ID == "issueRegistrationEmailCode" {
+		s.sendHTTP(w, s.issueEmailCode(r.Context(), o))
+		return
+	}
 	if op.ID == "registerAccount" || op.ID == "changePassword" {
 		out := s.accountPassword(r.Context(), o, bearer(r))
 		if out.code == "" {
 			out.status = op.Status
 		}
+		s.writeSessionCookies(w, r, o, out)
 		s.sendHTTP(w, out)
 		return
 	}
 	if op.ID == "login" {
-		s.sendHTTP(w, s.login(r.Context(), o))
+		out := s.login(r.Context(), o)
+		s.writeSessionCookies(w, r, o, out)
+		s.sendHTTP(w, out)
 		return
 	}
 	var out result
@@ -420,7 +444,27 @@ func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operat
 	if out.code == "" {
 		out.status = op.Status
 	}
+	s.writeSessionCookies(w, r, o, out)
 	s.sendHTTP(w, out)
+}
+
+func (s *Server) requestSource(r *http.Request) string {
+	source, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if fromTunnelSocket(r) {
+		// Only the connector group can open this Unix socket. TCP requests
+		// cannot supply the listener address stored by net/http in context.
+		source = "tunnel-unknown"
+		if ips := r.Header.Values("CF-Connecting-IP"); len(ips) == 1 {
+			if addr := net.ParseIP(ips[0]); addr != nil {
+				source = addr.String()
+			}
+		}
+	} else if s.cfg.TrustedProxy != "" && source == s.cfg.TrustedProxy {
+		if addr := net.ParseIP(r.Header.Get("X-Real-IP")); addr != nil {
+			source = addr.String()
+		}
+	}
+	return source
 }
 
 func fromTunnelSocket(r *http.Request) bool {
@@ -433,23 +477,26 @@ type counter struct {
 	Until int64
 }
 
-func rate(u *unit, key string, n int, d time.Duration) bool {
+func rate(u *unit, key string, n int, d time.Duration) bool { return rateWait(u, key, n, d) == 0 }
+
+func rateWait(u *unit, key string, n int, d time.Duration) int64 {
 	var c counter
 	u.get("rate", key, &c)
 	if c.Until <= u.now.Unix() {
 		c = counter{Until: after(u.now, d)}
 	}
 	if c.N >= n {
-		return false
+		return c.Until - u.now.Unix()
 	}
 	c.N++
 	u.put("rate", key, c, c.Until)
-	return true
+	return 0
 }
 
 type account struct {
 	ID             string
 	Salt, Password []byte
+	Disabled       bool `json:",omitempty"`
 }
 
 func derive(pass string, salt []byte) []byte {
@@ -479,6 +526,7 @@ type family struct {
 	Login, Until          int64
 	Revoked               bool
 	GuestDevice, GuestKey string
+	TrustID               string
 }
 type credential struct {
 	Family string
@@ -489,38 +537,71 @@ type credential struct {
 func (s *Server) authorize(u *unit, access string) (family, bool) {
 	var f family
 	var c credential
-	ok := access != "" && u.get("access", keyHash(access), &c) && c.Until > u.now.Unix() && u.get("family", c.Family, &f) && !f.Revoked && f.Until > u.now.Unix()
-	return f, ok
+	ok := access != "" && u.get("access", keyHash(access), &c) && c.Until > u.now.Unix() && u.get("family", c.Family, &f)
+	return f, ok && s.familyActive(u, f)
+}
+func (s *Server) familyActive(u *unit, f family) bool {
+	if f.Revoked || f.Until <= u.now.Unix() {
+		return false
+	}
+	if f.GuestDevice != "" {
+		return true
+	}
+	var email string
+	var a account
+	return u.get("account_index", f.Account, &email) && u.get("account", email, &a) && a.ID == f.Account && !a.Disabled
 }
 func issue(u *unit, f family) result {
 	a, r := token(), token()
 	u.put("access", keyHash(a), credential{f.ID, after(u.now, 15*time.Minute), false}, after(u.now, 15*time.Minute))
 	u.put("refresh", keyHash(r), credential{f.ID, f.Until, false}, f.Until)
-	return good(M{"access_token": a, "refresh_token": r, "token_type": "Bearer", "account_id": f.Account, "expires_in": 900})
+	body := M{"access_token": a, "refresh_token": r, "token_type": "Bearer", "account_id": f.Account, "expires_in": 900}
+	if f.GuestDevice == "" {
+		var email string
+		u.get("account_index", f.Account, &email)
+		body["token"] = a
+		body["expires_at"] = stamp(u.now.Add(15 * time.Minute))
+		body["refresh_expires_at"] = stamp(time.Unix(f.Until, 0))
+		body["user"] = M{"id": f.Account, "email": email}
+	}
+	return good(body)
 }
 
 // Password derivation happens outside the store transaction and connection registry lock.
 func (s *Server) login(ctx context.Context, o call) result {
+	out := s.checkLoginPassword(ctx, o)
+	if out.code == "" && out.status == 202 && out.body.(M)["mfa_required"] == nil {
+		o.data["challenge_id"] = out.body.(M)["challenge_id"]
+		return s.sendLoginCode(ctx, o, true)
+	}
+	return out
+}
+
+func (s *Server) checkLoginPassword(ctx context.Context, o call) result {
 	select {
 	case s.passwordSlots <- struct{}{}:
 		defer func() { <-s.passwordSlots }()
 	default:
-		return fail("RATE_LIMITED")
+		return throttled(1)
 	}
 	email := strings.ToLower(str(o.data, "email"))
 	var a account
-	var found, limited bool
+	var found bool
+	var retry int64
 	err := s.transaction(ctx, func(u *unit) {
-		limited = !rate(u, "login-ip:"+o.source, 60, time.Minute) || !rate(u, "login-email:"+keyHash(email), 20, time.Minute)
-		if !limited {
+		retry = rateWait(u, "login-ip:"+o.source, 60, time.Minute)
+		if retry == 0 {
+			retry = rateWait(u, "login-email:"+keyHash(email), 20, time.Minute)
+		}
+		if retry == 0 {
 			found = u.get("account", email, &a)
 		}
 	})
 	if err != nil {
 		return fail("UNAVAILABLE")
 	}
-	if limited {
-		return fail("RATE_LIMITED")
+	if retry > 0 {
+		return throttled(retry)
 	}
 	salt := a.Salt
 	if !found {
@@ -538,15 +619,17 @@ func (s *Server) login(ctx context.Context, o call) result {
 	var out result
 	err = s.transaction(ctx, func(u *unit) {
 		var current account
-		if !u.get("account", email, &current) || current.ID != a.ID || subtle.ConstantTimeCompare(current.Password, test) != 1 {
+		if !u.get("account", email, &current) || current.ID != a.ID || current.Disabled || subtle.ConstantTimeCompare(current.Password, test) != 1 {
 			out = fail("UNAUTHENTICATED")
 			return
 		}
-		f := family{ID: uuid(), Account: a.ID, Login: u.now.Unix(), Until: after(u.now, 30*24*time.Hour)}
-		u.put("family", f.ID, f, f.Until)
-		u.put("account_index", a.ID, email, 0)
+		trust := s.loginTrust(u, a.ID, str(o.data, "trust_token"), o.trustCookie)
+		if s.cfg.LoginEmailSender != nil && trust.ID == "" {
+			out = s.beginLoginChallenge(u, o, a, email)
+			return
+		}
 		s.audit(u, a.ID, "login", "", "")
-		out = issue(u, f)
+		out = newAccountFamily(u, a.ID, trust.ID)
 	})
 	if err != nil {
 		return fail("UNAVAILABLE")
@@ -557,7 +640,7 @@ func (s *Server) refresh(u *unit, o call) result {
 	key := keyHash(str(o.data, "refresh_token"))
 	var c credential
 	var f family
-	if !u.get("refresh", key, &c) || !u.get("family", c.Family, &f) || f.Until <= u.now.Unix() || f.Revoked {
+	if !u.get("refresh", key, &c) || !u.get("family", c.Family, &f) || !s.familyActive(u, f) {
 		return fail("UNAUTHENTICATED")
 	}
 	if c.Spent {
@@ -567,10 +650,17 @@ func (s *Server) refresh(u *unit, o call) result {
 		s.audit(u, f.Account, "refresh_reuse", "UNAUTHENTICATED", "")
 		return fail("UNAUTHENTICATED")
 	}
+	if c.Until <= u.now.Unix() {
+		return fail("UNAUTHENTICATED")
+	}
 	if f.GuestDevice != "" && !rate(u, "guest-refresh:"+f.ID, 12, time.Hour) {
 		return fail("RATE_LIMITED")
 	}
 	c.Spent = true
 	u.put("refresh", key, c, c.Until)
+	if f.GuestDevice == "" {
+		f.Until = after(u.now, sessionTTL)
+		u.put("family", f.ID, f, f.Until)
+	}
 	return issue(u, f)
 }

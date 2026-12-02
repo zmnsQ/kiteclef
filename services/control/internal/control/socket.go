@@ -19,6 +19,7 @@ type peer struct {
 	out                       chan []byte
 	done                      chan struct{}
 	closeCode                 int
+	closeReason               string
 	wake                      map[string]bool
 	last, window              time.Time
 	count                     int
@@ -41,10 +42,10 @@ func (s *Server) socket(w http.ResponseWriter, r *http.Request) {
 		s.sendHTTP(w, fail("FORBIDDEN"))
 		return
 	}
-	s.authorizedSocket(w, r, bearer(r))
+	s.authorizedSocket(w, r, bearer(r), nativeClient)
 }
 
-func (s *Server) authorizedSocket(w http.ResponseWriter, r *http.Request, t string) {
+func (s *Server) authorizedSocket(w http.ResponseWriter, r *http.Request, t, client string) {
 	var p *peer
 	var denied string
 	upgraded := false
@@ -66,8 +67,9 @@ func (s *Server) authorizedSocket(w http.ResponseWriter, r *http.Request, t stri
 			denied = "UNAUTHENTICATED"
 			return
 		}
-		d, ok := deviceBy(u, k.Device)
-		if !ok || d.Revoked || d.Version != k.Version || !u.get("family", k.Family, &f) || f.Revoked || f.Until <= u.now.Unix() || d.Owner != f.Account || (f.GuestDevice != "" && f.GuestDevice != d.ID) {
+		row, ok := storedDeviceBy(u, k.Device)
+		d := row.device
+		if !ok || d.Revoked || d.Version != k.Version || !u.get("family", k.Family, &f) || !s.familyActive(u, f) || d.Owner != f.Account || (f.GuestDevice != "" && f.GuestDevice != d.ID) {
 			denied = "UNAUTHENTICATED"
 			return
 		}
@@ -79,6 +81,11 @@ func (s *Server) authorizedSocket(w http.ResponseWriter, r *http.Request, t stri
 		p = &peer{region: region, id: d.ID, owner: d.Owner, family: f.ID, version: d.Version, c: c, out: make(chan []byte, 128), done: make(chan struct{}), wake: map[string]bool{}, last: u.now}
 		if f.GuestDevice != "" {
 			p.guestUntil = f.Until
+		} else if row.Client != client {
+			// The authenticated signaling endpoint identifies the client even for
+			// old registrations and browsers that omitted Origin on the POST.
+			row.Client = client
+			u.put("device", d.ID, row, 0)
 		}
 		u.del("socket", keyHash(t))
 		for _, k := range u.keys("wake") {
@@ -170,7 +177,7 @@ func (s *Server) writer(p *peer) {
 	for {
 		select {
 		case <-p.done:
-			p.c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(p.closeCode, ""), time.Now().Add(time.Second))
+			p.c.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(p.closeCode, p.closeReason), time.Now().Add(time.Second))
 			return
 		case data := <-p.out:
 			select {
@@ -318,7 +325,7 @@ func (s *Server) receive(p *peer, raw []byte) {
 		}
 		d, found := deviceBy(u, p.id)
 		var fam family
-		if !found || d.Revoked || d.Version != p.version || !u.get("family", p.family, &fam) || fam.Revoked || fam.Until <= u.now.Unix() {
+		if !found || d.Revoked || d.Version != p.version || !u.get("family", p.family, &fam) || !s.familyActive(u, fam) {
 			s.invalidate(u, p.id)
 			return
 		}

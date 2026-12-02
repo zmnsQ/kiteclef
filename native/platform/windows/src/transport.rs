@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use std::io::{Read, Write};
 
-/// FFmpeg sends video PID 256, with one H.264 access unit per PES start.
+/// FFmpeg sends video PID 256, with one H.264 or HEVC access unit per PES start.
 /// Strip both TS adaptation padding and PES headers before handing data to RTP.
 pub fn demux(mut input: impl Read, mut out: impl Write, mut header: bool) -> Result<()> {
     let mut packet = [0u8; 188];
@@ -108,6 +108,81 @@ mod tests {
             &out[4..],
             &[0, 0, 0, 7, 0, 0, 1, 0x65, 1, 2, 3, 0, 0, 0, 5, 0, 0, 1, 0x41, 8]
         );
+    }
+    // FFmpeg/libx265 testsrc2, 64x48, three frames, GOP 2, no B frames.
+    // ffprobe independently reports PES payload sizes 906, 20, 844.
+    const HEVC_TS: &[u8] = include_bytes!("../tests/data/hevc-3frames.ts");
+
+    fn hevc_units() -> Vec<Vec<u8>> {
+        let mut framed = Vec::new();
+        demux(HEVC_TS, &mut framed, true).unwrap();
+        let mut payload = framed.strip_prefix(b"RDS1").unwrap();
+        let mut units = Vec::new();
+        while !payload.is_empty() {
+            let (prefix, rest) = payload.split_at(4);
+            let size = u32::from_be_bytes(prefix.try_into().unwrap()) as usize;
+            let (unit, next) = rest.split_at(size);
+            units.push(unit.to_vec());
+            payload = next;
+        }
+        units
+    }
+
+    #[test]
+    fn preserves_hevc_parameter_sets_and_access_unit_boundaries() {
+        let units = hevc_units();
+        assert_eq!(
+            units.iter().map(Vec::len).collect::<Vec<_>>(),
+            [906, 20, 844]
+        );
+        for (unit, expected_types) in
+            units
+                .iter()
+                .zip([&[35, 32, 33, 34, 20][..], &[35, 1], &[35, 32, 33, 34, 21]])
+        {
+            let nal_types: Vec<_> = unit
+                .windows(4)
+                .filter(|w| w[..3] == [0, 0, 1])
+                .map(|w| (w[3] >> 1) & 63)
+                .collect();
+            assert_eq!(nal_types, expected_types);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an FFmpeg HEVC decoder on PATH"]
+    fn hevc_annex_b_decodes_to_the_same_pixels_as_the_transport() {
+        use std::{fs, process::Command};
+        let folder = tempfile::tempdir().unwrap();
+        let ts = folder.path().join("source.ts");
+        let raw = folder.path().join("demuxed.h265");
+        fs::write(&ts, HEVC_TS).unwrap();
+        fs::write(&raw, hevc_units().concat()).unwrap();
+        let decode = |path: &std::path::Path, format: &str| {
+            let output = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-f", format, "-i"])
+                .arg(path)
+                .args([
+                    "-fps_mode",
+                    "passthrough",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output.stdout
+        };
+        let frames = decode(&raw, "hevc");
+        assert_eq!(frames.len(), 3 * 64 * 48 * 3 / 2);
+        assert_eq!(frames, decode(&ts, "mpegts"));
     }
     #[test]
     fn rejects_short_transport_and_incomplete_pes() {

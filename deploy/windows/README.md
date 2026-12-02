@@ -34,7 +34,7 @@ rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
 
 ## 手动 CI
 
-[手动 CI 模板](../../docs/examples/ci.yml) 包含两个 Windows 作业。仓库维护者可以将模板放入 `.github/workflows/ci.yml`，然后在 GitHub Actions 中选择 **Kiteclef CI → Run workflow**。两个 Windows 作业默认均使用 `windows-latest`，分别上传 `Kiteclef-windows-x64` 和 `Kiteclef-windows-arm64`。每个 artifact 内含对应架构的 ZIP、Inno 安装程序和未签名 MSIX。Flutter 测试和 Rust 测试在宿主架构上运行，x64 交叉任务另外编译 ARM64 测试程序并检查 Clippy。分配了原生 ARM64 runner 的仓库可将 `windows_arm_runner` 设为 `windows-11-arm` 直接执行该架构的测试。该版本的 Windows Flutter SDK 归档列表只提供 x64；原生任务从相同框架提交引导 ARM64 Dart SDK。[Flutter Windows 发布清单](https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json)
+在 GitHub Actions 中运行 **Kiteclef CI → Run workflow**。两个 Windows 作业默认均使用 `windows-latest`，分别上传 `Kiteclef-windows-x64` 和 `Kiteclef-windows-arm64`。每个 artifact 内含对应架构的 ZIP、Inno 安装程序和未签名 MSIX。Flutter 测试和 Rust 测试在宿主架构上运行，x64 交叉任务另外编译 ARM64 测试程序并检查 Clippy。分配了原生 ARM64 runner 的仓库可将 `windows_arm_runner` 设为 `windows-11-arm` 直接执行该架构的测试。该版本的 Windows Flutter SDK 归档列表只提供 x64；原生任务从相同框架提交引导 ARM64 Dart SDK。[Flutter Windows 发布清单](https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json)
 
 ## 品牌和升级
 
@@ -92,7 +92,7 @@ try {
 
 ### 已验证的 Windows 环境
 
-Win11 ARM64 上已用两套架构夹具分别生成并解包 ZIP、Inno EXE 和 MSIX。每种架构的 15 个共同文件逐一通过 SHA-256 比对，安装器的架构限制和四层主图标、MSIX 架构和三张品牌 PNG 均已核对。混入另一架构的 DLL 或 EXE、缺少融合窗口程序、双架构批次中途失败四项均被拦截，输出目录没有部分成品。
+Win11 ARM64 上已用两套架构夹具分别生成并解包 ZIP、Inno EXE 和 MSIX。每种架构的 15 个共同文件逐一通过 SHA-256 比对，安装器的架构限制和四层主图标、MSIX 架构和三张品牌 PNG 均已核对。混入另一架构的 DLL 或 EXE、缺少融合窗口程序、双架构批次中途失败四项均被拦截，输出目录没有部分成品。[双架构验包记录](build/t038-dual-arch-verification.json)
 
 Windows 11 ARM64（26300.9974，Parallels WDDM）实际执行了 x64 程序。交互会话报告 2894×1578、60 Hz，采集得到 18,266,928 字节 BGRA。Flutter 3.50.1 测试窗口完成了 DXGI 纹理提交、引擎取帧与注销。SendInput 测试窗口收到 F23 按下和松开，Session 0 运行同一辅助程序时，采集与输入均被拒绝。
 

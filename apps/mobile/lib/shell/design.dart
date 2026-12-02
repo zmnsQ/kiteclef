@@ -1,35 +1,80 @@
 import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
-const ink = Color(0xff27272a),
-    muted = Color(0xff6c6565),
-    accent = Color(0xffb93f30),
-    paper = Color(0xfff7f5f2);
+import 'flat_art.dart' show FlatCover, FlatIllustration, KiteMark;
+
+/// Kiteclef "Modern Airy Flat" tokens, shared with the desktop client.
+const ink = Color(0xff0f172a),
+    muted = Color(0xff475467),
+    accent = Color(0xffd63f2a),
+    accentInk = Color(0xffc2351f),
+    paper = Color(0xfff7f8fa),
+    hairline = Color(0xffe4e7ec),
+    success = Color(0xff067647);
 final theme = ThemeData(
   colorScheme: ColorScheme.fromSeed(seedColor: accent).copyWith(
     primary: accent,
+    onPrimary: Colors.white,
     surface: Colors.white,
     onSurface: ink,
-    secondaryContainer: const Color(0xfff5dfd9),
-    onSecondaryContainer: const Color(0xff662b24),
+    onSurfaceVariant: muted,
+    surfaceTint: Colors.transparent,
+    outline: hairline,
+    outlineVariant: hairline,
+    secondaryContainer: const Color(0xfffdefeb),
+    onSecondaryContainer: accentInk,
   ),
   scaffoldBackgroundColor: paper,
-  dividerColor: const Color(0xffe8e3e1),
+  dividerColor: hairline,
+  appBarTheme: const AppBarTheme(
+    backgroundColor: paper,
+    surfaceTintColor: Colors.transparent,
+    foregroundColor: ink,
+    elevation: 0,
+    scrolledUnderElevation: 0,
+  ),
   inputDecorationTheme: InputDecorationTheme(
     filled: true,
-    fillColor: const Color(0xfff5f2f0),
+    fillColor: Colors.white,
+    hintStyle: const TextStyle(color: Color(0xff667085)),
     border: OutlineInputBorder(
       borderRadius: BorderRadius.circular(14),
-      borderSide: BorderSide.none,
+      borderSide: const BorderSide(color: hairline),
+    ),
+    enabledBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: const BorderSide(color: hairline),
+    ),
+    focusedBorder: OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: const BorderSide(color: accent, width: 1.4),
     ),
   ),
   filledButtonTheme: FilledButtonThemeData(
     style: FilledButton.styleFrom(
       minimumSize: const Size(48, 48),
+      elevation: 0,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
     ),
   ),
-  snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+  outlinedButtonTheme: OutlinedButtonThemeData(
+    style: OutlinedButton.styleFrom(
+      foregroundColor: ink,
+      side: const BorderSide(color: hairline),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    ),
+  ),
+  navigationBarTheme: NavigationBarThemeData(
+    backgroundColor: Colors.white,
+    surfaceTintColor: Colors.transparent,
+    indicatorColor: const Color(0xfffdefeb),
+    elevation: 0,
+  ),
+  snackBarTheme: SnackBarThemeData(
+    behavior: SnackBarBehavior.floating,
+    backgroundColor: ink,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+  ),
 );
 String platformName(Object? key) =>
     const {
@@ -51,13 +96,7 @@ class Panel extends StatelessWidget {
     decoration: BoxDecoration(
       color: Colors.white,
       borderRadius: BorderRadius.circular(22),
-      boxShadow: [
-        BoxShadow(
-          color: ink.withValues(alpha: .07),
-          blurRadius: 22,
-          offset: const Offset(0, 7),
-        ),
-      ],
+      border: Border.all(color: hairline),
     ),
     child: Material(type: MaterialType.transparency, child: child),
   );
@@ -88,8 +127,11 @@ class StatusPill extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
     decoration: BoxDecoration(
-      color: online ? const Color(0xffe1f5dc) : const Color(0xffebeeeb),
+      color: online ? const Color(0xffecfdf3) : Colors.white,
       borderRadius: BorderRadius.circular(20),
+      border: Border.all(
+        color: online ? const Color(0xffabefc6) : hairline,
+      ),
     ),
     child: Row(
       mainAxisSize: MainAxisSize.min,
@@ -109,12 +151,12 @@ class StatusPill extends StatelessWidget {
               height: 6,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: online ? const Color(0xff40804e) : muted,
+                color: online ? const Color(0xff12a150) : const Color(0xff98a2b3),
                 boxShadow: [
                   if (online)
                     BoxShadow(
                       color: const Color(
-                        0xff4bb276,
+                        0xff12a150,
                       ).withValues(alpha: .40 - .22 * glow),
                       blurRadius: 3 + 3 * glow,
                       spreadRadius: 2 * glow,
@@ -130,7 +172,7 @@ class StatusPill extends StatelessWidget {
           style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w700,
-            color: online ? const Color(0xff276342) : muted,
+            color: online ? success : muted,
           ),
         ),
       ],
@@ -138,23 +180,43 @@ class StatusPill extends StatelessWidget {
   );
 }
 
+/// Flat brand art. Historical asset names map onto vector glyphs so callers
+/// stay unchanged; nothing here loads raster 3D renders any more.
+IconData brandGlyph(String name) => switch (name) {
+  'nav_devices' || 'empty_devices_alpha' => Icons.devices_rounded,
+  'nav_assist' => Icons.support_agent_rounded,
+  'nav_settings' => Icons.tune_rounded,
+  'nav_terminal' => Icons.terminal_rounded,
+  'nav_transfer' => Icons.drive_file_move_outline,
+  'nav_tunnel' => Icons.lan_outlined,
+  'nav_gaming' => Icons.sports_esports_outlined,
+  'nav_peripherals' => Icons.usb_rounded,
+  'badge_security' => Icons.verified_user_outlined,
+  _ => Icons.widgets_outlined,
+};
+
 class BrandArtwork extends StatelessWidget {
   const BrandArtwork(this.name, {super.key, required this.size});
   final String name;
   final double size;
 
   @override
-  Widget build(BuildContext context) => Image.asset(
-    'assets/$name.png',
-    width: size,
-    height: size,
-    cacheWidth: (size * MediaQuery.devicePixelRatioOf(context)).ceil().clamp(
-      1,
-      1024,
-    ),
-    fit: BoxFit.contain,
-    excludeFromSemantics: true,
-  );
+  Widget build(BuildContext context) {
+    if (name == 'kiteclef_logo_mark_alpha') return KiteMark(size: size);
+    if (size >= 72) return FlatIllustration(icon: brandGlyph(name), size: size);
+    return ExcludeSemantics(
+      child: Container(
+        width: size,
+        height: size,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: const Color(0xfffdefeb),
+          borderRadius: BorderRadius.circular(size * .3),
+        ),
+        child: Icon(brandGlyph(name), color: accent, size: size * .52),
+      ),
+    );
+  }
 }
 
 class DeviceCover extends StatelessWidget {
@@ -189,43 +251,20 @@ class DeviceCover extends StatelessWidget {
           builder: (_, box) => Stack(
             fit: StackFit.expand,
             children: [
-              if (desktop) ...[
-                Image.asset(
-                  'assets/cover_$platform.png',
-                  cacheWidth: 1100,
-                  fit: BoxFit.cover,
-                  excludeFromSemantics: true,
-                ),
-                const DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: [Color(0x700e1320), Colors.transparent],
-                      stops: [0, .75],
-                    ),
-                  ),
-                ),
-              ] else ...[
-                DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      colors: art == null
-                          ? const [Color(0xff2b373c), Color(0xff909b9e)]
-                          : const [Color(0xfffaf6f2), Color(0xffece5dc)],
-                    ),
-                  ),
-                ),
+              FlatCover(platform: art == null ? platform : null),
+              if (!desktop)
                 Positioned(
-                  right: box.maxWidth * .02,
-                  top: 8,
-                  bottom: 8,
-                  width: box.maxWidth * .4,
-                  child: Image.asset(
-                    'assets/$illustration.png',
-                    fit: BoxFit.contain,
-                    excludeFromSemantics: true,
+                  right: box.maxWidth * .03,
+                  top: 10,
+                  bottom: 10,
+                  width: box.maxWidth * .36,
+                  child: Center(
+                    child: FlatIllustration(
+                      icon: brandGlyph(illustration),
+                      size: (height - 20).clamp(40.0, 150.0).toDouble(),
+                    ),
                   ),
                 ),
-              ],
               Align(
                 alignment: Alignment.centerLeft,
                 child: SizedBox(

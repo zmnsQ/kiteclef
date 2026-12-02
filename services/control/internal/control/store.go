@@ -97,6 +97,19 @@ func (t *memoryTx) Keys(b string) ([]string, error) {
 func (t *memoryTx) Prune(now int64) error {
 	for k, r := range t.base {
 		if r.expires > 0 && r.expires <= now {
+			// A spent refresh digest must still identify a family whose
+			// lifetime has slid past this credential's original expiry.
+			if k.bucket == "refresh" {
+				var c credential
+				if err := json.Unmarshal(r.value, &c); err != nil {
+					return err
+				}
+				if f := t.base[rowKey{"family", c.Family}]; c.Spent && f.expires > now {
+					r.expires = f.expires
+					t.changes[k] = r
+					continue
+				}
+			}
 			t.changes[k] = row{}
 		}
 	}
@@ -170,12 +183,23 @@ func (p pgTx) Keys(b string) ([]string, error) {
 	return keys, r.Err()
 }
 func (p pgTx) Prune(now int64) error {
+	// Keep replay detection intact for sliding families without extending
+	// the lifetime of unused bearer credentials.
+	_, err := p.t.ExecContext(p.ctx, `UPDATE control_records AS r SET expires=f.expires
+        FROM control_records AS f
+        WHERE r.bucket='refresh' AND r.expires>0 AND r.expires<=$1
+          AND r.value->>'Spent'='true' AND f.bucket='family'
+          AND f.id=r.value->>'Family' AND f.expires>$1`, now)
+	if err != nil {
+		return err
+	}
 	_, e := p.t.ExecContext(p.ctx, "DELETE FROM control_records WHERE expires>0 AND expires<=$1", now)
 	return e
 }
 
 // unit retains the first storage error; callers never publish events before commit.
 type unit struct {
+	adminActor string
 	auditedEnd map[string]bool
 	r          Records
 	err        error

@@ -78,8 +78,8 @@ func validateProductionOptions(c *Options) error {
 		return errors.New("too many registration invites")
 	}
 	for _, code := range c.InviteCodes {
-		if len(code) < 12 || len(code) > 128 {
-			return errors.New("registration invite must contain 12 to 128 characters")
+		if !shortInvite(code) && (len(code) < 12 || len(code) > 128) {
+			return errors.New("registration invites must be six uppercase letters or digits, or a legacy code of 12 to 128 bytes")
 		}
 	}
 	if len(c.TURNURLs) > 8 {
@@ -222,8 +222,18 @@ func (s *Server) regions(now time.Time) []M {
 	}
 	return regions
 }
-func (s *Server) instance(now time.Time) M {
-	return M{"registration_mode": s.cfg.RegistrationMode, "version": "v1", "stun_urls": append([]string{}, s.cfg.STUNURLs...), "relay_regions": s.regions(now)}
+func (s *Server) instance(u *unit) M {
+	v := M{"registration_mode": s.registrationMode(u), "version": "v1", "stun_urls": append([]string{}, s.cfg.STUNURLs...), "relay_regions": s.regions(u.now)}
+	if s.cfg.EmailSender != nil {
+		v["registration_email_verification"] = true
+	}
+	if s.cfg.LoginEmailSender != nil {
+		v["login_email_2fa"] = true
+	}
+	if s.cfg.LatestRelease != nil {
+		v["latest_release"] = s.cfg.LatestRelease
+	}
+	return v
 }
 func period(t time.Time) string          { return t.UTC().Format("2006-01") }
 func quotaKey(id string, u *unit) string { return period(u.now) + ":" + id }

@@ -1,14 +1,18 @@
 //! Private JSON-RPC 2.0 transport inherited from the parent desktop application.
+mod auth;
 mod connection;
 mod device;
 mod diagnostics;
+mod display_control;
 mod features;
 mod guest;
 mod office;
 mod pairings;
 mod permissions;
+mod profiles;
 mod session;
 mod telemetry;
+mod virtual_display;
 mod wake;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use rd_identity::{verify_frame, DeviceKeypair};
@@ -134,6 +138,10 @@ struct Node {
     local_signals: std::collections::VecDeque<Uuid>,
     login: Option<Login>,
     ws: Option<JoinHandle<()>>,
+    pending_login: Option<auth::PendingLogin>,
+    last_account: Option<auth::Account>,
+    identity_dir: PathBuf,
+    signal_gate: Option<oneshot::Receiver<()>>,
     pending: Option<Pending>,
     active: Option<Active>,
     tx: mpsc::Sender<Incoming>,
@@ -144,41 +152,90 @@ struct Node {
     relay: bool,
 }
 impl Node {
-    async fn login(&mut self, p: &Value, guest: bool) -> Result<Value> {
+    fn idle(
+        mode: NodeMode,
+        source: &str,
+        os_input: bool,
+        root: PathBuf,
+        identity_dir: PathBuf,
+        tx: mpsc::Sender<Incoming>,
+    ) -> Self {
+        Self {
+            mode,
+            policy: device::IncomingPolicy::fixed(false),
+            local_signals: Default::default(),
+            login: None,
+            ws: None,
+            pending_login: None,
+            last_account: None,
+            signal_gate: None,
+            identity_dir,
+            pending: None,
+            active: None,
+            tx,
+            root,
+            source: source.into(),
+            os_input,
+            local: std::env::var_os("RD_LOOPBACK_ICE").is_some(),
+            relay: std::env::var("RD_FORCE_TURN")
+                .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")),
+        }
+    }
+    async fn start_guest_login(&mut self, p: &Value) -> Result<Value> {
         ensure!(self.login.is_none(), "CONFLICT: already signed in");
         ensure!(
-            !guest || self.mode.supports(Role::Host),
+            self.mode.supports(Role::Host),
             "FORBIDDEN: guest must be a host"
         );
-        let base = p["server"]
-            .as_str()
-            .or_else(|| p["server_url"].as_str())
-            .context("INVALID_MESSAGE: missing server")?
-            .trim_end_matches('/');
+        let (server, ca, c) = auth::control_endpoint(p)?;
+        let key = DeviceKeypair::generate();
+        let credentials = c.start_guest(&key.public_key_b64()).await?;
+        self.pending_login = None;
+        let prepared = auth::Prepared {
+            server,
+            ca,
+            control: c,
+            account_id: credentials.tokens.account_id,
+            name: self.auth_name(p),
+            account: None,
+        };
+        self.online(
+            prepared,
+            Some((credentials.device_id, key, credentials.tokens.refresh_token)),
+        )
+        .await
+    }
+    async fn online(
+        &mut self,
+        prepared: auth::Prepared,
+        guest_auth: Option<(Uuid, DeviceKeypair, String)>,
+    ) -> Result<Value> {
+        let auth::Prepared {
+            server,
+            ca,
+            control: c,
+            account_id,
+            name,
+            account,
+        } = prepared;
+        let base = server.as_str();
+        let guest = guest_auth.is_some();
         let mut signal_url = reqwest::Url::parse(&reqwest_url(base)?)?;
         if let Ok(region) = std::env::var("RD_RELAY_REGION") {
             if !region.is_empty() {
                 signal_url.query_pairs_mut().append_pair("region", &region);
             }
         }
-        let ca = std::env::var_os("RD_CA_DER")
-            .map(std::fs::read)
-            .transpose()?;
-        let c = if let Some(der) = &ca {
-            ControlClient::with_ca(base, der)?
-        } else {
-            ControlClient::new(base)
-        };
         let guest_expires = guest.then(|| tokio::time::Instant::now() + Duration::from_secs(3600));
-        let (tokens, dir, dev, key) = if guest {
-            let key = DeviceKeypair::generate();
-            let credentials = c.start_guest(&key.public_key_b64()).await?;
-            (credentials.tokens, None, credentials.device_id, key)
+        let (dir, dev, key, guest_refresh) = if let Some((id, key, refresh)) = guest_auth {
+            (None, id, key, Some(refresh))
         } else {
-            let tokens = c.login(val(p, "email")?, val(p, "password")?).await?;
-            let dir = device::directory(self.mode, &self.root);
-            let (dev, key) = device::identity(dir.as_deref(), base, tokens.account_id, self.mode)?;
-            (tokens, dir, dev, key)
+            let persistent = self.mode == NodeMode::Bidirectional
+                || std::env::var_os("RD_IDENTITY_DIR").is_some()
+                || account.as_ref().is_some_and(|a| a.delay.is_some());
+            let dir = persistent.then(|| self.identity_dir.clone());
+            let (id, key) = device::identity(dir.as_deref(), base, account_id, self.mode)?;
+            (dir, id, key, None)
         };
         let epoch = Uuid::new_v4();
         let socket = connection::Connection {
@@ -186,7 +243,7 @@ impl Node {
             guest,
             control: c.clone(),
             id: dev,
-            account: tokens.account_id,
+            account: account_id,
             key: key.clone(),
             url: signal_url.to_string(),
             ca,
@@ -194,7 +251,7 @@ impl Node {
         let incoming_file = dir
             .as_deref()
             .filter(|_| self.mode == NodeMode::Bidirectional)
-            .map(|dir| device::incoming_path(dir, base, tokens.account_id, dev));
+            .map(|dir| device::incoming_path(dir, base, account_id, dev));
         let policy = match &incoming_file {
             Some(path) => device::load_incoming(path)?,
             None if guest => guest::policy(true),
@@ -216,39 +273,39 @@ impl Node {
                     Err(e) => return Err(e.into()),
                 }
             };
-            let device = match existing {
-                Some(d) => d,
-                None => {
-                    let ch = c.create_device_challenge(dev).await?;
-                    ensure!(
-                        ch.device_id == dev
-                            && ch.account_id == tokens.account_id
-                            && ch.purpose == "register",
-                        "invalid registration challenge"
-                    );
-                    c.register_device(&Register {
-                        device_id: dev,
-                        display_name: p["name"]
-                            .as_str()
-                            .or_else(|| p["display_name"].as_str())
-                            .unwrap_or(match self.mode {
-                                NodeMode::Bidirectional => "Desktop",
-                                NodeMode::Fixed(Role::Host) => "Host",
-                                NodeMode::Fixed(Role::Viewer) => "Viewer",
-                            })
-                            .into(),
-                        platform: std::env::consts::OS.into(),
-                        public_key: public.clone(),
-                        challenge_id: ch.challenge_id,
-                        proof: key.sign_device_proof(&serde_json::to_value(&ch)?, &public)?,
-                    })
-                    .await?
-                }
-            };
+            let device =
+                match existing {
+                    Some(d) => d,
+                    None => {
+                        let ch = c.create_device_challenge(dev).await?;
+                        ensure!(
+                            ch.device_id == dev
+                                && ch.account_id == account_id
+                                && ch.purpose == "register",
+                            "invalid registration challenge"
+                        );
+                        let registration = Register {
+                            device_id: dev,
+                            display_name: name.clone(),
+                            platform: std::env::consts::OS.into(),
+                            public_key: public.clone(),
+                            challenge_id: ch.challenge_id,
+                            proof: key.sign_device_proof(&serde_json::to_value(&ch)?, &public)?,
+                        };
+                        match c.register_device(&registration).await {
+                            Ok(device) => device,
+                            // A second process may have registered this identity since GET.
+                            Err(rd_session::control::ControlError::Status {
+                                status: 409, ..
+                            }) if !guest => c.get_device(dev).await?,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                };
+            ensure!(!device.revoked, "EXPIRED: device revoked");
             ensure!(
-                !device.revoked
-                    && device.device_id == dev
-                    && device.account_id == tokens.account_id
+                device.device_id == dev
+                    && device.account_id == account_id
                     && device.public_key == public
                     && device.key_version > 0,
                 "device revoked or identity changed"
@@ -291,14 +348,26 @@ impl Node {
         let pairings = Arc::new(pairings::Pairings::new(
             dir.as_deref(),
             base,
-            tokens.account_id,
+            account_id,
             me,
             &public,
         ));
         let (wire, out) = mpsc::channel(128);
         let tx = self.tx.clone();
+        let gate = self.signal_gate.take();
         self.ws = Some(tokio::spawn(async move {
-            let work = socket.run(ws, tokens.refresh_token, out, tx.clone(), targets);
+            if let Some(gate) = gate {
+                if gate.await.is_err() {
+                    return;
+                }
+            }
+            let work = socket.run(
+                ws,
+                connection::Renewal::new(account, guest_refresh),
+                out,
+                tx.clone(),
+                targets,
+            );
             let result = if let Some(until) = guest_expires {
                 tokio::time::timeout_at(until, work)
                     .await
@@ -316,7 +385,7 @@ impl Node {
             epoch,
             guest,
             terminal_registry: Arc::default(),
-            account: tokens.account_id,
+            account: account_id,
             key_version: dev.key_version,
             pairings,
             incoming_file,
@@ -330,7 +399,7 @@ impl Node {
         let mut result = json!({"device_id":me,"public_key":public,"key_version":dev.key_version});
         if guest {
             result["guest"] = json!(true);
-            result["account_id"] = json!(tokens.account_id);
+            result["account_id"] = json!(account_id);
             result["allow_incoming"] = json!(true);
         }
         if guest || self.mode == NodeMode::Bidirectional {
@@ -758,31 +827,28 @@ impl Node {
         Ok(())
     }
     async fn rpc(&mut self, m: &str, p: &Value) -> Result<Value> {
-        if matches!(m, "login" | "guest.start") {
-            return self.login(p, m == "guest.start").await;
-        }
-        if m == "guest.stop" {
-            return self.stop_guest().await;
-        }
-        if m == "account.register" {
-            ensure!(self.login.is_none(), "CONFLICT: already signed in");
-            let base = val(p, "server")?;
-            reqwest_url(base)?;
-            let ca = std::env::var_os("RD_CA_DER")
-                .map(std::fs::read)
-                .transpose()?;
-            let c = if let Some(der) = ca {
-                ControlClient::with_ca(base, &der)?
-            } else {
-                ControlClient::new(base)
-            };
-            return Ok(c
-                .register_account(
-                    val(p, "email")?,
-                    val(p, "password")?,
-                    p["invite_code"].as_str(),
-                )
-                .await?);
+        match m {
+            "guest.start" => return self.start_guest_login(p).await,
+            "guest.stop" => return self.stop_guest().await,
+            "login"
+            | "logout"
+            | "auth.restore"
+            | "login.email_code"
+            | "login.verify"
+            | "auth.trusted_devices"
+            | "auth.revoke_trusted_device"
+            | "account.register"
+            | "register"
+            | "account.registration_policy"
+            | "instance.get" => return self.auth_rpc(m, p).await,
+            "account.email_code" => {
+                ensure!(self.login.is_none(), "CONFLICT: already signed in");
+                let (_, _, control) = auth::control_endpoint(p)?;
+                return Ok(control
+                    .registration_email_code(val(p, "email")?, p["invite_code"].as_str())
+                    .await?);
+            }
+            _ => {}
         }
         if m == "engine.probe" {
             let role = match p["role"].as_str() {
@@ -1022,28 +1088,34 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
     let root = std::env::var_os("RD_INBOX")
         .context("RD_INBOX must point to a private download directory")?;
     let (tx, mut rx) = mpsc::channel(256);
-    let mut node = Node {
-        login: None,
-        mode,
-        policy: device::IncomingPolicy::fixed(false),
-        local_signals: Default::default(),
-        ws: None,
-        pending: None,
-        active: None,
-        tx,
-        root: root.into(),
-        source: source.into(),
-        os_input,
-        local: std::env::var_os("RD_LOOPBACK_ICE").is_some(),
-        relay: std::env::var("RD_FORCE_TURN")
-            .is_ok_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")),
-    };
+    let root = PathBuf::from(root);
+    let identity_dir =
+        device::directory(mode, &root).unwrap_or_else(|| root.join(".node-identity"));
+    let mut node = Node::idle(mode, source, os_input, root, identity_dir, tx);
+    let mut restores = tokio::task::JoinSet::new();
+    let mut cancel_restore = None;
     let mut inventory = tokio::task::JoinSet::new();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         let expiration = node.pending.as_ref().map(|p| p.deadline);
         tokio::select! {biased;
             _ = async { if let Some(at)=expiration {tokio::time::sleep_until(at).await} else {std::future::pending::<()>().await} } => {node.clear_pending("expired");}
+            Some(ready)=restores.join_next() => {
+                let (rid, mut staged, outcome, release): (_, Node, Result<Value>, oneshot::Sender<()>) = ready?;
+                if cancel_restore.take().is_some() && node.login.is_none() {
+                    if outcome.as_ref().is_ok_and(|v| v["restored"] == true) {
+                        node.pending_login = None;
+                        node.login = staged.login.take();
+                        node.ws = staged.ws.take();
+                        node.policy = staged.policy;
+                        node.last_account = staged.last_account.take();
+                        let _ = release.send(());
+                    }
+                    reply_rpc(rid, outcome);
+                } else {
+                    reply_rpc(rid, Ok(json!({"restored":false})));
+                }
+            }
             Some(msg) = rx.recv() => {
                 if let Err(e)=node.incoming(msg).await {node.end(&e.to_string()).await;}
             }
@@ -1062,15 +1134,61 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
                 if node.login.as_ref().is_some_and(|l|l.guest) && !guest::method_allowed(method) {
                     reply_rpc(rid,Err(anyhow!("FORBIDDEN: guest is limited to incoming assistance")));continue;
                 }
+                if method == "auth.restore" && node.login.is_none() {
+                    if !restores.is_empty() {
+                        reply_rpc(rid, Err(anyhow!("CONFLICT: restore already in progress")));
+                        continue;
+                    }
+                    let mut staged = Node::idle(node.mode, &node.source, node.os_input, node.root.clone(), node.identity_dir.clone(), node.tx.clone());
+                    let (release, gate) = oneshot::channel();
+                    staged.signal_gate = Some(gate);
+                    let (sender, cancel) = oneshot::channel();
+                    cancel_restore = Some(sender);
+                    let params = p.clone();
+                    restores.spawn(async move {
+                        let outcome = staged.restore_auth(&params, Some(cancel)).await;
+                        (rid, staged, outcome, release)
+                    });
+                    continue;
+                }
+                if matches!(method, "login" | "login.verify" | "guest.start" | "logout" | "account.register" | "register") {
+                    cancel_restore.take();
+                }
                 if method=="usb.devices" {
                     if node.login.is_none(){reply_rpc(rid,Err(anyhow!("FORBIDDEN: login required")));continue}
                     if inventory.len()>=3{reply_rpc(rid,Err(anyhow!("CONFLICT: platform queries busy")));continue}
                     inventory.spawn(async move{reply_rpc(rid,features::usb_devices().await)});continue
                 }
-                if matches!(method,"displays.list"|"platform.permissions"|"platform.probe"|"virtual_display.list"){
-                    if !node.mode.supports(Role::Host) || node.login.is_none(){reply_rpc(rid,Err(anyhow!("FORBIDDEN: authenticated local Host required")));continue}
+                if method=="virtual_display.list" && p.get("target").is_some() && !matches!(p["target"].as_str(), Some("host"|"local")) {
+                    reply_rpc(rid,Err(anyhow!("INVALID_MESSAGE: expected target host or local")));continue
+                }
+                let local_vdd_list = method == "virtual_display.list" && p["target"] != "host"
+                    && (p.get("sid").is_none() || (p["target"]=="local" && node.active.as_ref().is_some_and(|a|a.role==Role::Viewer)));
+                if matches!(method,"displays.list"|"platform.permissions"|"platform.probe") || local_vdd_list {
+                    if node.login.is_none() || !(node.mode.supports(Role::Host) || local_vdd_list && p["target"]=="local") {
+                        reply_rpc(rid,Err(anyhow!("FORBIDDEN: authenticated local device required")));continue
+                    }
                     if inventory.len()>=3{reply_rpc(rid,Err(anyhow!("CONFLICT: platform queries busy")));continue}
                     let operation=method.to_owned();inventory.spawn(async move{reply_rpc(rid,platform_inventory(&operation).await)});continue
+                }
+                // A headless Windows host can provision its base display before screen preflight.
+                if node.active.is_none() && p.get("sid").is_none() && matches!(method,"virtual_display.create"|"virtual_display.remove") {
+                    let local = p.get("target").is_none_or(|v|v=="local");
+                    if !cfg!(windows) || !node.mode.supports(Role::Host) || node.login.is_none() || !local {
+                        reply_rpc(rid,Err(anyhow!("FORBIDDEN: authenticated local Windows Host required")));continue
+                    }
+                    if p["auto_remove_on_disconnect"] != false || p.get("select").is_some_and(|v|v!=false) {
+                        reply_rpc(rid,Err(anyhow!("INVALID_MESSAGE: idle operation requires explicit persistent mode")));continue
+                    }
+                    if inventory.len()>=3 {reply_rpc(rid,Err(anyhow!("CONFLICT: platform queries busy")));continue}
+                    let mode=virtual_display::Mode::read(p);
+                    let create=method=="virtual_display.create";
+                    inventory.spawn(async move {reply_rpc(rid,async {
+                        let mut v=virtual_display::persistent(create,mode?).await?;
+                        v["selected"]=json!(false);
+                        v["auto_remove_on_disconnect"]=json!(false);
+                        Ok(v)
+                    }.await)});continue
                 }
                 let permissions_method = matches!(method, "session.permissions.get"|"session.permissions.set");
                 if permissions_method && node.login.is_none() {
@@ -1080,7 +1198,7 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
                     reply_rpc(rid, Err(anyhow!("STALE_GENERATION")));continue;
                 }
                 let session_method=features::family(method).is_some() || permissions_method || method.starts_with("input.") || method.starts_with("clipboard.") ||
-                    method.starts_with("file.") || matches!(method,"preview.presented"|"stats"|"privacy.set"|"mute.set"|"host_input_lock.set"|"media.profile.request"|"media.profile.set"|"display.select"|"virtual_display.create"|"virtual_display.remove");
+                    method.starts_with("file.") || matches!(method,"preview.presented"|"stats"|"privacy.set"|"mute.set"|"host_input_lock.set"|"media.profile.request"|"media.profile.set"|"display.select"|"virtual_display.list"|"virtual_display.allow"|"virtual_display.create"|"virtual_display.remove");
                 if session_method {
                     if let Some(a)=&node.active {
                         if p["sid"]!=a.sid.to_string() || p["generation"]!=1 {
@@ -1108,13 +1226,26 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
             }
         }
     }
+    drop(cancel_restore);
     if node.login.as_ref().is_some_and(|l| l.guest) {
         let _ = node.stop_guest().await;
     } else {
         node.end("parent exited").await;
     }
-    if let Some(ws) = node.ws {
-        ws.abort()
+    // On graceful frontend exit, finish an in-flight rotation before closing the socket.
+    // The last sender going away stops Connection::run without revoking account credentials.
+    drop(rx);
+    node.login.take();
+    if let Some(mut ws) = node.ws.take() {
+        if tokio::time::timeout(Duration::from_secs(16), &mut ws)
+            .await
+            .is_err()
+        {
+            ws.abort();
+        }
+    }
+    while let Some(done) = restores.join_next().await {
+        drop(done);
     }
     Ok(())
 }
@@ -1122,6 +1253,16 @@ fn reply_rpc(id: Value, r: Result<Value>) {
     match r {
         Ok(value) => line(json!({"jsonrpc":"2.0","id":id,"result":value})),
         Err(e) => {
+            if let Some(http) = e.downcast_ref::<auth::HttpError>() {
+                let mut data = json!({"code":http.code,"status":http.status});
+                if let Some(seconds) = http.retry_after {
+                    data["retry_after"] = json!(seconds);
+                }
+                line(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":http.to_string(),"data":data}}),
+                );
+                return;
+            }
             let message = format!("{e:#}");
             let code = match e.downcast_ref::<rd_session::control::ControlError>() {
                 Some(rd_session::control::ControlError::Status { code, .. }) => code.as_str(),

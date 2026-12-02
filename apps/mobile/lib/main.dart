@@ -11,17 +11,27 @@ import 'shell/design.dart';
 import 'shell/devices.dart';
 import 'shell/login.dart';
 import 'shell/session_permissions.dart';
+import 'shell/trusted_devices.dart';
+import 'updates/android_update.dart';
 import 'terminal/terminal_workspace.dart';
 import 'workbench/workbench.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const RemoteMobile());
+  runApp(const RemoteMobile(startupUpdate: androidUpdateCheck));
 }
 
+typedef UpdateCheck =
+    Future<void> Function(
+      BuildContext context,
+      String endpoint, {
+      required bool manual,
+    });
+
 class RemoteMobile extends StatelessWidget {
-  const RemoteMobile({super.key, this.account});
+  const RemoteMobile({super.key, this.account, this.startupUpdate});
   final Account? account;
+  final UpdateCheck? startupUpdate;
   @override
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
@@ -30,13 +40,14 @@ class RemoteMobile extends StatelessWidget {
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
     localizationsDelegates: GlobalMaterialLocalizations.delegates,
-    home: MobileHome(account: account),
+    home: MobileHome(account: account, startupUpdate: startupUpdate),
   );
 }
 
 class MobileHome extends StatefulWidget {
-  const MobileHome({super.key, this.account});
+  const MobileHome({super.key, this.account, this.startupUpdate});
   final Account? account;
+  final UpdateCheck? startupUpdate;
   @override
   State<MobileHome> createState() => _HomeState();
 }
@@ -44,6 +55,7 @@ class MobileHome extends StatefulWidget {
 class _HomeState extends State<MobileHome> {
   late final account = widget.account ?? Account();
   bool loading = true, inWorkbench = false, inTerminal = false;
+  late final AppLifecycleListener _lifecycle;
   String? _terminalPeer;
   int tab = 0;
   String? initialError;
@@ -60,6 +72,11 @@ class _HomeState extends State<MobileHome> {
   void initState() {
     super.initState();
     account.addListener(_changed);
+    _lifecycle = AppLifecycleListener(
+      onResume: () {
+        if (!loading) unawaited(account.resume());
+      },
+    );
     account.approve = (name, scopes, withdrawn) async {
       if (!mounted) return false;
       final navigator = Navigator.of(context, rootNavigator: true);
@@ -114,6 +131,12 @@ class _HomeState extends State<MobileHome> {
     if (mounted) {
       _changed();
       setState(() => loading = false);
+      final check = widget.startupUpdate;
+      if (check != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) unawaited(check(context, account.server, manual: false));
+        });
+      }
     }
   }
 
@@ -128,6 +151,11 @@ class _HomeState extends State<MobileHome> {
       manager!.dispose();
       manager = null;
       tab = 0;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && account.identity == null) {
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        }
+      });
     }
     setState(() {});
   }
@@ -239,6 +267,7 @@ class _HomeState extends State<MobileHome> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     account.removeListener(_changed);
     manager?.dispose();
     account.approve = null;
@@ -313,7 +342,34 @@ class _HomeState extends State<MobileHome> {
   }
 
   Future<void> _logout() async {
-    await account.logout();
+    bool forget = false;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) => AlertDialog(
+          title: const Text('退出账号？'),
+          content: CheckboxListTile(
+            contentPadding: EdgeInsets.zero,
+            value: forget,
+            onChanged: (v) => update(() => forget = v ?? false),
+            title: const Text('同时忘掉此设备'),
+            subtitle: const Text('下次登录时重新验证邮箱'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('退出'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || confirm != true) return;
+    await account.logout(forgetDevice: forget);
     if (mounted) {
       setState(() {
         initialError = null;
@@ -417,8 +473,9 @@ class _HomeState extends State<MobileHome> {
                   Container(
                     margin: const EdgeInsets.fromLTRB(20, 0, 20, 10),
                     decoration: BoxDecoration(
-                      color: const Color(0xfff7e7e2),
+                      color: const Color(0xfffdefeb),
                       borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: const Color(0xfffbd5cc)),
                     ),
                     child: Material(
                       type: MaterialType.transparency,
@@ -509,9 +566,9 @@ class _HomeState extends State<MobileHome> {
           color: Colors.white,
           boxShadow: [
             BoxShadow(
-              color: Color(0x10485344),
-              blurRadius: 18,
-              offset: Offset(0, -3),
+              color: Color(0x0a101828),
+              blurRadius: 16,
+              offset: Offset(0, -2),
             ),
           ],
         ),
@@ -519,7 +576,7 @@ class _HomeState extends State<MobileHome> {
           height: 69,
           elevation: 0,
           backgroundColor: Colors.white,
-          indicatorColor: const Color(0xfff4e0dc),
+          indicatorColor: const Color(0xfffdefeb),
           selectedIndex: tab,
           onDestinationSelected: (i) => setState(() => tab = i),
           destinations: [
@@ -528,14 +585,7 @@ class _HomeState extends State<MobileHome> {
                 icon: Badge(
                   isLabelVisible: i == 2 && (manager?.pendingOffers ?? 0) > 0,
                   label: Text('${manager?.pendingOffers ?? 0}'),
-                  child: Image.asset(
-                    'assets/${navAssets[i]}.png',
-                    width: 36,
-                    height: 28,
-                    cacheWidth: 110,
-                    fit: BoxFit.contain,
-                    excludeFromSemantics: true,
-                  ),
+                  child: Icon(brandGlyph(navAssets[i]), size: 23),
                 ),
                 label: titles[i],
               ),
@@ -585,11 +635,40 @@ class _HomeState extends State<MobileHome> {
             ListTile(
               leading: const Glyph(
                 Icons.dns_outlined,
-                color: Color(0xff5e729d),
+                color: Color(0xff1570ef),
               ),
               title: Text(account.server),
               subtitle: const Text('控制服务地址'),
             ),
+          ],
+        ),
+      ),
+      section('账号与应用'),
+      Panel(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        Column(
+          children: [
+            ListTile(
+              leading: const Glyph(Icons.verified_user_outlined),
+              title: const Text('已信任的登录设备'),
+              trailing: const Icon(Icons.chevron_right_rounded),
+              onTap: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => TrustedDevicesPage(account),
+                ),
+              ),
+            ),
+            if (Theme.of(context).platform == TargetPlatform.android)
+              ListTile(
+                leading: const Glyph(Icons.system_update_rounded),
+                title: const Text('检查更新'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => (widget.startupUpdate ?? androidUpdateCheck)(
+                  context,
+                  account.server,
+                  manual: true,
+                ),
+              ),
           ],
         ),
       ),

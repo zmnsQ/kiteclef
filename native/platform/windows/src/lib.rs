@@ -5,6 +5,33 @@ use anyhow::{ensure, Context, Result};
 use std::io::Cursor;
 use xmltree::{Element, XMLNode};
 
+/// Modes offered by the virtual display UI. Each request still needs the
+/// driver and Windows to apply and report its actual timing.
+pub fn vdd_modes() -> Vec<serde_json::Value> {
+    let mut modes = Vec::new();
+    for (width, height) in [
+        (1280, 720),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (2560, 1600),
+        (2880, 1800),
+        (2560, 1080),
+        (3440, 1440),
+        (3840, 1600),
+        (3840, 2160),
+        (3840, 2400),
+        (5120, 1440),
+    ] {
+        for fps in [30, 60, 90, 120, 144, 240] {
+            if fps != 240 || matches!((width, height), (1920, 1080) | (2560, 1440)) {
+                modes.push(serde_json::json!({"width":width,"height":height,"fps":fps}));
+            }
+        }
+    }
+    modes
+}
+
 pub struct Config {
     root: Element,
     pub count: u32,
@@ -18,6 +45,7 @@ impl Config {
             .and_then(|m| m.get_child("count"))
             .and_then(Element::get_text)
             .context("VDD monitor count missing")?
+            .trim()
             .parse()?;
         Ok(Self { root, count })
     }
@@ -50,7 +78,10 @@ impl Config {
                 .filter_map(XMLNode::as_element)
                 .any(|r| {
                     fields.iter().all(|(k, v)| {
-                        r.get_child(*k).and_then(Element::get_text).as_deref() == Some(v)
+                        r.name == "resolution"
+                            && r.get_child(*k)
+                                .and_then(Element::get_text)
+                                .is_some_and(|text| text.trim() == v)
                     })
                 })
             {
@@ -169,6 +200,36 @@ mod tests {
         g.recovered();
         drop(g);
         assert_eq!(calls.get(), 1);
+    }
+    #[test]
+    fn all_advertised_timings_round_trip_without_duplicate_modes() {
+        let xml =
+            b"<vdd_settings><monitors><count>1</count></monitors><resolutions/></vdd_settings>";
+        let presets = vdd_modes();
+        for preset in &presets {
+            let value = |key: &str| preset[key].as_u64().unwrap() as u32;
+            let mode = (value("width"), value("height"), value("fps"));
+            let mut cfg = Config::parse(xml).unwrap();
+            let once = cfg.change(true, mode).unwrap();
+            let twice = Config::parse(&once).unwrap().change(true, mode).unwrap();
+            let doc = Config::parse(&twice).unwrap();
+            assert_eq!(doc.count, 3);
+            assert_eq!(doc.root.get_child("resolutions").unwrap().children.len(), 1);
+        }
+        for mode in [
+            (3840, 2160, 144),
+            (2560, 1440, 240),
+            (1920, 1080, 240),
+            (2560, 1600, 120),
+            (2880, 1800, 144),
+            (3440, 1440, 90),
+        ] {
+            assert!(
+                presets.contains(&serde_json::json!({"width":mode.0,"height":mode.1,"fps":mode.2}))
+            );
+        }
+        let mut cfg = Config::parse(xml).unwrap();
+        assert!(cfg.change(true, (3000, 2000, 110)).is_ok());
     }
     #[test]
     fn vdd_changes_preserve_other_driver_settings() {

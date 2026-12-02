@@ -21,7 +21,12 @@ final viewerFormats = [
     (320, 180),
     (1280, 720),
   ])
-    for (final fps in [60, 30, if (dimensions.$1 == 1280) 8])
+    for (final fps in [
+      60,
+      30,
+      if (dimensions.$1 == 1920) ...[90, 120, 144],
+      if (dimensions.$1 == 1280) 8,
+    ])
       {
         'width': dimensions.$1,
         'height': dimensions.$2,

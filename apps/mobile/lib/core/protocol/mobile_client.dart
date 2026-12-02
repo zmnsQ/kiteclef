@@ -12,15 +12,22 @@ export 'wire.dart' show Json, ProtocolException, validDeviceId, wireTime, newId;
 part 'signal_connection.dart';
 
 class MobileClient {
-  MobileClient(Uri server, {SecurityContext? tlsContext})
-    : server = _normalize(server),
-      _http = HttpClient(context: tlsContext)
-        ..connectionTimeout = const Duration(seconds: 12);
+  MobileClient(
+    Uri server, {
+    SecurityContext? tlsContext,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now,
+       server = _normalize(server),
+       _http = HttpClient(context: tlsContext)
+         ..connectionTimeout = const Duration(seconds: 12);
+  final DateTime Function() _now;
   final Uri server;
   final HttpClient _http;
   final _connections = <SignalConnection>{};
   Json? _tokens;
   Future<Json>? _refreshing;
+  Future<void>? _loggingOut;
+  int _sessionVersion = 0;
   bool _closed = false;
 
   /// Persist by server + signed-in account, alongside the device credential.
@@ -53,20 +60,68 @@ class MobileClient {
   }
 
   void restoreTokens(Json saved) {
-    final body = Json.of(saved)..remove('expires_at_ms');
-    validateShape('Tokens', body);
-    _tokens = {...body, 'expires_at_ms': saved['expires_at_ms'] as int? ?? 0};
+    if (_tokens != null || _closed) {
+      throw StateError('Client is already in use');
+    }
+    final body = Json.of(saved)
+      ..remove('expires_at_ms')
+      ..remove('trust_token');
+    if (body['access_token'] == null) {
+      validateShape('Token', body['refresh_token']);
+      if (body['account_id'] != null) validateShape('Uuid', body['account_id']);
+      _tokens = {
+        'refresh_token': body['refresh_token'],
+        'account_id': ?body['account_id'],
+        'expires_at_ms': 0,
+      };
+    } else {
+      validateShape('Tokens', body);
+      _tokens = {...body, 'expires_at_ms': saved['expires_at_ms'] as int? ?? 0};
+    }
+    _sessionVersion++;
   }
 
   Json _install(Json response) {
+    if (accountId != null && accountId != response['account_id']) {
+      throw const ProtocolException('UNAUTHENTICATED');
+    }
+    final stored = Json.of(response)..remove('trust_token');
     _tokens = {
-      ...response,
+      ...stored,
       'expires_at_ms':
-          DateTime.now().millisecondsSinceEpoch +
+          _now().millisecondsSinceEpoch +
           (response['expires_in'] as int) * 1000,
     };
     onTokensChanged?.call(tokens);
-    return Json.of(_tokens!);
+    return {..._tokens!, 'trust_token': ?response['trust_token']};
+  }
+
+  void _clearSession() {
+    _sessionVersion++;
+    if (_tokens == null) return;
+    _tokens = null;
+    trustedPeers.clear();
+    for (final socket in _connections.toList()) {
+      unawaited(socket.close().then<void>((_) {}, onError: (Object _) {}));
+    }
+    onTokensChanged?.call(null);
+  }
+
+  bool _isCurrentSession(int version) =>
+      !_closed && _loggingOut == null && _sessionVersion == version;
+
+  Future<void> ensureFreshTokens() async {
+    if (_closed || _loggingOut != null || _tokens == null) {
+      throw const ProtocolException('UNAUTHENTICATED');
+    }
+    final pending = _refreshing;
+    if (pending != null) {
+      await pending;
+    } else if (_tokens!['access_token'] == null ||
+        (_tokens!['expires_at_ms'] as int) <=
+            _now().millisecondsSinceEpoch + 15000) {
+      await refresh();
+    }
   }
 
   Future<Json> _call(
@@ -89,15 +144,78 @@ class MobileClient {
     final uri = server
         .resolve(path.substring(1))
         .replace(queryParameters: query);
-    String? bearer;
-    if (auth) {
-      if (_tokens == null) throw const ProtocolException('UNAUTHENTICATED');
-      if ((_tokens!['expires_at_ms'] as int) <=
-          DateTime.now().millisecondsSinceEpoch + 15000) {
-        await refresh();
-      }
-      bearer = _tokens!['access_token'] as String;
+    final key = idem ? idempotencyKey ?? newId() : null;
+    final version = _sessionVersion;
+    if (auth) await ensureFreshTokens();
+    if (auth && !_isCurrentSession(version)) {
+      throw const ProtocolException('UNAUTHENTICATED');
     }
+    final bearer = auth ? (_tokens?['access_token'] as String?) : null;
+    if (auth && bearer == null) {
+      throw const ProtocolException('UNAUTHENTICATED');
+    }
+    Future<Json> send(String? access) async {
+      final result = await _exchange(
+        verb,
+        uri,
+        body,
+        access,
+        key,
+        operation,
+        status,
+        output,
+      );
+      if (auth && !_isCurrentSession(version)) {
+        throw const ProtocolException('UNAUTHENTICATED');
+      }
+      return result;
+    }
+
+    try {
+      return await send(bearer);
+    } on ProtocolException catch (e) {
+      if (!auth || e.status != 401 || !_isCurrentSession(version)) {
+        rethrow;
+      }
+      // Late replies from requests using the previous access token share the
+      // rotation that already succeeded. Preserve the same idempotency key.
+      if (_tokens?['access_token'] == bearer) await refresh();
+      final fresh = _tokens?['access_token'] as String?;
+      if (fresh == null || !_isCurrentSession(version)) {
+        rethrow;
+      }
+      try {
+        return await send(fresh);
+      } on ProtocolException catch (retry) {
+        // These four operations also authenticate a password or a device-key
+        // proof, so their 401 alone cannot establish account-session revocation.
+        const withIndependentProof = {
+          'changePassword',
+          'registerDevice',
+          'rotateKey',
+          'issueSocketTicket',
+        };
+        if (retry.status == 401 &&
+            !withIndependentProof.contains(operation) &&
+            _isCurrentSession(version) &&
+            _tokens?['access_token'] == fresh) {
+          _clearSession();
+        }
+        rethrow;
+      }
+    }
+  }
+
+  Future<Json> _exchange(
+    String verb,
+    Uri uri,
+    Json? body,
+    String? bearer,
+    String? key,
+    String operation,
+    int status,
+    String output,
+  ) async {
     final request = await _http
         .openUrl(verb, uri)
         .timeout(const Duration(seconds: 12));
@@ -106,7 +224,7 @@ class MobileClient {
     if (bearer != null) {
       request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $bearer');
     }
-    if (idem) request.headers.set('Idempotency-Key', idempotencyKey ?? newId());
+    if (key != null) request.headers.set('Idempotency-Key', key);
     if (body != null) {
       request.headers.contentType = ContentType.json;
       request.add(utf8.encode(jsonEncode(body)));
@@ -122,19 +240,44 @@ class MobileClient {
         }
         bytes.addAll(chunk);
       }
-      final data = bytes.isEmpty
-          ? <String, dynamic>{}
-          : decodeWire(utf8.decode(bytes));
-      if (response.statusCode != status) {
-        if (data['code'] != null) validateShape('Error', data);
+      final code = response.statusCode;
+      final alternate = restAlternativeResponses[operation]?[code];
+      final success =
+          code == status || (code >= 200 && code < 300 && alternate != null);
+      Json data;
+      try {
+        data = bytes.isEmpty ? {} : decodeWire(utf8.decode(bytes));
+      } on FormatException {
+        if (success) rethrow;
+        data = {};
+      }
+      if (!success) {
+        if (data.isNotEmpty) {
+          final loginRateLimit =
+              code == 429 &&
+              (operation == 'login' || operation == 'resendLoginCode') &&
+              data.containsKey('retry_after');
+          validateShape(loginRateLimit ? 'LoginCodeRateLimit' : 'Error', data);
+        }
         throw ProtocolException(
-          data['code'] as String? ?? 'UNAVAILABLE',
-          status: response.statusCode,
+          data['code'] as String? ??
+              (code == 401 ? 'UNAUTHENTICATED' : 'UNAVAILABLE'),
+          status: code,
           requestId: data['request_id'] as String?,
-          retryAfterMs: data['retry_after_ms'] as int?,
+          retryAfterMs: (data['retry_after'] as int?) != null
+              ? (data['retry_after'] as int) * 1000
+              : data['retry_after_ms'] as int?,
         );
       }
-      if (output.isNotEmpty) validateShape(output, data);
+      final shape = alternate ?? output;
+      // Earlier control instances acknowledged registration with only the new ID.
+      if (operation == 'registerAccount' &&
+          data.length == 1 &&
+          data.containsKey('account_id')) {
+        validateShape('Uuid', data['account_id']);
+      } else if (shape.isNotEmpty) {
+        validateShape(shape, data);
+      }
       return data;
     } on TimeoutException {
       request.abort();
@@ -143,43 +286,163 @@ class MobileClient {
   }
 
   Future<Json> instance() => _call('instance');
+  Future<Json> issueRegistrationEmailCode(String email, {String? inviteCode}) =>
+      _call(
+        'issueRegistrationEmailCode',
+        body: {
+          'email': email,
+          if (inviteCode?.isNotEmpty == true) 'invite_code': inviteCode,
+        },
+      );
+
   Future<Json> registerAccount(
     String email,
     String password, {
     String? inviteCode,
-  }) => _call(
-    'registerAccount',
-    body: {
-      'email': email,
-      'password': password,
-      if (inviteCode?.isNotEmpty == true) 'invite_code': inviteCode,
-    },
-  );
-  Future<Json> login(String email, String password) async {
-    final result = await _call(
-      'login',
-      body: {'email': email, 'password': password},
+    String? emailCode,
+  }) async {
+    final version = _sessionVersion;
+    if (_loggingOut != null) throw const ProtocolException('UNAUTHENTICATED');
+    final created = await _call(
+      'registerAccount',
+      body: {
+        'email': email,
+        'password': password,
+        'email_code': ?emailCode,
+        if (inviteCode?.isNotEmpty == true) 'invite_code': inviteCode,
+      },
     );
-    if (accountId != null && accountId != result['account_id']) {
-      throw StateError('Use a separate MobileClient for another account');
-    }
-    return _install(result);
+    if (!created.containsKey('access_token')) return created;
+    return _acceptLogin(created, version);
   }
 
-  Future<Json> refresh() =>
-      _refreshing ??= _rotateTokens().whenComplete(() => _refreshing = null);
-  Future<Json> _rotateTokens() async {
-    final refreshToken = _tokens?['refresh_token'];
-    if (refreshToken == null) throw const ProtocolException('UNAUTHENTICATED');
+  Json _acceptLogin(Json result, int version) {
+    if (!_isCurrentSession(version)) {
+      throw const ProtocolException('UNAUTHENTICATED');
+    }
+    if (result['mfa_required'] == true) return result;
+    final installed = _install(result);
+    _sessionVersion++;
+    return installed;
+  }
+
+  Future<Json> login(
+    String email,
+    String password, {
+    String? trustToken,
+    String? deviceName,
+  }) async {
+    final version = _sessionVersion;
+    if (_loggingOut != null) throw const ProtocolException('UNAUTHENTICATED');
+    final credentials = {'email': email, 'password': password};
+    final body = {
+      ...credentials,
+      'trust_token': ?trustToken,
+      'device_name': ?deviceName,
+    };
+    Json result;
     try {
-      return _install(
-        await _call('refresh', body: {'refresh_token': refreshToken}),
+      result = await _call('login', body: body);
+    } on ProtocolException catch (e) {
+      // Older instances reject unknown credential fields before checking the
+      // password. A challenge or authentication denial must never be retried.
+      if (body.length == credentials.length ||
+          e.code != 'INVALID_MESSAGE' ||
+          (e.status != 400 && e.status != 422)) {
+        rethrow;
+      }
+      result = await _call('login', body: credentials);
+    }
+    return _acceptLogin(result, version);
+  }
+
+  Future<Json> resendLoginCode(String challengeId) =>
+      _call('resendLoginCode', body: {'challenge_id': challengeId});
+
+  Future<Json> verifyLogin(
+    String challengeId,
+    String code, {
+    required bool rememberDevice,
+    String? deviceName,
+  }) async {
+    final version = _sessionVersion;
+    if (_loggingOut != null) throw const ProtocolException('UNAUTHENTICATED');
+    final response = await _call(
+      'verifyLoginCode',
+      body: {
+        'challenge_id': challengeId,
+        'email_code': code,
+        'remember_device': rememberDevice,
+        'device_name': ?deviceName,
+      },
+    );
+    return _acceptLogin(response, version);
+  }
+
+  Future<List<Json>> trustedDevices() async =>
+      List<Json>.from((await _call('listTrustedDevices'))['devices'] as List);
+  Future<void> removeTrustedDevice(String id) async {
+    await _call('removeTrustedDevice', id: id);
+  }
+
+  Future<Json> refresh() {
+    if (_closed || _loggingOut != null || _tokens == null) {
+      return Future.error(const ProtocolException('UNAUTHENTICATED'));
+    }
+    return _refreshing ??= _rotateTokens().whenComplete(
+      () => _refreshing = null,
+    );
+  }
+
+  Future<Json> _rotateTokens() async {
+    final version = _sessionVersion;
+    try {
+      final result = await _call(
+        'refresh',
+        body: {'refresh_token': _tokens!['refresh_token']},
       );
-    } catch (_) {
-      // A lost response may have consumed the refresh token. Never replay it.
-      _tokens = null;
-      onTokensChanged?.call(null);
+      if (_closed || _sessionVersion != version) {
+        throw const ProtocolException('UNAUTHENTICATED');
+      }
+      if (accountId != null && accountId != result['account_id']) {
+        _clearSession();
+        throw const ProtocolException('UNAUTHENTICATED');
+      }
+      return _install(result);
+    } on ProtocolException catch (error) {
+      // Transport failures and temporary service errors leave the saved
+      // credential available for a later foreground retry.
+      if (!_closed && version == _sessionVersion && error.status == 401) {
+        _clearSession();
+      }
       rethrow;
+    }
+  }
+
+  Future<void> logout({bool forgetDevice = false}) => _loggingOut ??= _logout(
+    forgetDevice,
+  ).whenComplete(() => _loggingOut = null);
+
+  Future<void> _logout(bool forgetDevice) async {
+    try {
+      // Revoke the newest family credential if a rotation was already underway.
+      final rotation = _refreshing;
+      if (rotation != null) {
+        try {
+          await rotation;
+        } catch (_) {
+          if (_tokens == null) return;
+        }
+      }
+      final token = _tokens?['refresh_token'];
+      if (token != null) {
+        await _call(
+          'logout',
+          body: {'refresh_token': token, 'forget_device': forgetDevice},
+        );
+      }
+    } finally {
+      _clearSession();
     }
   }
 
@@ -188,11 +451,7 @@ class MobileClient {
       'changePassword',
       body: {'old_password': oldPassword, 'new_password': newPassword},
     );
-    _tokens = null;
-    onTokensChanged?.call(null);
-    for (final socket in _connections.toList()) {
-      await socket.close();
-    }
+    _clearSession();
     return result;
   }
 
@@ -400,6 +659,7 @@ class MobileClient {
     DeviceIdentity identity, {
     String? region,
   }) async {
+    final version = _sessionVersion;
     final ticket = await issueSocketTicket(identity);
     final url = server
         .resolve('signal')
@@ -413,7 +673,11 @@ class MobileClient {
       headers: {HttpHeaders.authorizationHeader: 'Bearer ${ticket['ticket']}'},
       customClient: _http,
     ).timeout(const Duration(seconds: 15));
-    if (_closed || socket.protocol != 'rd.v1') {
+    if (!_isCurrentSession(version)) {
+      await socket.close();
+      throw const ProtocolException('UNAUTHENTICATED');
+    }
+    if (socket.protocol != 'rd.v1') {
       await socket.close();
       throw const ProtocolException('VERSION_UNSUPPORTED');
     }

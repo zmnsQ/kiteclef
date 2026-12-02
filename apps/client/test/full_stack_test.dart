@@ -203,10 +203,9 @@ void main() {
         find.byKey(const Key('register-password')),
         password,
       );
-      await tester.enterText(
-        find.byKey(const Key('register-invite')),
-        'invalid-invitation',
-      );
+      final inviteField = find.byKey(const Key('register-invite'));
+      await waitFor(() => inviteField.evaluate().isNotEmpty, '读取真实服务的邀请码注册策略');
+      await tester.enterText(inviteField, 'invalid-invitation');
       await tester.tap(find.byKey(const Key('submit-registration')));
       await waitFor(
         () => find.textContaining('服务器未开放注册').evaluate().isNotEmpty,
@@ -765,7 +764,13 @@ void main() {
       final activeSid = assisted['sid'];
       Future<Obj> guestCommand(String method, Obj args) =>
           guest.rpc.call(method, {'sid': activeSid, 'generation': 1, ...args});
-      await tester.tap(find.byKey(const Key('nav-2')));
+      final incomingTools = find
+          .byKey(const Key('incoming-tools'))
+          .hitTestable();
+      await waitFor(() => incomingTools.evaluate().isNotEmpty, '来访工具可点击');
+      await tester.tap(incomingTools);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开传输中心'));
       await waitFor(
         () =>
             find.text('传输中心').evaluate().isNotEmpty &&

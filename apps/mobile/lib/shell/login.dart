@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'dart:io';
+import '../core/protocol/mobile_client.dart' show ProtocolException, Json;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'account.dart';
 import 'design.dart';
+import 'flat_art.dart' show AuthHeroArt;
+import 'login_mfa.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key, required this.account, this.initialError});
@@ -15,7 +19,8 @@ class LoginPage extends StatefulWidget {
 class _LoginState extends State<LoginPage> {
   late final user = TextEditingController(text: widget.account.email),
       pass = TextEditingController(),
-      invite = TextEditingController();
+      invite = TextEditingController(),
+      code = TextEditingController();
   late final endpoint = TextEditingController(text: widget.account.server);
   late final device = TextEditingController(
     text: widget.account.name.isEmpty
@@ -24,15 +29,136 @@ class _LoginState extends State<LoginPage> {
   );
   bool register = false, busy = false, visible = false;
   late String error = widget.initialError ?? '';
+  Json? instance;
+  int instanceRequest = 0;
+  bool loadingInstance = false;
+  String codeNotice = '';
+  final sending = <(String, String)>{};
+  final remaining = <(String, String), int>{};
+  final timers = <(String, String), Timer>{};
+  (String, String) get destination =>
+      (endpoint.text.trim(), user.text.trim().toLowerCase());
+  bool get requiresCode => instance?['registration_email_verification'] == true;
+  bool get invitationMode => instance?['registration_mode'] == 'invite';
+  bool get registrationReady =>
+      instance != null && instance?['registration_mode'] != 'closed';
+
+  Future<void> checkRegistration() async {
+    final request = ++instanceRequest;
+    setState(() {
+      instance = null;
+      loadingInstance = true;
+      error = codeNotice = '';
+      code.clear();
+    });
+    try {
+      final result = await widget.account.registrationInstance(
+        endpoint.text.trim(),
+      );
+      if (!mounted || request != instanceRequest) return;
+      setState(() {
+        instance = result;
+        loadingInstance = false;
+        if (!registrationReady) error = '此服务已关闭注册';
+      });
+    } catch (e) {
+      if (!mounted || request != instanceRequest) return;
+      setState(() {
+        loadingInstance = false;
+        error = '无法读取注册设置。${friendly(e)}';
+      });
+    }
+  }
+
+  void switchMode(bool next) {
+    if (next == register) return;
+    setState(() {
+      register = next;
+      instanceRequest++;
+      instance = null;
+      loadingInstance = false;
+      error = codeNotice = '';
+      code.clear();
+    });
+    if (next) unawaited(checkRegistration());
+  }
+
+  void cooldown((String, String) target, int seconds) {
+    if (seconds <= 0) return;
+    remaining[target] = seconds;
+    timers.remove(target)?.cancel();
+    timers[target] = Timer.periodic(const Duration(seconds: 1), (timer) {
+      setState(() {
+        final left = seconds - timer.tick;
+        if (left > 0) {
+          remaining[target] = left;
+        } else {
+          remaining.remove(target);
+          timers.remove(target)?.cancel();
+        }
+      });
+    });
+  }
+
+  Future<void> sendCode() async {
+    final target = destination, request = instanceRequest;
+    if (!register ||
+        !requiresCode ||
+        sending.contains(target) ||
+        remaining.containsKey(target)) {
+      return;
+    }
+    if (!RegExp(r'^[^@\s<>]+@[^@\s<>]+$').hasMatch(target.$2)) {
+      setState(() => error = '请输入有效邮箱地址');
+      return;
+    }
+    if (invitationMode && invite.text.trim().isEmpty) {
+      setState(() => error = '请先填写此服务的邀请码');
+      return;
+    }
+    setState(() {
+      sending.add(target);
+      error = codeNotice = '';
+    });
+    try {
+      final seconds = await widget.account.requestRegistrationCode(
+        target.$1,
+        target.$2,
+        inviteCode: invitationMode ? invite.text.trim() : null,
+      );
+      if (!mounted) return;
+      cooldown(target, seconds);
+      if (request == instanceRequest && target == destination) {
+        codeNotice = '验证码已发送，请查收邮箱';
+      }
+    } catch (e) {
+      if (mounted && request == instanceRequest && target == destination) {
+        error = switch (e) {
+          ProtocolException(code: 'RATE_LIMITED') => '验证码请求过于频繁，请稍后再试',
+          ProtocolException(code: 'FORBIDDEN') => '无法发送验证码，请检查邀请码和注册设置',
+          ProtocolException(code: 'INVALID_MESSAGE') ||
+          FormatException() => '请检查邮箱地址和邀请码',
+          _ => friendly(e),
+        };
+      }
+    } finally {
+      if (mounted) setState(() => sending.remove(target));
+    }
+  }
+
   @override
   void dispose() {
-    for (final c in [user, pass, invite, endpoint, device]) {
+    for (final timer in timers.values) {
+      timer.cancel();
+    }
+    for (final c in [user, pass, invite, code, endpoint, device]) {
       c.dispose();
     }
     super.dispose();
   }
 
   Future<void> settings() async {
+    final previous = endpoint.text.trim();
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -91,10 +217,23 @@ class _LoginState extends State<LoginPage> {
         ),
       ),
     );
+    if (!mounted) return;
+    if (previous != endpoint.text.trim()) invite.clear();
+    if (previous != endpoint.text.trim() && register) {
+      await checkRegistration();
+    } else {
+      setState(() {});
+    }
   }
 
   Future<void> submit() async {
-    if (busy) return;
+    if (busy || (register && !registrationReady)) return;
+    if (register &&
+        requiresCode &&
+        !RegExp(r'^[0-9]{6}$').hasMatch(code.text)) {
+      setState(() => error = '请输入 6 位邮箱验证码');
+      return;
+    }
     if (endpoint.text.trim().isEmpty) {
       await settings();
       if (!mounted || endpoint.text.trim().isEmpty) return;
@@ -103,25 +242,61 @@ class _LoginState extends State<LoginPage> {
       busy = true;
       error = '';
     });
+    final account = widget.account;
     try {
-      await widget.account.login(
+      await account.login(
         endpoint: endpoint.text,
         user: user.text,
         password: pass.text,
         deviceName: device.text,
         register: register,
         inviteCode: invite.text.trim(),
+        emailCode: register && requiresCode ? code.text : null,
       );
-      TextInput.finishAutofillContext();
+      if (account.loginChallenge == null) {
+        if (account.identity != null) TextInput.finishAutofillContext();
+      } else if (mounted) {
+        // Registration has succeeded once the subsequent login reaches MFA.
+        register = false;
+        code.clear();
+        codeNotice = '';
+      }
     } catch (e) {
-      if (mounted) setState(() => error = friendly(e));
+      if (mounted) {
+        setState(
+          () => error =
+              register &&
+                  requiresCode &&
+                  e is ProtocolException &&
+                  e.code == 'FORBIDDEN'
+              ? (invitationMode ? '验证码无效或已过期，请检查验证码和邀请码' : '验证码无效或已过期，请重新输入或获取')
+              : friendly(e),
+        );
+      }
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => AutofillGroup(
+    onDisposeAction: AutofillContextAction.cancel,
+    child: ListenableBuilder(
+      listenable: widget.account,
+      builder: (context, _) {
+        final challenge = widget.account.loginChallenge;
+        if (challenge == null) return credentials(context);
+        return LoginMfaPage(
+          key: ObjectKey(widget.account),
+          account: widget.account,
+          challenge: challenge,
+          onLoginFailed: (message) => setState(() => error = message),
+        );
+      },
+    ),
+  );
+
+  Widget credentials(BuildContext context) => Scaffold(
     body: SafeArea(
       child: Center(
         child: ConstrainedBox(
@@ -154,12 +329,7 @@ class _LoginState extends State<LoginPage> {
                 borderRadius: BorderRadius.circular(20),
                 child: AspectRatio(
                   aspectRatio: 2.05,
-                  child: Image.asset(
-                    'assets/login_hero.png',
-                    fit: BoxFit.cover,
-                    cacheWidth: 1100,
-                    excludeFromSemantics: true,
-                  ),
+                  child: const AuthHeroArt(),
                 ),
               ),
               const SizedBox(height: 18),
@@ -192,14 +362,17 @@ class _LoginState extends State<LoginPage> {
                         showSelectedIcon: false,
                         onSelectionChanged: busy
                             ? null
-                            : (v) => setState(() {
-                                register = v.single;
-                                error = '';
-                              }),
+                            : (v) => switchMode(v.single),
                       ),
                       const SizedBox(height: 21),
                       TextField(
                         controller: user,
+                        onChanged: register
+                            ? (_) => setState(() {
+                                code.clear();
+                                error = codeNotice = '';
+                              })
+                            : null,
                         enabled: !busy,
                         autofillHints: const [AutofillHints.username],
                         keyboardType: TextInputType.emailAddress,
@@ -245,17 +418,60 @@ class _LoginState extends State<LoginPage> {
                           ),
                         ),
                       ],
+                      if (register && loadingInstance)
+                        const LinearProgressIndicator(),
+                      if (register && !loadingInstance && instance == null)
+                        TextButton(
+                          onPressed: checkRegistration,
+                          child: const Text('重新读取注册设置'),
+                        ),
+                      if (register && requiresCode) ...[
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: code,
+                          enabled: !busy,
+                          autofillHints: const [AutofillHints.oneTimeCode],
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                            LengthLimitingTextInputFormatter(6),
+                          ],
+                          decoration: InputDecoration(
+                            labelText: '邮箱验证码',
+                            hintText: '6 位数字',
+                            suffixIcon: TextButton(
+                              onPressed:
+                                  busy ||
+                                      sending.contains(destination) ||
+                                      remaining.containsKey(destination)
+                                  ? null
+                                  : sendCode,
+                              child: Text(
+                                sending.contains(destination)
+                                    ? '发送中…'
+                                    : remaining.containsKey(destination)
+                                    ? '${remaining[destination]} 秒后重发'
+                                    : '获取验证码',
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (codeNotice.isNotEmpty)
+                          Semantics(liveRegion: true, child: Text(codeNotice)),
+                      ],
                       if (error.isNotEmpty)
                         Padding(
                           padding: const EdgeInsets.only(top: 12),
                           child: Text(
                             error,
-                            style: const TextStyle(color: Color(0xffa5352c)),
+                            style: const TextStyle(color: accentInk),
                           ),
                         ),
                       const SizedBox(height: 19),
                       FilledButton.icon(
-                        onPressed: busy ? null : submit,
+                        onPressed: busy || (register && !registrationReady)
+                            ? null
+                            : submit,
                         label: Text(
                           busy
                               ? '正在连接…'

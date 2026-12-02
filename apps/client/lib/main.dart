@@ -1,40 +1,156 @@
 import 'dart:async';
+import 'dart:io' show exit;
 import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
 
 import 'state/desk_controller.dart';
+import 'state/tray_bridge.dart';
+import 'state/update_checker.dart';
 import 'rpc/input_diagnostic.dart';
-
-import 'dart:io';
 
 import 'ui/design.dart';
 import 'ui/devices.dart';
-import 'ui/desktop_tools.dart';
+import 'ui/device_sidebar.dart';
+import 'ui/session_tool.dart';
 import 'ui/login.dart';
 import 'ui/assist.dart';
 import 'ui/local_role.dart';
 import 'ui/product_pages.dart';
-import 'ui/ports.dart';
-import 'ui/peripherals.dart';
+
 import 'ui/session.dart';
 import 'ui/inbound_panel.dart';
+import 'ui/permission_onboarding.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (await inputDiagnostic()) exit(0);
-  runApp(const DeskApp());
+  runApp(const DeskApp(permissionOnboarding: true));
 }
 
 class DeskApp extends StatefulWidget {
-  const DeskApp({super.key, this.controller});
+  const DeskApp({
+    super.key,
+    this.controller,
+    this.permissionOnboarding = false,
+    this.restoreOnStart,
+    this.autoCheckUpdates,
+    this.updateChecker,
+  });
   final DeskController? controller;
+  final bool? restoreOnStart, autoCheckUpdates;
+  final UpdateChecker? updateChecker;
+
+  /// Offer the first-launch permission guide. Off by default so embedding
+  /// and widget tests never see a system-dependent dialog.
+  final bool permissionOnboarding;
   @override
   State<DeskApp> createState() => _DeskAppState();
 }
 
 class _DeskAppState extends State<DeskApp> {
   late final d = widget.controller ?? DeskController();
+  final tray = TrayBridge();
+  late final updater = widget.updateChecker ?? UpdateChecker();
+  Future<UpdateResult>? checking;
+  (String, String)? checkingSource;
+  bool updateDialogOpen = false, showCheckResult = false;
+
+  Future<void> checkUpdates({bool silent = false}) async {
+    final server = d.config.server, ca = d.config.ca;
+    final source = (server, ca);
+    if (checking != null && checkingSource == source) {
+      if (!silent) showCheckResult = true;
+      return;
+    }
+    checkingSource = source;
+    showCheckResult = !silent;
+    final lookup = checking = updater.check(server, ca: ca);
+    final result = await lookup;
+    if (!identical(checking, lookup)) return;
+    checking = null;
+    final ctx = nav.currentState?.overlay?.context;
+    if (!mounted ||
+        exiting ||
+        server != d.config.server ||
+        ca != d.config.ca ||
+        ctx == null ||
+        !ctx.mounted ||
+        updateDialogOpen) {
+      return;
+    }
+    final release = result.release;
+    if (release == null) {
+      if (showCheckResult) {
+        messages.currentState?.showSnackBar(
+          SnackBar(
+            content: Text(
+              result.status == UpdateStatus.current
+                  ? '已是最新版本'
+                  : '暂时无法检查更新，请稍后再试。',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    updateDialogOpen = true;
+    try {
+      await showDialog<void>(
+        context: ctx,
+        builder: (dialog) => AlertDialog(
+          title: const Text('发现新版本'),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${updater.currentVersion} → ${release.version}'),
+                if (release.notes.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    release.notes,
+                    maxLines: 6,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('关闭'),
+            ),
+            if (release.sums case final uri?)
+              TextButton(
+                onPressed: () => action(dialog, () => tray.openLink(uri)),
+                child: const Text('SHA256SUMS.txt'),
+              ),
+            if ((release.download ?? release.page) case final uri?)
+              FilledButton(
+                onPressed: () => action(dialog, () => tray.openLink(uri)),
+                child: Text(release.download != null ? '下载安装包' : '查看发布页'),
+              ),
+          ],
+        ),
+      );
+    } finally {
+      updateDialogOpen = false;
+    }
+  }
+
+  void syncTray() {
+    unawaited(
+      tray.sync(
+        online: d.signalingOnline,
+        incoming: d.allowIncoming,
+        canToggle: d.signalingOnline && !d.busy && !d.changingIncoming,
+      ),
+    );
+  }
+
   final nav = GlobalKey<NavigatorState>();
   final messages = GlobalKey<ScaffoldMessengerState>();
   late final StreamSubscription<String> notes;
@@ -43,6 +159,58 @@ class _DeskAppState extends State<DeskApp> {
   DialogRoute<void>? approvalRoute;
   var tab = _WorkspacePage.devices;
   bool assistVisited = false;
+  String? backgroundSession;
+
+  void showPage(_WorkspacePage page) => setState(() {
+    tab = page;
+    if (page == _WorkspacePage.devices) selectedDeviceId = null;
+  });
+
+  Future<void> allDevices(BuildContext ctx) async {
+    if (!d.signedIn && !await showAccountLogin(ctx, d)) return;
+    if (mounted && d.signedIn) showPage(_WorkspacePage.devices);
+  }
+
+  void showCanvas() => setState(() => backgroundSession = null);
+
+  Future<void> accountMenu(BuildContext ctx) async {
+    if (!d.signedIn) {
+      await showAccountLogin(ctx, d);
+      return;
+    }
+    final who = d.identity;
+    final choice = await showDialog<String>(
+      context: ctx,
+      builder: (dialog) => SimpleDialog(
+        title: Text(d.config.email.isEmpty ? '我的账号' : d.config.email),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(dialog, 'identity'),
+            child: const Text('本机信息'),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(dialog, 'logout'),
+            child: const Text('退出登录'),
+          ),
+        ],
+      ),
+    );
+    if (!ctx.mounted || !identical(who, d.identity)) return;
+    if (choice == 'identity') {
+      await showIdentity(ctx, d);
+    } else if (choice == 'logout') {
+      d.config.password = '';
+      setState(() {
+        tab = _WorkspacePage.devices;
+        assistVisited = false;
+        selectedDeviceId = null;
+        backgroundSession = null;
+      });
+      await action(ctx, d.logout);
+      if (mounted && !exiting && d.config.bidirectional) await d.startGuest();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
@@ -50,7 +218,7 @@ class _DeskAppState extends State<DeskApp> {
       onResume: bootGuest,
       onExitRequested: () async {
         exiting = true;
-        await d.logout();
+        await d.disconnectIdentity();
         return AppExitResponse.exit;
       },
     );
@@ -58,7 +226,51 @@ class _DeskAppState extends State<DeskApp> {
       (s) => messages.currentState?.showSnackBar(SnackBar(content: Text(s))),
     );
     d.addListener(prompt);
-    WidgetsBinding.instance.addPostFrameCallback((_) => bootGuest());
+    d.addListener(syncTray);
+    unawaited(
+      tray
+          .initialize(
+            toggleIncoming: () async {
+              final ctx = nav.currentState?.overlay?.context;
+              if (ctx != null &&
+                  d.signalingOnline &&
+                  !d.busy &&
+                  !d.changingIncoming) {
+                await action(ctx, () async {
+                  await selectRole(ctx, d, !d.allowIncoming);
+                });
+              }
+            },
+            checkUpdates: checkUpdates,
+          )
+          .then((_) {
+            if (mounted) syncTray();
+          }),
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      bootGuest();
+      if (widget.autoCheckUpdates ?? (widget.controller == null)) {
+        unawaited(checkUpdates(silent: true));
+      }
+    });
+    if (widget.permissionOnboarding) {
+      // Let the workspace settle (and the Windows node start) before probing.
+      Timer(const Duration(milliseconds: 1200), offerPermissionGuide);
+    }
+  }
+
+  Future<void> offerPermissionGuide() async {
+    if (!mounted || exiting || !d.config.bidirectional) return;
+    try {
+      await maybeShowPermissionOnboarding(
+        () => nav.currentState?.overlay?.context,
+        probe: SystemPermissionProbe(d),
+        store: OnboardingStore.forConfig(d.config),
+      );
+    } catch (_) {
+      // A guide that cannot be shown must never break startup.
+    }
   }
 
   bool exiting = false;
@@ -67,15 +279,19 @@ class _DeskAppState extends State<DeskApp> {
     if (!mounted ||
         exiting ||
         d.signedIn ||
-        d.authenticated ||
+        (d.authenticated && !d.awaitingRestore) ||
         d.guestStarting ||
-        d.guestError != null ||
+        (d.guestError != null && !d.awaitingRestore) ||
         !d.config.bidirectional ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       return;
     }
-    unawaited(d.startGuest());
+    unawaited(
+      (widget.restoreOnStart ?? (widget.controller == null))
+          ? d.restoreOrStartGuest()
+          : d.startGuest(),
+    );
   }
 
   void prompt() {
@@ -126,6 +342,8 @@ class _DeskAppState extends State<DeskApp> {
     lifecycle.dispose();
     notes.cancel();
     d.removeListener(prompt);
+    d.removeListener(syncTray);
+    tray.dispose();
     if (widget.controller == null) d.dispose();
     super.dispose();
   }
@@ -141,413 +359,139 @@ class _DeskAppState extends State<DeskApp> {
     home: ListenableBuilder(
       listenable: d,
       builder: (context, _) {
-        if (!d.isSessionHost && (d.connecting || d.sid != null)) {
-          return Scaffold(body: SafeArea(child: SessionPage(d)));
+        final outbound = !d.isSessionHost && (d.connecting || d.sid != null);
+        if (outbound && (d.sid == null || backgroundSession != d.sid)) {
+          return Scaffold(
+            body: SafeArea(
+              child: SessionPage(
+                d,
+                onWorkspace: () {
+                  if (d.sid == null) return;
+                  setState(() {
+                    backgroundSession = d.sid;
+                    tab = _WorkspacePage.devices;
+                    selectedDeviceId = d.peer;
+                  });
+                },
+              ),
+            ),
+          );
         }
+        final devices = d.signedIn
+            ? d.directoryForDisplay
+            : <Map<String, dynamic>>[];
+        final selected = devices
+            .where((device) => device['device_id'] == selectedDeviceId)
+            .firstOrNull;
+        void settings() => showPage(_WorkspacePage.settings);
+        void assist() => showPage(_WorkspacePage.assist);
+        void account() => unawaited(accountMenu(context));
+        void incoming() => action(context, () async {
+          await selectRole(context, d, !d.allowIncoming);
+        });
+        final tools = WorkspaceToolbar(
+          onAssist: assist,
+          onAccount: account,
+          onSettings: settings,
+          onIncoming: d.authenticated && !d.busy && !d.changingIncoming
+              ? incoming
+              : null,
+          incoming: d.allowIncoming,
+        );
+        if (tab == _WorkspacePage.assist) assistVisited = true;
         return Scaffold(
           body: SafeArea(
-            child: LayoutBuilder(
-              builder: (context, c) {
-                final narrow = c.maxWidth < 880;
-                final devices =
-                    (d.signedIn ? d.devices : <Map<String, dynamic>>[])
-                        .where(
-                          (device) =>
-                              device['device_id'] is String &&
-                              device['revoked'] != true,
-                        )
-                        .toList()
-                      ..sort((a, b) {
-                        final localId = d.identity?['device_id'];
-                        final localA = a['device_id'] == localId,
-                            localB = b['device_id'] == localId;
-                        if (localA != localB) return localA ? -1 : 1;
-                        return compareDirectoryDevices(a, b);
-                      });
-                Widget navItem(_WorkspacePage page) {
-                  final selected =
-                      tab == page &&
-                      (page != _WorkspacePage.devices ||
-                          selectedDeviceId == null);
-                  return _NavigationItem(
-                    actionKey: page == _WorkspacePage.assist
-                        ? const Key('open-assist')
-                        : page == _WorkspacePage.ports
-                        ? const Key('nav-ports')
-                        : ValueKey('nav-${page.index}'),
-                    icon: page.icon,
-                    asset: switch (page) {
-                      _WorkspacePage.devices => 'devices',
-                      _WorkspacePage.assist => 'assist',
-                      _WorkspacePage.transfers => 'transfer',
-                      _WorkspacePage.gaming => 'gaming',
-                      _WorkspacePage.terminal => 'terminal',
-                      _WorkspacePage.seamless => 'devices',
-                      _WorkspacePage.peripherals => 'peripherals',
-                      _WorkspacePage.ports => 'ports',
-                      _WorkspacePage.settings => 'settings',
-                    },
-                    label: page.label,
-                    compact: narrow,
-                    selected: selected,
-                    onTap: () => setState(() {
-                      tab = page;
-                      if (page == _WorkspacePage.devices) {
-                        selectedDeviceId = null;
-                      }
+            child: InboundWorkspace(
+              d,
+              onFiles: () =>
+                  showSessionTool(context, d, '文件传输', (_) => TransfersPage(d)),
+              child: Row(
+                children: [
+                  DeviceSidebar(
+                    d: d,
+                    devices: devices,
+                    selectedId: tab == _WorkspacePage.devices
+                        ? (selected?['device_id'])
+                        : null,
+                    overview: tab == _WorkspacePage.devices && selected == null,
+                    assisting: tab == _WorkspacePage.assist,
+                    onSelect: (id) => setState(() {
+                      selectedDeviceId = id;
+                      tab = _WorkspacePage.devices;
                     }),
-                  );
-                }
-
-                final nav = Container(
-                  width: narrow ? 70 : 216,
-                  padding: EdgeInsets.fromLTRB(
-                    narrow ? 10 : 14,
-                    Platform.isMacOS ? 44 : 20,
-                    narrow ? 10 : 14,
-                    14,
+                    onLocal: () => showPage(_WorkspacePage.devices),
+                    onAll: () => allDevices(context),
+                    onAssist: assist,
+                    onAccount: account,
+                    onIncoming: incoming,
                   ),
-                  decoration: const BoxDecoration(
-                    color: panel,
-                    border: Border(right: BorderSide(color: line)),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Brand(compact: narrow),
-                      ),
-                      const SizedBox(height: 25),
-                      Expanded(
-                        child: SingleChildScrollView(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                  Expanded(
+                    child: Column(
+                      children: [
+                        if (outbound &&
+                            (tab != _WorkspacePage.devices ||
+                                selected?['device_id'] != d.peer))
+                          Material(
+                            color: selectedSurface,
+                            child: ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.cast_connected_rounded),
+                              title: Text('正在控制 ${d.visitorName}'),
+                              trailing: TextButton(
+                                onPressed: showCanvas,
+                                child: const Text('显示远控窗口'),
+                              ),
+                            ),
+                          ),
+                        if (tab != _WorkspacePage.devices || selected == null)
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 8, 20, 0),
+                            child: Align(
+                              alignment: Alignment.centerRight,
+                              child: tools,
+                            ),
+                          ),
+                        Expanded(
+                          child: IndexedStack(
+                            index: tab.index,
                             children: [
-                              if (!narrow) const _NavigationGroup('设备'),
-                              navItem(_WorkspacePage.devices),
-                              if (!narrow)
-                                for (final device in devices.take(5))
-                                  _NavigationItem(
-                                    actionKey: ValueKey(
-                                      'sidebar-device-${device['device_id']}',
-                                    ),
-                                    label: (device['display_name'] ?? '远端设备')
-                                        .toString(),
-                                    icon: Icons.computer_rounded,
-                                    online: device['presence'] == 'online',
-                                    compact: false,
-                                    selected:
-                                        tab == _WorkspacePage.devices &&
-                                        selectedDeviceId == device['device_id'],
-                                    onTap: () => setState(() {
-                                      selectedDeviceId =
-                                          device['device_id'] as String;
-                                      tab = _WorkspacePage.devices;
-                                    }),
-                                  ),
-                              if (narrow)
-                                const Divider(height: 24)
+                              if (tab == _WorkspacePage.devices)
+                                DevicesPage(
+                                  d,
+                                  onAssist: assist,
+                                  selectedDeviceId: selected?['device_id'],
+                                  onSelectDevice: (id) =>
+                                      setState(() => selectedDeviceId = id),
+                                  onShowAll: () =>
+                                      showPage(_WorkspacePage.devices),
+                                  onCanvas: showCanvas,
+                                  onSettings: settings,
+                                  onAccount: account,
+                                  onIncoming: incoming,
+                                )
                               else
-                                const _NavigationGroup('连接与工具'),
-                              for (final page in [
-                                _WorkspacePage.assist,
-                                _WorkspacePage.transfers,
-                                _WorkspacePage.terminal,
-                                _WorkspacePage.seamless,
-                                _WorkspacePage.ports,
-                                _WorkspacePage.peripherals,
-                                _WorkspacePage.gaming,
-                              ])
-                                navItem(page),
+                                const SizedBox.shrink(),
+                              if (assistVisited)
+                                AssistPage(d)
+                              else
+                                const SizedBox.shrink(),
+                              if (tab == _WorkspacePage.settings)
+                                SettingsPage(
+                                  d,
+                                  tray: tray,
+                                  checkUpdates: checkUpdates,
+                                  version: updater.currentVersion,
+                                )
+                              else
+                                const SizedBox.shrink(),
                             ],
                           ),
                         ),
-                      ),
-                      navItem(_WorkspacePage.settings),
-                      const Divider(height: 16),
-                      if (narrow)
-                        IconButton(
-                          tooltip: d.allowIncoming ? '关闭本机被控' : '开启本机被控',
-                          icon: Icon(
-                            d.allowIncoming
-                                ? Icons.toggle_on
-                                : Icons.toggle_off,
-                            color: d.allowIncoming ? mint : muted,
-                          ),
-                          onPressed:
-                              !d.authenticated || d.busy || d.changingIncoming
-                              ? null
-                              : () => action(context, () async {
-                                  await selectRole(
-                                    context,
-                                    d,
-                                    !d.allowIncoming,
-                                  );
-                                }),
-                        )
-                      else
-                        Row(
-                          children: [
-                            const Icon(
-                              Icons.phonelink_lock_outlined,
-                              size: 17,
-                              color: muted,
-                            ),
-                            const SizedBox(width: 8),
-                            const Expanded(
-                              child: Text(
-                                '允许本机被控',
-                                style: TextStyle(fontSize: 13),
-                              ),
-                            ),
-                            Transform.scale(
-                              scale: .78,
-                              child: Switch(
-                                key: const Key('host-mode-toggle'),
-                                value: d.allowIncoming,
-                                onChanged:
-                                    !d.authenticated ||
-                                        d.busy ||
-                                        d.changingIncoming
-                                    ? null
-                                    : (v) => action(context, () async {
-                                        await selectRole(context, d, v);
-                                      }),
-                              ),
-                            ),
-                          ],
-                        ),
-                      const Divider(height: 23),
-                      if (!d.signedIn)
-                        Tooltip(
-                          message: '未登录 · 登录账号',
-                          child: TextButton(
-                            key: const Key('account-login'),
-                            style: TextButton.styleFrom(
-                              alignment: narrow
-                                  ? Alignment.center
-                                  : Alignment.centerLeft,
-                              padding: EdgeInsets.symmetric(
-                                horizontal: narrow ? 3 : 6,
-                              ),
-                            ),
-                            onPressed: () => showAccountLogin(context, d),
-                            child: narrow
-                                ? const Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.person_outline_rounded,
-                                        size: 19,
-                                      ),
-                                      Text(
-                                        '未登录',
-                                        style: TextStyle(
-                                          fontSize: 10,
-                                          color: muted,
-                                        ),
-                                      ),
-                                    ],
-                                  )
-                                : const Row(
-                                    children: [
-                                      CircleAvatar(
-                                        radius: 16,
-                                        backgroundColor: panel2,
-                                        child: Icon(
-                                          Icons.person_outline_rounded,
-                                          color: muted,
-                                          size: 19,
-                                        ),
-                                      ),
-                                      SizedBox(width: 10),
-                                      Expanded(
-                                        child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                            Text(
-                                              '未登录',
-                                              style: TextStyle(
-                                                color: ink,
-                                                fontWeight: FontWeight.w600,
-                                                fontSize: 13,
-                                              ),
-                                            ),
-                                            Text(
-                                              '登录账号',
-                                              style: TextStyle(
-                                                color: primary,
-                                                fontSize: 12,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                          ),
-                        )
-                      else
-                        PopupMenuButton<String>(
-                          tooltip: '账户与安全',
-                          onSelected: (v) => action(context, () async {
-                            if (v == 'logout') {
-                              d.config.password = '';
-                              tab = _WorkspacePage.devices;
-                              assistVisited = false;
-                              await d.logout();
-                              if (mounted &&
-                                  !exiting &&
-                                  d.config.bidirectional) {
-                                await d.startGuest();
-                              }
-                            } else {
-                              await showIdentity(context, d);
-                            }
-                          }),
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(
-                              value: 'identity',
-                              child: Text('本机信息'),
-                            ),
-                            PopupMenuItem(value: 'logout', child: Text('退出登录')),
-                          ],
-                          child: Row(
-                            mainAxisAlignment: narrow
-                                ? MainAxisAlignment.center
-                                : MainAxisAlignment.start,
-                            children: [
-                              CircleAvatar(
-                                radius: 17,
-                                backgroundColor: panel2,
-                                child: Text(
-                                  d.config.email.isEmpty
-                                      ? 'R'
-                                      : d.config.email
-                                            .substring(0, 1)
-                                            .toUpperCase(),
-                                  style: const TextStyle(
-                                    color: mint,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ),
-                              if (!narrow) ...[
-                                const SizedBox(width: 9),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        d.config.email.split('@').first,
-                                        overflow: TextOverflow.ellipsis,
-                                        maxLines: 1,
-                                        style: const TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      const Row(
-                                        children: [
-                                          Icon(
-                                            Icons.circle,
-                                            size: 6,
-                                            color: onlineDot,
-                                          ),
-                                          SizedBox(width: 5),
-                                          Text(
-                                            '服务在线',
-                                            style: TextStyle(
-                                              color: muted,
-                                              fontSize: 11,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                const Icon(
-                                  Icons.unfold_more,
-                                  size: 15,
-                                  color: muted,
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
-                );
-                if (tab == _WorkspacePage.assist) assistVisited = true;
-                final page = IndexedStack(
-                  index: tab.index,
-                  children: [
-                    for (final page in _WorkspacePage.values)
-                      if (tab == page ||
-                          (page == _WorkspacePage.assist && assistVisited))
-                        switch (page) {
-                          _WorkspacePage.devices => DevicesPage(
-                            d,
-                            onAssist: () =>
-                                setState(() => tab = _WorkspacePage.assist),
-                            selectedDeviceId: selectedDeviceId,
-                            onSelectDevice: (id) =>
-                                setState(() => selectedDeviceId = id),
-                            onShowAll: () =>
-                                setState(() => selectedDeviceId = null),
-                          ),
-                          _WorkspacePage.assist => AssistPage(d),
-                          _WorkspacePage.transfers => TransfersPage(d),
-                          _WorkspacePage.gaming =>
-                            d.signedIn
-                                ? GamingPage(d)
-                                : ListView(
-                                    padding: const EdgeInsets.all(28),
-                                    children: [
-                                      const PageTitle('游戏与键位'),
-                                      const SizedBox(height: 24),
-                                      ProductCard(
-                                        ListTile(
-                                          contentPadding: EdgeInsets.zero,
-                                          leading: const Icon(
-                                            Icons.sports_esports_outlined,
-                                          ),
-                                          title: const Text('账号键位方案'),
-                                          trailing: TextButton(
-                                            onPressed: () =>
-                                                showAccountLogin(context, d),
-                                            child: const Text('登录账号'),
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                          _WorkspacePage.terminal => ToolDevices(d, "terminal"),
-                          _WorkspacePage.seamless => ToolDevices(d, "seamless"),
-                          _WorkspacePage.ports => PortsPage(d),
-                          _WorkspacePage.peripherals => PeripheralsPage(d),
-                          _WorkspacePage.settings => SettingsPage(d),
-                        }
-                      else
-                        const SizedBox.shrink(),
-                  ],
-                );
-                return InboundWorkspace(
-                  d,
-                  onFiles: () => setState(() => tab = _WorkspacePage.transfers),
-                  child: Row(
-                    children: [
-                      nav,
-                      Expanded(child: page),
-                    ],
-                  ),
-                );
-              },
+                ],
+              ),
             ),
           ),
         );
@@ -556,134 +500,4 @@ class _DeskAppState extends State<DeskApp> {
   );
 }
 
-class _NavigationGroup extends StatelessWidget {
-  const _NavigationGroup(this.label);
-  final String label;
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(11, 15, 8, 7),
-    child: Text(
-      label,
-      style: const TextStyle(
-        color: muted,
-        fontSize: 11,
-        fontWeight: FontWeight.w600,
-      ),
-    ),
-  );
-}
-
-class _NavigationItem extends StatelessWidget {
-  const _NavigationItem({
-    required this.actionKey,
-    required this.label,
-    required this.icon,
-    required this.compact,
-    required this.selected,
-    required this.onTap,
-    this.online,
-    this.asset,
-  });
-  final Key actionKey;
-  final String label;
-  final IconData icon;
-  final bool compact, selected;
-  final bool? online;
-  final String? asset;
-  final VoidCallback? onTap;
-  @override
-  Widget build(BuildContext context) {
-    final device = online != null;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 2),
-      child: Tooltip(
-        message: label,
-        child: Material(
-          color: selected ? selectedSurface : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-          child: InkWell(
-            key: actionKey,
-            onTap: onTap,
-            borderRadius: BorderRadius.circular(8),
-            child: SizedBox(
-              height: device ? 34 : 40,
-              child: Row(
-                mainAxisAlignment: compact
-                    ? MainAxisAlignment.center
-                    : MainAxisAlignment.start,
-                children: [
-                  if (!compact) SizedBox(width: device ? 22 : 11),
-                  if (asset != null)
-                    Image.asset(
-                      'assets/studio/$asset.png',
-                      width: 24,
-                      height: 24,
-                      excludeFromSemantics: true,
-                      errorBuilder: (_, _, _) =>
-                          Icon(icon, size: 20, color: primary),
-                    )
-                  else
-                    Icon(
-                      icon,
-                      size: device ? 15 : 19,
-                      color: selected ? mint : muted,
-                    ),
-                  if (!compact) ...[
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: device ? 12 : 14,
-                          fontWeight: selected
-                              ? FontWeight.w600
-                              : FontWeight.w500,
-                          color: selected
-                              ? mint
-                              : device
-                              ? muted
-                              : ink,
-                        ),
-                      ),
-                    ),
-                    if (device)
-                      Semantics(
-                        label: online! ? '在线' : '离线',
-                        child: Icon(
-                          Icons.circle,
-                          size: 6,
-                          color: online! ? onlineDot : faint,
-                        ),
-                      ),
-                    const SizedBox(width: 11),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-enum _NavigationSection { devices, tools, preferences }
-
-enum _WorkspacePage {
-  devices('全部设备', Icons.devices_rounded, _NavigationSection.devices),
-  assist('远程协助', Icons.support_agent_rounded, _NavigationSection.tools),
-  transfers('传输中心', Icons.swap_vert_rounded, _NavigationSection.tools),
-  gaming('游戏与键位', Icons.sports_esports_outlined, _NavigationSection.tools),
-  settings('系统设置', Icons.tune_rounded, _NavigationSection.preferences),
-  ports('端口映射', Icons.device_hub_outlined, _NavigationSection.tools),
-  peripherals('外设管理', Icons.usb_rounded, _NavigationSection.tools),
-  terminal('远程终端', Icons.terminal, _NavigationSection.tools),
-  seamless('融合桌面', Icons.filter_none, _NavigationSection.tools);
-
-  const _WorkspacePage(this.label, this.icon, this.section);
-  final String label;
-  final IconData icon;
-  final _NavigationSection section;
-}
+enum _WorkspacePage { devices, assist, settings }

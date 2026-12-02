@@ -167,6 +167,15 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoLevels {
+    Legacy,
+    /// Receiver can decode both payload types. Legacy remains first for older hosts.
+    OfferBoth,
+    /// Sender selected the high-level encoding after checking the peer's offer.
+    High,
+}
+
 pub fn media_codec(kind: RtpCodecKind) -> RTCRtpCodecParameters {
     codec_for(kind, false)
 }
@@ -212,7 +221,105 @@ pub fn codec_for(kind: RtpCodecKind, hevc: bool) -> RTCRtpCodecParameters {
     }
 }
 
+const HIGH_H264_PT: u8 = 106;
+const HIGH_HEVC_PT: u8 = 108;
+
+fn high_video_codec(hevc: bool) -> RTCRtpCodecParameters {
+    let mut codec = codec_for(RtpCodecKind::Video, hevc);
+    codec.payload_type = if hevc { HIGH_HEVC_PT } else { HIGH_H264_PT };
+    codec.rtp_codec.sdp_fmtp_line = if hevc {
+        "profile-id=1;tier-flag=1;level-id=183"
+    } else {
+        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42003d"
+    }
+    .into();
+    codec
+}
+
+fn same_fmtp(a: &str, b: &str) -> bool {
+    fn parameters(line: &str) -> Vec<String> {
+        let mut values: Vec<_> = line
+            .split(';')
+            .map(|v| v.trim().to_ascii_lowercase())
+            .collect();
+        values.sort_unstable();
+        values
+    }
+    parameters(a) == parameters(b)
+}
+
+/// Select the bound encoder's negotiated payload, including remote remapping.
+pub fn encoder_payload_type(
+    expected: &RTCRtpCodecParameters,
+    negotiated: &[RTCRtpCodecParameters],
+) -> Option<u8> {
+    let mut matching = negotiated.iter().filter(|p| {
+        p.rtp_codec
+            .mime_type
+            .eq_ignore_ascii_case(&expected.rtp_codec.mime_type)
+    });
+    let mut exact = matching.clone().filter(|p| {
+        same_fmtp(
+            &p.rtp_codec.sdp_fmtp_line,
+            &expected.rtp_codec.sdp_fmtp_line,
+        )
+    });
+    if let Some(p) = exact
+        .clone()
+        .find(|p| p.payload_type == expected.payload_type)
+        .or_else(|| exact.next())
+    {
+        return Some(p.payload_type);
+    }
+    // Mobile and legacy peers can negotiate a single compatible fmtp variant.
+    // A high-level encoder must see its level and tier explicitly accepted.
+    if matches!(expected.payload_type, HIGH_H264_PT | HIGH_HEVC_PT) {
+        return None;
+    }
+    let only = matching.next()?;
+    matching.next().is_none().then_some(only.payload_type)
+}
+
+/// Only the active video section's advertised RTP map and parameters can opt in.
+pub fn sdp_supports_high_video(sdp: &str, hevc: bool) -> bool {
+    let Ok(description) = rtc::sdp::description::session::SessionDescription::unmarshal(
+        &mut std::io::Cursor::new(sdp.as_bytes()),
+    ) else {
+        return false;
+    };
+    let codec = high_video_codec(hevc);
+    let pt = codec.payload_type.to_string();
+    let mapping = if hevc { "H265/90000" } else { "H264/90000" };
+    let mut sections = description.media_descriptions.iter().filter(|m| {
+        m.media_name.media == "video"
+            && (m.media_name.port.value != 0 || m.attribute("bundle-only").is_some())
+    });
+    let Some(m) = sections.next() else {
+        return false;
+    };
+    if sections.next().is_some()
+        || !m.media_name.formats.contains(&pt)
+        || m.attribute("inactive").is_some()
+    {
+        return false;
+    }
+    let attr = |name: &str| {
+        let mut values = m
+            .attributes
+            .iter()
+            .filter(|a| a.key == name)
+            .filter_map(|a| a.value.as_deref()?.split_once(char::is_whitespace))
+            .filter(|(n, _)| *n == pt)
+            .map(|(_, v)| v.trim());
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    };
+    attr("rtpmap").is_some_and(|v| v.eq_ignore_ascii_case(mapping))
+        && attr("fmtp").is_some_and(|v| same_fmtp(v, &codec.rtp_codec.sdp_fmtp_line))
+}
+
 pub struct RtcEngine {
+    video_levels: VideoLevels,
     ready: Arc<Mutex<ReadyChannels>>,
     closing: std::sync::atomic::AtomicBool,
     tracks: tokio::sync::Mutex<mpsc::UnboundedReceiver<Arc<dyn TrackRemote>>>,
@@ -240,7 +347,7 @@ impl RtcEngine {
         credentials: Option<(String, String)>,
         codecs: &[bool],
     ) -> Result<Self> {
-        Self::build(config, credentials, codecs, false).await
+        Self::with_video_levels(config, credentials, codecs, false, VideoLevels::Legacy).await
     }
 
     /// Guest assistance permits only the three base channels. Each message on
@@ -250,14 +357,16 @@ impl RtcEngine {
         credentials: Option<(String, String)>,
         codecs: &[bool],
     ) -> Result<Self> {
-        Self::build(config, credentials, codecs, true).await
+        Self::with_video_levels(config, credentials, codecs, true, VideoLevels::Legacy).await
     }
 
-    async fn build(
+    /// Receivers may offer both levels. Senders choose one after authenticating the offer.
+    pub async fn with_video_levels(
         config: RtcConfig,
         credentials: Option<(String, String)>,
         codecs: &[bool],
         base_only: bool,
+        video_levels: VideoLevels,
     ) -> Result<Self> {
         let (tracks, tracks_rx) = mpsc::unbounded_channel();
         let (candidates, candidates_rx) = mpsc::unbounded_channel();
@@ -302,7 +411,12 @@ impl RtcEngine {
             .build();
         let mut media = MediaEngine::default();
         for &hevc in codecs {
-            media.register_codec(codec_for(RtpCodecKind::Video, hevc), RtpCodecKind::Video)?;
+            if video_levels != VideoLevels::High {
+                media.register_codec(codec_for(RtpCodecKind::Video, hevc), RtpCodecKind::Video)?;
+            }
+            if video_levels != VideoLevels::Legacy {
+                media.register_codec(high_video_codec(hevc), RtpCodecKind::Video)?;
+            }
         }
         media.register_codec(media_codec(RtpCodecKind::Audio), RtpCodecKind::Audio)?;
         let registry = webrtc::peer_connection::register_default_interceptors(
@@ -330,6 +444,7 @@ impl RtcEngine {
             .await
             .context("build peer connection")?;
         Ok(Self {
+            video_levels,
             ready,
             closing: Default::default(),
             tracks: tokio::sync::Mutex::new(tracks_rx),
@@ -340,6 +455,14 @@ impl RtcEngine {
             channels,
             connect_timeout: config.connect_timeout,
         })
+    }
+
+    pub fn track_codec(&self, kind: RtpCodecKind, hevc: bool) -> RTCRtpCodecParameters {
+        if kind == RtpCodecKind::Video && self.video_levels == VideoLevels::High {
+            high_video_codec(hevc)
+        } else {
+            codec_for(kind, hevc)
+        }
     }
 
     pub async fn receive_media(&self, audio: bool) -> Result<()> {
@@ -754,5 +877,42 @@ impl Drop for RtcEngine {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod video_level_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_active_matching_video_payload_confirms_the_level() {
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 106\r\na=rtpmap:106 H264/90000\r\na=fmtp:106 packetization-mode=1;profile-level-id=42003D;level-asymmetry-allowed=1\r\n";
+        assert!(sdp_supports_high_video(sdp, false));
+        assert!(!sdp_supports_high_video(sdp, true));
+        for invalid in [
+            sdp.replace("video 9", "video 0"),
+            sdp.replace("SAVPF 106", "SAVPF 102"),
+            sdp.replace("a=rtpmap:106", "a=rtpmap:102"),
+            sdp.replace("42003D", "42e034"),
+            sdp.replace("a=fmtp:", "m=audio 9 UDP/TLS/RTP/SAVPF 106\r\na=fmtp:"),
+            format!("{sdp}a=inactive\r\n"),
+            format!("{sdp}a=rtpmap:106 H265/90000\r\n"),
+        ] {
+            assert!(!sdp_supports_high_video(&invalid, false));
+        }
+    }
+
+    #[test]
+    fn sender_requires_an_explicit_match_for_high_payloads() {
+        let high = high_video_codec(true);
+        let legacy = codec_for(RtpCodecKind::Video, true);
+        let mut remapped = high.clone();
+        remapped.payload_type = 120;
+        remapped.rtp_codec.sdp_fmtp_line = "level-id=183;profile-id=1;tier-flag=1".into();
+        assert_eq!(
+            encoder_payload_type(&high, std::slice::from_ref(&legacy)),
+            None
+        );
+        assert_eq!(encoder_payload_type(&high, &[legacy, remapped]), Some(120));
     }
 }

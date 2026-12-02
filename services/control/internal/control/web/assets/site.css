@@ -1,11 +1,18 @@
 :root {
-  --paper: #fbf7f2;
-  --ink: #2c2825;
-  --muted: #675e57;
-  --line: #dcd3c8;
-  --red: #b93f30;
-  --red-ink: #9a3226;
-  --serif: "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, serif;
+  --paper: #ffffff;
+  --canvas: #f7f8fa;
+  --soft: #f2f4f7;
+  --ink: #0f172a;
+  --muted: #475467;
+  --faint: #667085;
+  --line: #e4e7ec;
+  --red: #d63f2a;
+  --red-ink: #c2351f;
+  --tint: #fdefeb;
+  /* Headings use the same modern sans as body text (no Songti/serif). */
+  --serif:
+    "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Microsoft YaHei", "Helvetica Neue", sans-serif;
   --sans:
     -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei",
     "Helvetica Neue", sans-serif;
@@ -86,18 +93,17 @@ a {
   margin-inline-end: 3px;
 }
 .brand b {
-  font: 700 23px/1 var(--serif);
-  letter-spacing: 0.04em;
+  font: 700 19px/1 var(--serif);
+  letter-spacing: 0.02em;
 }
 .brand i {
-  font:
-    italic 25px/1 Georgia,
-    serif;
-  letter-spacing: -0.03em;
+  font: 700 19px/1 var(--sans);
+  font-style: normal;
+  letter-spacing: -0.02em;
 }
 .brand-dot {
-  color: var(--red);
-  font-weight: 700;
+  color: var(--faint);
+  font-weight: 400;
 }
 #site-nav {
   display: flex;
@@ -130,7 +136,7 @@ footer a:hover {
 }
 .hero {
   border-bottom: 1px solid var(--line);
-  background: linear-gradient(105deg, #fbf7f2 42%, #f2e9de 100%);
+  background: var(--canvas);
 }
 .hero-inner {
   display: grid;
@@ -154,10 +160,10 @@ footer a:hover {
 }
 h1 {
   font-family: var(--serif);
-  font-size: clamp(54px, 5.2vw, 81px);
-  line-height: 1.13;
-  font-weight: 650;
-  letter-spacing: -0.065em;
+  font-size: clamp(48px, 4.8vw, 74px);
+  line-height: 1.12;
+  font-weight: 800;
+  letter-spacing: -0.035em;
   margin: 22px 0 20px;
 }
 h1 em {
@@ -165,9 +171,7 @@ h1 em {
   color: var(--red);
 }
 .title-dot {
-  font:
-    400 0.56em/1 Georgia,
-    serif;
+  font: 400 0.56em/1 var(--sans);
   color: var(--red);
   vertical-align: 0.17em;
   margin-left: 0.08em;
@@ -195,7 +199,10 @@ h1 em {
   font-size: 14px;
   font-weight: 620;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: 10px;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s;
 }
 .primary {
   background: var(--red);
@@ -206,12 +213,12 @@ h1 em {
   background: var(--red-ink);
 }
 .secondary {
-  background: #fffcf8;
-  border-color: #cdbfb1;
+  background: var(--paper);
+  border-color: var(--line);
 }
 .secondary:hover {
-  background: #f4e9dc;
-  border-color: #a89784;
+  background: var(--soft);
+  border-color: #d0d5dd;
 }
 .down-icon {
   font: normal 20px/1 var(--sans);
@@ -225,11 +232,11 @@ h1 em {
 }
 .hero-art {
   min-width: 0;
-  border-radius: 6px;
+  border-radius: 20px;
   overflow: hidden;
   position: relative;
-  background: #e9d5c6;
-  border: 1px solid #d7c7b6;
+  background: #f4f6fa;
+  border: 1px solid var(--line);
 }
 .hero-art > img {
   display: block;
@@ -246,13 +253,12 @@ h1 em {
   justify-content: space-between;
   font: 600 10px/1.3 var(--sans);
   letter-spacing: 0.08em;
-  color: #524136;
+  color: var(--faint);
 }
 .art-brand {
-  font:
-    italic 20px/1 Georgia,
-    serif;
-  letter-spacing: -0.04em;
+  font: 700 15px/1 var(--sans);
+  letter-spacing: -0.01em;
+  color: var(--ink);
 }
 .download-section,
 .features .wrap {
@@ -266,8 +272,8 @@ h1 em {
   margin-bottom: 24px;
 }
 h2 {
-  font: 650 clamp(28px, 2.7vw, 39px) / 1.2 var(--serif);
-  letter-spacing: -0.04em;
+  font: 750 clamp(26px, 2.5vw, 36px) / 1.2 var(--serif);
+  letter-spacing: -0.03em;
 }
 .text-link {
   display: inline-flex;
@@ -292,15 +298,22 @@ h2 {
   padding: 19px 17px 12px;
   display: flex;
   flex-direction: column;
-  background: #fffcf8;
+  background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 16px;
   scroll-margin-top: 16px;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+.platform-card:hover {
+  border-color: #d0d5dd;
+  box-shadow: 0 6px 18px rgba(16, 24, 40, 0.06);
 }
 .platform-card.recommended {
   border-color: var(--red);
-  box-shadow: inset 0 2px var(--red);
-  background: #fff9f3;
+  box-shadow: 0 0 0 3px rgba(214, 63, 42, 0.1);
+  background: var(--paper);
 }
 .card-top {
   display: flex;
@@ -311,10 +324,10 @@ h2 {
   margin-bottom: 13px;
 }
 .recommendation {
-  padding: 3px 6px;
-  border-radius: 3px;
-  background: #f5e4d9;
-  color: #943f30;
+  padding: 3px 8px;
+  border-radius: 20px;
+  background: var(--tint);
+  color: var(--red-ink);
   font-size: 11px;
   font-weight: 650;
 }
@@ -323,7 +336,7 @@ h2 {
   height: 30px;
   display: inline-grid;
   place-items: center;
-  color: #65584e;
+  color: var(--red);
 }
 .device-icon i {
   display: block;
@@ -335,7 +348,7 @@ h2 {
   width: 30px;
   height: 20px;
   border-radius: 3px;
-  box-shadow: inset 0 -3px #ede4d9;
+  box-shadow: inset 0 -3px var(--tint);
 }
 .desktop i::after {
   content: "";
@@ -360,7 +373,7 @@ h2 {
     linear-gradient(
       to right,
       transparent 45%,
-      #fffcf8 45% 54%,
+      #ffffff 45% 54%,
       transparent 54%
     ),
     linear-gradient(
@@ -474,7 +487,7 @@ h2 {
   line-height: 1.7;
 }
 .features {
-  background: #f2ece3;
+  background: var(--canvas);
   border-block: 1px solid var(--line);
 }
 .feature-grid {
@@ -483,8 +496,10 @@ h2 {
   gap: 30px 5%;
 }
 .feature-grid > div {
-  border-top: 1px solid #cbbfae;
-  padding-top: 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  padding: 20px 20px 22px;
 }
 .feature-grid dt {
   font-weight: 640;
@@ -597,7 +612,7 @@ h2 {
     background: var(--paper);
     padding: 8px 20px;
     border-bottom: 1px solid var(--line);
-    box-shadow: 0 8px 14px #30201010;
+    box-shadow: 0 12px 24px rgba(16, 24, 40, 0.08);
   }
   #site-nav .release-link {
     border: 0;

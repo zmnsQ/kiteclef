@@ -6,8 +6,14 @@ import 'package:material_ui/material_ui.dart';
 
 import '../rpc/node_rpc_client.dart';
 import '../state/desk_controller.dart';
+import '../state/tray_bridge.dart';
+import '../state/update_checker.dart';
+import 'trusted_devices.dart';
 import 'design.dart';
+import 'permission_onboarding.dart';
 import 'login.dart';
+import 'host_display.dart';
+import 'host_quality.dart';
 
 const _native = MethodChannel('dev.remotedesktop/preferences');
 
@@ -64,7 +70,9 @@ class _PolicyState extends State<DesktopPolicyScope> {
     wasReady = d.ready;
     if (lock) {
       d.config.password = '';
-      scheduleMicrotask(() => d.logout());
+      scheduleMicrotask(
+        () => d.logout().catchError((Object e) => d.alert(userActionError(e))),
+      );
     }
   }
 
@@ -87,7 +95,16 @@ class _PolicyState extends State<DesktopPolicyScope> {
 }
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage(this.d, {super.key});
+  const SettingsPage(
+    this.d, {
+    super.key,
+    this.tray,
+    this.checkUpdates,
+    this.version = desktopVersion,
+  });
+  final TrayBridge? tray;
+  final Future<void> Function()? checkUpdates;
+  final String version;
   final DeskController d;
   @override
   State<SettingsPage> createState() => _SettingsState();
@@ -244,11 +261,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   }
 
   Widget group(String title, IconData icon, List<Widget> rows) {
-    final (asset, color) = switch (title) {
-      '本机访问' => ('devices', const Color(0xff4777ad)),
-      '安全与权限' => ('security', const Color(0xff397968)),
-      '网络诊断' => ('ports', const Color(0xff467796)),
-      _ => ('settings', const Color(0xff63728c)),
+    final color = switch (title) {
+      '本机访问' => const Color(0xff1570ef),
+      '安全与权限' => success,
+      '网络诊断' => const Color(0xff0e9384),
+      _ => primary,
     };
     return ProductCard(
       Material(
@@ -260,20 +277,15 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               padding: const EdgeInsets.only(bottom: 6),
               child: Row(
                 children: [
-                  Image.asset(
-                    'assets/studio/$asset.png',
+                  Container(
                     width: 30,
                     height: 30,
-                    excludeFromSemantics: true,
-                    errorBuilder: (_, _, _) => Container(
-                      width: 29,
-                      height: 29,
-                      decoration: BoxDecoration(
-                        color: color,
-                        borderRadius: BorderRadius.circular(7),
-                      ),
-                      child: Icon(icon, color: Colors.white, size: 18),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: color.withValues(alpha: .1),
+                      borderRadius: BorderRadius.circular(8),
                     ),
+                    child: Icon(icon, color: color, size: 17),
                   ),
                   const SizedBox(width: 10),
                   TitleText(title, size: 17),
@@ -438,6 +450,19 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
       children: [
         const PageTitle('系统设置', subtitle: '管理本机权限、连接和使用偏好'),
         const SizedBox(height: 24),
+        if (widget.checkUpdates != null) ...[
+          group('应用更新', Icons.system_update_alt, [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text('筝序 · Kiteclef ${widget.version}'),
+              trailing: OutlinedButton(
+                onPressed: widget.checkUpdates,
+                child: const Text('检查更新'),
+              ),
+            ),
+          ]),
+          const SizedBox(height: 16),
+        ],
         if (d.config.bidirectional && d.signedIn) ...[
           group('本机访问', Icons.phonelink_lock_outlined, [
             ListTile(
@@ -510,16 +535,54 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
           ),
           if (permissionError != null)
             Text('暂时无法读取权限', style: const TextStyle(color: amber)),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: checking ? null : () => inspect(),
-              child: const Text('重新检查'),
-            ),
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 4,
+            children: [
+              if (permissionSteps(currentPermissionPlatform()).isNotEmpty)
+                TextButton.icon(
+                  key: const Key('reopen-permission-onboarding'),
+                  onPressed: () async {
+                    await showPermissionOnboarding(
+                      context,
+                      probe: SystemPermissionProbe(d),
+                      store: OnboardingStore.forConfig(d.config),
+                    );
+                    if (mounted) unawaited(inspect());
+                  },
+                  icon: const Icon(Icons.checklist_rounded, size: 16),
+                  label: const Text('重新打开权限引导'),
+                ),
+              TextButton(
+                onPressed: checking ? null : () => inspect(),
+                child: const Text('重新检查'),
+              ),
+            ],
           ),
         ]),
         const SizedBox(height: 16),
+        if (d.signedIn) ...[
+          group('已信任的登录设备', Icons.verified_user_outlined, [
+            TrustedDevices(d, key: ObjectKey(d.identity)),
+          ]),
+          const SizedBox(height: 16),
+        ],
         group('使用偏好', Icons.tune_rounded, [
+          if (widget.tray case final tray?)
+            ListenableBuilder(
+              listenable: tray,
+              builder: (_, _) => tray.available
+                  ? SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('关闭窗口时最小化到托盘'),
+                      subtitle: const Text('可从托盘打开窗口或退出筝序'),
+                      value: tray.closeToTray,
+                      onChanged: (v) =>
+                          action(context, () => tray.setCloseToTray(v)),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('登录系统时启动'),
@@ -565,22 +628,18 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             ),
           ),
           ListTile(
+            key: const Key('settings-host-displays'),
             contentPadding: EdgeInsets.zero,
-            title: const Text('被控端默认画质'),
-            subtitle: const Text('在下次真实屏幕会话生效'),
-            trailing: DropdownButton<String>(
-              value: s['quality'] ?? 'hd',
-              items: [
-                for (final e in const {
-                  'smooth': '流畅 · 1080p30',
-                  'hd': '高清 · 1080p60',
-                  'qhd': '超清 · 2K60',
-                  'uhd': '原画 · 4K60',
-                }.entries)
-                  DropdownMenuItem(value: e.key, child: Text(e.value)),
-              ],
-              onChanged: saving ? null : (v) => save('quality', v!),
-            ),
+            leading: const Icon(Icons.monitor_outlined),
+            title: const Text('本机屏幕与虚拟显示器'),
+            subtitle: const Text('查看显示器、驱动状态与串流格式'),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: d.authenticated ? () => showHostDisplays(context, d) : null,
+          ),
+          HostQuality(
+            d,
+            saving: saving,
+            onSave: (value) => save('quality', value),
           ),
         ]),
         const SizedBox(height: 16),

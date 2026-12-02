@@ -1,4 +1,5 @@
 import '../rpc/native_media.dart';
+import 'device_names.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -45,6 +46,88 @@ class DeskController extends ChangeNotifier {
   final NodeStarter start;
   final NodeConfig config;
   NodeTransport? _node;
+  NodeTransport? _challengeNode;
+  Obj? loginChallenge;
+  int? verificationRetryAfter;
+  bool _restoreEnabled = false, _restoring = false, _signingOut = false;
+  Timer? _restoreTimer;
+  int _restoreDelay = 2;
+  bool get awaitingRestore => _restoreTimer != null;
+
+  void _retryRestore() {
+    if (_disposed || !_restoreEnabled || _signingOut || signedIn) return;
+    _restoreTimer?.cancel();
+    _restoreTimer = Timer(Duration(seconds: _restoreDelay), () {
+      if (_hasVisit || busy || guestStarting || loginChallenge != null) {
+        _retryRestore();
+      } else {
+        unawaited(restoreOrStartGuest());
+      }
+    });
+    _restoreDelay = (_restoreDelay * 2).clamp(2, 60);
+  }
+
+  void _stopRestoreRetry() {
+    _restoreTimer?.cancel();
+    _restoreTimer = null;
+    _restoreDelay = 2;
+  }
+
+  Future<void> cancelLoginChallenge() async {
+    final node = _challengeNode;
+    loginChallenge = null;
+    _challengeNode = null;
+    if (node != null) {
+      ++_identityAttempt;
+      busy = false;
+      await node.close();
+    }
+  }
+
+  Future<Obj> resendLoginCode() {
+    final node = _challengeNode;
+    if (node == null) throw const RpcFailure('EXPIRED', '请重新登录');
+    return node.call('login.email_code', {
+      'challenge_id': loginChallenge!['challenge_id'],
+    });
+  }
+
+  Future<void> verifyLogin(String code, {required bool remember}) async {
+    final node = _challengeNode;
+    if (node == null || busy) return;
+    verificationRetryAfter = null;
+    await _establish(
+      guest: false,
+      reuse: node,
+      verification: {
+        'challenge_id': loginChallenge!['challenge_id'],
+        'email_code': code,
+        'remember_device': remember,
+        'device_name': config.name.trim(),
+      },
+    );
+  }
+
+  Future<void> restoreOrStartGuest() async {
+    if (_disposed ||
+        (authenticated && (!isGuest || !awaitingRestore)) ||
+        _hasVisit ||
+        busy ||
+        guestStarting ||
+        loginChallenge != null ||
+        !config.bidirectional) {
+      return;
+    }
+    final attempt = _identityAttempt + 1;
+    _restoreEnabled = true;
+    _restoreTimer?.cancel();
+    _restoreTimer = null;
+    await _establish(guest: false, restore: true);
+    if (!_disposed && attempt == _identityAttempt && !authenticated) {
+      await startGuest();
+    }
+  }
+
   NativeMedia? get nativeMedia => isSessionHost
       ? null
       : switch (_node) {
@@ -96,6 +179,21 @@ class DeskController extends ChangeNotifier {
   }
 
   bool openFilesOnConnect = false, remoteProfiles = false;
+  List<Obj>? profileFormats;
+  bool extendedProfiles = false;
+  bool remoteVirtualDisplay = false, virtualDisplayAuthorized = false;
+  Obj? appliedRemoteProfile;
+  void _displayCapabilities(Obj p) {
+    remoteProfiles = p['remote_profiles'] == true;
+    profileFormats = p['profile_formats'] is List
+        ? (p['profile_formats'] as List).whereType<Obj>().toList()
+        : null;
+    extendedProfiles =
+        p['extended_profiles'] as bool? ?? (profileFormats != null);
+    remoteVirtualDisplay = p['remote_virtual_display'] == true;
+    virtualDisplayAuthorized = p['virtual_display_authorized'] == true;
+  }
+
   final Map<String, Obj> transferHistory = {};
   bool inputLocked = false, changingInputLock = false;
   bool get canLockInput =>
@@ -314,6 +412,39 @@ class DeskController extends ChangeNotifier {
   }
 
   List<Obj> devices = [];
+  DeviceNames? _names;
+  Map<String, String> _aliases = {};
+  List<Obj> get directoryForDisplay => [
+    for (final device in devices)
+      if (device['device_id'] is String && device['revoked'] != true)
+        {
+          ...device,
+          if (_aliases[device['device_id']] case final String name)
+            'display_name': name,
+        },
+  ];
+  Future<void> renameDevice(String id, String value) async {
+    final name = value.trim();
+    if (!signedIn ||
+        name.isEmpty ||
+        name.length > 64 ||
+        !devices.any((x) => x['device_id'] == id && x['revoked'] != true)) {
+      throw const RpcFailure('INVALID_MESSAGE', '请输入有效的设备名称');
+    }
+    final stamp = _epoch, names = _names ??= DeviceNames(config);
+    await names.set(id, name);
+    if (stamp == _epoch && signedIn) {
+      _aliases[id] = name;
+      changed();
+    }
+  }
+
+  void _refreshDeviceNames() {
+    _aliases =
+        _names?.read(devices.map((x) => x['device_id']).whereType<String>()) ??
+        {};
+  }
+
   static Obj _readPath(dynamic value) => switch (value) {
     final Map map => Map<String, dynamic>.from(map),
     final String badge => {'badge': badge},
@@ -396,6 +527,8 @@ class DeskController extends ChangeNotifier {
   }
 
   void _resetSession() {
+    openToolOnConnect = null;
+    openFilesOnConnect = false;
     sessionRole = null;
     peerDisplayName = null;
     inboundStarted = null;
@@ -427,7 +560,8 @@ class DeskController extends ChangeNotifier {
     }
     path = {};
     proof = {};
-    remoteProfiles = false;
+    _displayCapabilities({});
+    appliedRemoteProfile = null;
     for (final entry in transfers.entries) {
       transferHistory[entry.key] = {
         ...entry.value,
@@ -451,31 +585,91 @@ class DeskController extends ChangeNotifier {
     changingInputLock = false;
   }
 
-  Future<void> registerAccount(
-    String email,
-    String password,
-    String inviteCode,
-  ) async {
-    // Registration needs TLS settings only and must never start input or media.
-    final disposable = await start(
-      NodeConfig(
-        renderMedia: false,
-        server: config.server,
-        ca: config.ca,
-        executable: config.executable,
-        environment: config.environment,
-      ),
+  Future<Obj> _registrationCall(String method, [Obj params = const {}]) async {
+    final target = NodeConfig(
+      renderMedia: false,
+      server: config.server,
+      ca: config.ca,
+      executable: config.executable,
+      environment: config.environment,
     );
+    final disposable = await start(target);
     try {
-      await disposable.call('account.register', {
-        'server': config.server.trim(),
-        'email': email.trim(),
-        'password': password,
-        if (inviteCode.trim().isNotEmpty) 'invite_code': inviteCode.trim(),
+      return await disposable.call(method, {
+        'server': target.server.trim(),
+        ...params,
       });
     } finally {
       await disposable.close();
     }
+  }
+
+  Future<({bool requiresCode, bool open})> registrationPolicy() async {
+    final policy = await _registrationCall('account.registration_policy');
+    return (
+      requiresCode: policy['registration_email_verification'] == true,
+      open: policy['registration_mode'] == 'open',
+    );
+  }
+
+  final _mailCooldowns = <(String, String, String), Timer>{};
+  final _mailRequests = <(String, String, String)>{};
+  final registrationMailChanges = ValueNotifier<int>(0);
+
+  (String, String, String) _mailKey(String email) =>
+      (config.server.trim(), config.ca.trim(), email.trim().toLowerCase());
+
+  int registrationMailCooldown(String email) {
+    final timer = _mailCooldowns[_mailKey(email)];
+    return timer == null ? 0 : (60 - timer.tick).clamp(0, 60);
+  }
+
+  bool requestingRegistrationMail(String email) =>
+      _mailRequests.contains(_mailKey(email));
+
+  Future<void> requestRegistrationEmailCode(
+    String email,
+    String inviteCode,
+  ) async {
+    final key = _mailKey(email);
+    if (_mailCooldowns.containsKey(key) || !_mailRequests.add(key)) {
+      throw const RpcFailure('RATE_LIMITED', '请稍后再获取验证码');
+    }
+    registrationMailChanges.value++;
+    try {
+      await _registrationCall('account.email_code', {
+        'email': email.trim(),
+        if (inviteCode.trim().isNotEmpty) 'invite_code': inviteCode.trim(),
+      });
+      if (!_disposed) {
+        _mailCooldowns[key] = Timer.periodic(const Duration(seconds: 1), (
+          timer,
+        ) {
+          if (timer.tick >= 60) {
+            timer.cancel();
+            _mailCooldowns.remove(key);
+          }
+          registrationMailChanges.value++;
+        });
+      }
+    } finally {
+      _mailRequests.remove(key);
+      if (!_disposed) registrationMailChanges.value++;
+    }
+  }
+
+  Future<void> registerAccount(
+    String email,
+    String password,
+    String inviteCode, {
+    String? emailCode,
+  }) async {
+    await _registrationCall('account.register', {
+      'email': email.trim(),
+      'password': password,
+      if (inviteCode.trim().isNotEmpty) 'invite_code': inviteCode.trim(),
+      'email_code': ?emailCode,
+    });
   }
 
   Future<void> startGuest({bool force = false}) async {
@@ -489,14 +683,19 @@ class DeskController extends ChangeNotifier {
     if (_hasVisit) throw const RpcFailure('CONFLICT', '请先结束当前访问');
     if (force && authenticated) {
       final reset = _identityAttempt + 1;
-      await logout();
+      await disconnectIdentity();
       if (_disposed || _identityAttempt != reset || busy || signedIn) return;
     }
     await _establish(guest: true);
   }
 
   Future<void> login() async {
-    if (_disposed || busy || signedIn) return;
+    if (_disposed ||
+        (busy && !_restoring) ||
+        signedIn ||
+        loginChallenge != null) {
+      return;
+    }
     if (_hasVisit) {
       error = '请先结束当前访问，再登录账号。';
       changed();
@@ -510,19 +709,29 @@ class DeskController extends ChangeNotifier {
         attempt == _identityAttempt &&
         !_disposed &&
         !authenticated &&
+        loginChallenge == null &&
         !busy) {
       unawaited(startGuest());
     }
   }
 
-  Future<void> _establish({required bool guest}) async {
+  Future<void> _establish({
+    required bool guest,
+    bool restore = false,
+    NodeTransport? reuse,
+    Obj? verification,
+  }) async {
     final attempt = ++_identityAttempt;
-    final params = <String, dynamic>{
-      'server': config.server.trim(),
-      'name': config.name.trim(),
-      if (!guest) 'email': config.email.trim(),
-      if (!guest) 'password': config.password,
-    };
+    final params =
+        verification ??
+        <String, dynamic>{
+          'server': config.server.trim(),
+          if (!restore) 'name': config.name.trim(),
+          if (restore && config.ca.trim().isNotEmpty) 'ca': config.ca.trim(),
+          if (!guest && !restore) 'email': config.email.trim(),
+          if (!guest && !restore) 'password': config.password,
+        };
+    _restoring = restore;
     guestStarting = guest;
     busy = !guest;
     if (guest) {
@@ -537,21 +746,23 @@ class DeskController extends ChangeNotifier {
     final pending = <NodeEvent>[];
     bool current() => !_disposed && attempt == _identityAttempt;
     try {
-      final node = await start(
-        guest
-            ? NodeConfig(
-                bidirectional: true,
-                renderMedia: false,
-                server: config.server,
-                name: config.name,
-                executable: config.executable,
-                ca: config.ca,
-                source: config.source,
-                inputBackend: config.inputBackend,
-                environment: config.environment,
-              )
-            : config,
-      );
+      final node =
+          reuse ??
+          await start(
+            guest
+                ? NodeConfig(
+                    bidirectional: true,
+                    renderMedia: false,
+                    server: config.server,
+                    name: config.name,
+                    executable: config.executable,
+                    ca: config.ca,
+                    source: config.source,
+                    inputBackend: config.inputBackend,
+                    environment: config.environment,
+                  )
+                : config,
+          );
       candidate = node;
       if (!current()) return;
       events = node.events.listen((event) {
@@ -564,8 +775,33 @@ class DeskController extends ChangeNotifier {
           pending.add(event);
         }
       });
-      final me = await node.call(guest ? 'guest.start' : 'login', params);
+      final method = guest
+          ? 'guest.start'
+          : restore
+          ? 'auth.restore'
+          : verification != null
+          ? 'login.verify'
+          : 'login';
+      final me = await node.call(method, params);
       if (!current()) return;
+      if (restore && me['restored'] != true) {
+        _stopRestoreRetry();
+        return;
+      }
+      if (method == 'login' && me['mfa_required'] == true) {
+        if (me['challenge_id'] is! String ||
+            (me['challenge_id'] as String).isEmpty ||
+            me['masked_email'] is! String) {
+          throw const RpcFailure('PROTOCOL', '验证请求无效');
+        }
+        _challengeNode = node;
+        loginChallenge = me;
+        return;
+      }
+      if (reuse != null) {
+        _challengeNode = null;
+        loginChallenge = null;
+      }
       if (config.bidirectional &&
           (me['mode'] != (guest ? 'guest' : 'bidirectional') ||
               me['incoming_enabled'] is! bool ||
@@ -623,9 +859,13 @@ class DeskController extends ChangeNotifier {
       sameAccountApproval = 'ask';
       autoScopes = {'view'};
       _readIncomingPolicy(me);
+      if (!guest) _stopRestoreRetry();
       identity = me;
+      if (restore && me['email'] is String) config.email = me['email'];
       _guestReconnecting = false;
       devices = directory;
+      _names = guest ? null : DeviceNames(config);
+      _refreshDeviceNames();
       guestError = null;
       for (final event in pending) {
         _handle(event);
@@ -642,18 +882,31 @@ class DeskController extends ChangeNotifier {
       if (current()) {
         if (guest) {
           guestError = e.toString();
-        } else {
+        } else if (!restore) {
           error = e.toString();
+          if (e is RpcFailure) verificationRetryAfter = e.retryAfter;
+        } else if (e is RpcFailure &&
+            !e.message.contains('unknown method') &&
+            const {
+              'UNAVAILABLE',
+              'OFFLINE',
+              'CLOSED',
+              'TIMEOUT',
+            }.contains(e.code)) {
+          _retryRestore();
         }
       }
     } finally {
       if (!installed) {
         await events?.cancel();
-        if (candidate != null) await _closeIdentity(candidate, guest);
+        if (candidate != null && !identical(candidate, _challengeNode)) {
+          await _closeIdentity(candidate, guest);
+        }
       }
       if (current()) {
         busy = false;
         guestStarting = false;
+        _restoring = false;
         changed();
       }
     }
@@ -754,6 +1007,7 @@ class DeskController extends ChangeNotifier {
     final res = await call('devices.list');
     if (epoch != _epoch || n != _refresh) return;
     devices = (res['devices'] as List).whereType<Obj>().toList();
+    _refreshDeviceNames();
     changed();
   }
 
@@ -817,7 +1071,8 @@ class DeskController extends ChangeNotifier {
     peer = device;
     scopes = {...grants};
     proof = {};
-    remoteProfiles = false;
+    _displayCapabilities({});
+    appliedRemoteProfile = null;
     error = null;
     if (approval != null) sid = approval;
     changed();
@@ -980,7 +1235,13 @@ class DeskController extends ChangeNotifier {
       case 'signal.closed':
         if (identity != null) {
           error = p['reason']?.toString() ?? '信令已断开，请重新登录';
-          unawaited(logout(keepError: true));
+          final recover = signedIn && _restoreEnabled && !_signingOut;
+          final attempt = _identityAttempt + 1;
+          unawaited(
+            disconnectIdentity(keepError: true).then((_) {
+              if (recover && attempt == _identityAttempt) _retryRestore();
+            }),
+          );
         }
         return;
       case 'pairing.mismatch':
@@ -1110,7 +1371,15 @@ class DeskController extends ChangeNotifier {
       case 'capture.changed':
         if (p['settings'] case final Obj settings) capture = {...settings};
         break;
+      case 'session.display_capabilities':
+        if (!ready) return;
+        _displayCapabilities(p);
+        break;
       case 'media.profile.result':
+        if (p['applied'] == true && p['profile'] is Obj) {
+          appliedRemoteProfile = {...p['profile']};
+          changed();
+        }
         alert(p['applied'] == true ? '画质已切换' : '当前屏幕或编码器暂不能应用此档位');
         return;
       case 'ports.changed':
@@ -1170,7 +1439,7 @@ class DeskController extends ChangeNotifier {
           if (peer case final String id) _knownPeer[id] = key;
           _pendingPeerKey = null;
         }
-        remoteProfiles = p['remote_profiles'] == true;
+        _displayCapabilities(p);
         if (p['input_target'] case final Obj target) inputTarget = {...target};
         if (p['capture'] case final Obj settings) capture = {...settings};
         if (!ready) {
@@ -1288,7 +1557,35 @@ class DeskController extends ChangeNotifier {
     if (n != null) await _closeIdentity(n, guest);
   }
 
-  Future<void> logout({bool keepError = false}) async {
+  Future<void> logout({bool forgetDevice = false}) async {
+    final node = _node;
+    if (_signingOut) return;
+    _signingOut = true;
+    try {
+      if (node != null && signedIn) {
+        try {
+          await node.call('logout', {'forget_device': forgetDevice});
+        } on RpcFailure catch (e) {
+          // Older nodes have no session cache and only support transport close.
+          if (!e.message.contains('unknown method') &&
+              e.code != 'METHOD_NOT_FOUND') {
+            rethrow;
+          }
+        }
+        if (!identical(node, _node)) return;
+      }
+      config.password = '';
+      await disconnectIdentity();
+    } finally {
+      _signingOut = false;
+    }
+  }
+
+  // Transport shutdown preserves the account cache across sleep and process exit.
+  Future<void> disconnectIdentity({bool keepError = false}) async {
+    _stopRestoreRetry();
+    _restoring = false;
+    final cleanup = cancelLoginChallenge();
     final stamp = ++_epoch;
     ++_identityAttempt;
     final wasGuest = authenticated && isGuest;
@@ -1302,6 +1599,8 @@ class DeskController extends ChangeNotifier {
     _incomingIntent = null;
     identity = null;
     desktopSettings = {};
+    _names = null;
+    _aliases = {};
     _knownPeer.clear();
     devices = [];
     wakeJobs = {};
@@ -1312,7 +1611,7 @@ class DeskController extends ChangeNotifier {
     openToolOnConnect = null;
     if (!keepError) error = null;
     changed();
-    await _detach(guest: wasGuest);
+    await Future.wait([cleanup, _detach(guest: wasGuest)]);
     if (stamp == _epoch) {
       busy = false;
       changed();
@@ -1322,6 +1621,12 @@ class DeskController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _stopRestoreRetry();
+    unawaited(cancelLoginChallenge());
+    for (final timer in _mailCooldowns.values) {
+      timer.cancel();
+    }
+    registrationMailChanges.dispose();
     _inputLease?.cancel();
     ++_epoch;
     ++_identityAttempt;

@@ -245,11 +245,12 @@ def start_session(h, v, hi, vi, approve=True, scopes=SCOPES):
     return sid
 
 
-def secure(h, v, sid):
+def secure(h, v, sid, *, with_ready=False):
     for n in (h, v):
         cert = n.event("dtls.verified", lambda p: p["sid"] == sid)
         assert cert["signed"] == cert["der"] == cert["sdp"]
-    return [n.event("session.ready", lambda p: p["sid"] == sid)["path"] for n in (h, v)]
+    ready = [n.event("session.ready", lambda p: p["sid"] == sid) for n in (h, v)]
+    return ready if with_ready else [p["path"] for p in ready]
 
 
 def framebuffer(frame):
@@ -382,9 +383,9 @@ def exercise(env, login, w, relay=False, fault="", screen=False, validator=None)
                 "#!" + sys.executable + "\nimport os, sys\n"
                 "args=sys.argv[1:]\n"
                 f"reject_smooth={str(w / 'reject-smooth-once')!r}\n"
-                "if '--bitrate' in args and args[args.index('--bitrate')+1]=='8000000' and os.path.isfile(reject_smooth):\n"
+                "if '--preflight' not in args and '--bitrate' in args and args[args.index('--bitrate')+1]=='8000000' and os.path.isfile(reject_smooth):\n"
                 "    os.unlink(reject_smooth)\n    sys.exit(67)\n"
-                "if '--bitrate' in args and args[args.index('--bitrate')+1]=='99999123': sys.exit(67)\n"
+                "if '--preflight' not in args and '--bitrate' in args and args[args.index('--bitrate')+1]=='99999123': sys.exit(67)\n"
                 f"path={actual!r}\nos.execv(path,[path,*args])\n"
             )
             shim.chmod(0o700)
@@ -454,7 +455,9 @@ def exercise(env, login, w, relay=False, fault="", screen=False, validator=None)
         assert denied["data"]["code"] == "CAPABILITY_UNAVAILABLE"
         if screen:
             sid = start_session(h, v, hi, vi, scopes=["view"])
-            secure(h, v, sid)
+            _, viewer_ready = secure(h, v, sid, with_ready=True)
+            assert viewer_ready["remote_profiles"] and viewer_ready["extended_profiles"]
+            wire_modes = {(p["width"], p["height"], p["fps"]): p for p in viewer_ready["profile_formats"]}
             frame = v.event("media.preview", lambda p: p["sid"] == sid)
             framebuffer(frame)
             v.rpc("preview.presented", {"frame_id": frame["frame_id"]})
@@ -477,21 +480,24 @@ def exercise(env, login, w, relay=False, fault="", screen=False, validator=None)
             assert "unknown preset" in invalid["message"]
             wrong_role = h.rpc(request, {"preset": "hd"}, error=True)
             assert wrong_role["data"]["code"] == "CAPABILITY_UNAVAILABLE"
-            available = [
+            tested = {
                 (m["width"], m["height"], m["fps"])
-                for m in caps["formats"]
-                if m["hardware"] and m["codec"] == "h264" and m["fps"] == 60
-                and m["width"] <= primary["width"] and m["height"] <= primary["height"]
-            ]
-            modes = sorted(set(available))
-            assert (1920, 1080, 60) in modes, "screen-window preset acceptance requires a 1080p60 capture surface"
-            modes.extend([(1920, 1080, 30), (1920, 1080, 60)])
-            presets = {
-                (1920, 30): ("smooth", 8),
-                (1920, 60): ("hd", 18),
-                (2560, 60): ("qhd", 28),
-                (3840, 60): ("uhd", 45),
+                for m in caps["formats"] if m["hardware"] and m["codec"] == "h264"
             }
+            eligible = set(wire_modes) & tested
+            assert (1920,1080,60) in eligible, "requires a 1080p60 capture surface"
+            presets = {
+                (1920,1080,30): ("smooth",8),
+                (1920,1080,60): ("hd",18),
+                (2560,1440,60): ("qhd",28),
+                (3840,2160,60): ("uhd",45),
+            }
+            # Exercise every advertised physical aspect ratio plus the highest
+            # real refresh for each raster. Finish with the legacy cadence pair.
+            resolutions = {(w,h) for w,h,_ in eligible if w >= 1920}
+            modes = sorted({(w,h,60) for w,h in resolutions if (w,h,60) in eligible}
+                           | {(w,h,max(r for x,y,r in eligible if (x,y)==(w,h))) for w,h in resolutions})
+            modes.extend([(1920,1080,30), (1920,1080,60)])
             def result_for(preset):
                 return v.event(
                     "media.profile.result",
@@ -502,12 +508,16 @@ def exercise(env, login, w, relay=False, fault="", screen=False, validator=None)
             for width, height, requested_fps in modes:
                 before = v.rpc("stats").get("video", {}).get("frames", 0)
                 old_epoch = h.rpc("stats").get("sent.video", {}).get("capture_epoch", -1)
-                preset, mbps = presets[width, requested_fps]
-                profile = {"width": width, "height": height, "fps": requested_fps, "codec": "h264", "bitrate": mbps*1_000_000}
+                mode = (width, height, requested_fps)
+                profile = dict(wire_modes[mode])
+                preset = None
+                if mode in presets:
+                    preset, mbps = presets[mode]
+                    profile["bitrate"] = mbps*1_000_000
                 switch_start = time.monotonic()
-                v.rpc(request, {"preset": preset})
+                v.rpc(request, {"preset": preset} if preset else profile)
                 ack = result_for(preset)
-                assert ack["applied"], ack
+                assert ack["applied"] and ack["profile"] == profile, ack
                 h.event("capture.changed", lambda p: p["sid"] == sid and p["generation"] == 1 and p["settings"]["profile"] == profile)
                 # A width alone cannot distinguish 1080p30 and 1080p60. Measure
                 # transition latency separately, then sample one actual source epoch.
@@ -582,6 +592,11 @@ def exercise(env, login, w, relay=False, fault="", screen=False, validator=None)
                 time.sleep(0.05)
             else:
                 raise AssertionError("previous capture did not recover after failed profile")
+            if primary.get("refresh_hz", 0) and primary["refresh_hz"] < 143:
+                assert (3840,2160,144) not in wire_modes
+                v.rpc(request, {"preset":"uhd144"})
+                high = result_for("uhd144")
+                assert high["applied"] is False and "CAPABILITY_UNAVAILABLE" in high["reason"], high
             frames=v.rpc("stats")["video"]["frames"]
             v.event("media.video",lambda p:p["frames"]>frames+10)
             v.rpc("input.key", {"usage": 4, "down": True}, error=True)

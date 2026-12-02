@@ -26,6 +26,16 @@ private final class WindowDragRegion: NSView {
 }
 
 class MainFlutterWindow: NSWindow {
+  private var tray: TrayController?
+
+  override func close() {
+    if tray?.hidesOnClose == true {
+      orderOut(nil)
+    } else {
+      super.close()
+    }
+  }
+
   private var inboundPanel: InboundPanel?
   private var settings: FlutterMethodChannel?
   private var wakeActivity: NSObjectProtocol?
@@ -80,6 +90,7 @@ class MainFlutterWindow: NSWindow {
       }
     }
     RegisterGeneratedPlugins(registry: controller)
+    tray = TrayController(window: self, messenger: controller.engine.binaryMessenger)
     inboundPanel = InboundPanel(messenger: controller.engine.binaryMessenger, owner: self)
     permissions = FlutterMethodChannel(
       name: "dev.remotedesktop/permissions", binaryMessenger: controller.engine.binaryMessenger)

@@ -6,7 +6,7 @@
 
 ## 连接与指标
 
-浏览器在 IndexedDB 中保留设备身份，登录令牌只存在当前页面内存中。设备使用 WebCrypto Ed25519 签名。缺少原生算法时使用随应用提供的 noble-ed25519 2.3.0，种子以不可导出的 AES-GCM 密钥加密保存。第三方代码和 MIT 许可证位于 [assets](public/assets/)。
+浏览器在 IndexedDB 中保留设备身份，访问令牌保存在页面内存中。支持持久登录的控制面使用 HttpOnly Cookie 保存刷新凭据，每次轮转后续期 30 天。刷新页面或返回前台时，网页会恢复会话。启用登录邮箱验证的实例会向新设备发送六位验证码。勾选「记住此设备」后，可在「账号设置」查看或移除信任设备。设备使用 WebCrypto Ed25519 签名。缺少原生算法时使用随应用提供的 noble-ed25519 2.3.0，种子以不可导出的 AES-GCM 密钥加密保存。第三方代码和 MIT 许可证位于 [assets](public/assets/)。
 
 同源浏览器经 `/web/signal` 连接 `rd.v1`。服务校验 Origin，使用一次性设备票据完成升级。原生客户端继续使用 `/v1/signal`。邀请、授权、SDP 签名链和对端实际 DTLS 证书验证完成后，通过 `rd.ctrl.v1` 确认选定的媒体格式。音频和输入按已签授权生效，宿主撤回输入会立即禁用键盘和触控。
 
@@ -29,6 +29,7 @@ python3 apps/web/sync.py --check
 cargo build --locked -p rd-host --features interop-tests
 python3 apps/web/tests/browser.py
 python3 -m playwright install webkit
+python3 apps/web/tests/login_session.py
 RD_TURNSERVER="$(command -v turnserver)" python3 apps/web/tests/browser.py --engine webkit --legacy-ed25519 --screenshots
 RD_TURNSERVER="$(command -v turnserver)" python3 apps/web/tests/browser.py --relay-host
 ```

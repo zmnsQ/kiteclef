@@ -52,7 +52,40 @@ func emit(_ value: Any) throws {
   data.append(10)
   try stdout.write(contentsOf: data)
 }
-func hardware(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32) -> Bool {
+let probeModes: [(Int32, Int32)] = [(320, 180), (1920, 1080), (2560, 1440), (3840, 2160),
+  (2560, 1600), (2880, 1800), (3440, 1440)]
+func profileRates(_ w: Int32, _ h: Int32) -> [Int32] {
+  switch (w, h) {
+  case (1920, 1080), (2560, 1440): return [60, 30, 90, 120, 144, 240]
+  case (3840, 2160): return [60, 30, 90, 120, 144]
+  case (2560, 1600), (2880, 1800), (3440, 1440): return [60, 120, 144]
+  default: return [60, 30] // Standalone callers can also use custom raster sizes.
+  }
+}
+func probeBitrate(_ w: Int32, _ fps: Int32) -> Int {
+  let base: Int
+  switch w {
+  case 3840: base = 45_000_000
+  case 3440: base = 34_000_000
+  case 2880: base = 32_000_000
+  case 2560: base = 28_000_000
+  case 1920: base = 18_000_000
+  default: base = 800_000
+  }
+  return min(120_000_000, base * Int(max(60, fps)) / 60)
+}
+func videoProperties(_ codec: CMVideoCodecType, _ fps: Int32, _ bps: Int) -> CFDictionary {
+  let properties: [CFString: Any] = [
+    kVTCompressionPropertyKey_RealTime: true,
+    kVTCompressionPropertyKey_AllowFrameReordering: false,
+    kVTCompressionPropertyKey_ProfileLevel: codec == kCMVideoCodecType_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Baseline_AutoLevel,
+    kVTCompressionPropertyKey_ExpectedFrameRate: fps,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval: (fps + 3) / 4,
+    kVTCompressionPropertyKey_AverageBitRate: bps,
+  ]
+  return properties as CFDictionary
+}
+func hardware(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32, _ bps: Int) -> Bool {
   var session: VTCompressionSession?
   let result = VTCompressionSessionCreate(
     allocator: nil, width: w, height: h, codecType: codec,
@@ -63,8 +96,7 @@ func hardware(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32) -
     compressionSessionOut: &session)
   guard result == noErr, let session else { return false }
   defer { VTCompressionSessionInvalidate(session) }
-  return VTSessionSetProperty(
-    session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as NSNumber) == noErr
+  return VTSessionSetProperties(session, propertyDictionary: videoProperties(codec, fps, bps)) == noErr
     && VTCompressionSessionPrepareToEncodeFrames(session) == noErr
 }
 func muteControl() throws -> (AudioDeviceID, AudioObjectPropertyAddress) {
@@ -365,6 +397,8 @@ let height = Int32(option("--height") ?? "180") ?? 0
 let bitrate = Int(option("--bitrate") ?? "800000") ?? 0
 let frameRate = Int32(option("--fps") ?? "60") ?? 0
 
+let validProfile = width >= 16 && height >= 16 && width <= 3840 && height <= 2160
+  && profileRates(width, height).contains(frameRate) && (100_000...120_000_000).contains(bitrate)
 let hevc = option("--codec") == "hevc"
 let codecType = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
 let timedOutput = CommandLine.arguments.contains("--timed-output")
@@ -487,15 +521,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
         outputCallback: nil, refcon: nil, compressionSessionOut: &encoder))
     guard let encoder else { throw Failure.unavailable("hardware encoder unavailable") }
-    let props: [CFString: Any] = [
-      kVTCompressionPropertyKey_RealTime: true,
-      kVTCompressionPropertyKey_AllowFrameReordering: false,
-      kVTCompressionPropertyKey_ProfileLevel: hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Baseline_AutoLevel,
-      kVTCompressionPropertyKey_ExpectedFrameRate: frameRate,
-      kVTCompressionPropertyKey_MaxKeyFrameInterval: (frameRate + 3) / 4,
-      kVTCompressionPropertyKey_AverageBitRate: bitrate,
-    ]
-    try checked(VTSessionSetProperties(encoder, propertyDictionary: props as CFDictionary))
+    try checked(VTSessionSetProperties(encoder, propertyDictionary: videoProperties(codecType, frameRate, bitrate)))
     try checked(VTCompressionSessionPrepareToEncodeFrames(encoder))
   }
   func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -712,9 +738,7 @@ struct Main {
         if option("--width") != nil || option("--height") != nil {
           result["codec"] = hevc ? "hevc" : "h264"
           result["supported"] =
-            screen && width >= 16 && height >= 16 && width <= 3840 && height <= 2160
-            && [30, 60].contains(frameRate)
-            && hardware(codecType, width, height, frameRate)
+            screen && validProfile && hardware(codecType, width, height, frameRate, bitrate)
         }
         try emit(result)
         return
@@ -725,13 +749,13 @@ struct Main {
       }
       if CommandLine.arguments.contains("--probe") {
         var caps: [[String: Any]] = []
-        for (w, h) in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+        for (w, h) in probeModes {
           for (name, codec) in [("h264", kCMVideoCodecType_H264), ("hevc", kCMVideoCodecType_HEVC)]
           {
-            for rate: Int32 in [60, 30] {
+            for rate in profileRates(w, h) {
               caps.append([
                 "width": w, "height": h, "fps": rate, "codec": name,
-                "hardware": hardware(codec, Int32(w), Int32(h), rate), "throughput_measured": false,
+                "hardware": hardware(codec, w, h, rate, probeBitrate(w, rate)), "throughput_measured": false,
               ])
             }
           }
@@ -742,8 +766,7 @@ struct Main {
         ])
         return
       }
-      guard [30, 60].contains(frameRate), width >= 16, height >= 16, width <= 3840, height <= 2160,
-        (100000...100_000_000).contains(bitrate)
+      guard validProfile
       else { throw Failure.unavailable("invalid profile") }
       if CommandLine.arguments.contains("--privacy") {
         let app = NSApplication.shared

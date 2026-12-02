@@ -23,8 +23,8 @@ struct Upload {
     paused: bool,
 }
 pub(super) struct Office {
-    sid: Uuid,
-    host: bool,
+    pub(super) sid: Uuid,
+    pub(super) host: bool,
     root: PathBuf,
     pub scopes: Vec<String>,
     pub(super) extensions: Vec<String>,
@@ -51,7 +51,10 @@ pub(super) struct Office {
     pending_select: Option<Uuid>,
     pub(super) remote_profiles: bool,
     pub(super) telemetry: crate::telemetry::Telemetry,
-    pub(super) requested_profile: Option<String>,
+    pub(super) bitrate: crate::profiles::AdaptiveBitrate,
+    pub(super) requested_profile: Option<Value>,
+    pub(super) display: crate::display_control::DisplayControl,
+    pub(super) display_operation: bool,
 }
 impl Office {
     pub(super) fn new(sid: Uuid, host: bool, root: PathBuf, scopes: Vec<String>) -> Self {
@@ -85,6 +88,9 @@ impl Office {
             remote_profiles: false,
             telemetry: Default::default(),
             requested_profile: None,
+            bitrate: Default::default(),
+            display: Default::default(),
+            display_operation: false,
         }
     }
     fn notify_file(sid: Uuid, name: &str, mut p: Value) {
@@ -358,12 +364,28 @@ impl Office {
                     !self.host && self.remote_profiles,
                     "CAPABILITY_UNAVAILABLE: peer cannot switch presets"
                 );
-                let preset = val(p, "preset")?;
+                let codec = self
+                    .formats
+                    .first()
+                    .and_then(|f| f["codec"].as_str())
+                    .unwrap_or("h264");
+                let profile = crate::profiles::request(p, codec)?;
                 ensure!(
-                    matches!(preset, "smooth" | "hd" | "qhd" | "uhd"),
-                    "INVALID_MESSAGE: unknown preset"
+                    self.formats.contains(&profile.format()),
+                    "CAPABILITY_UNAVAILABLE: format not negotiated"
                 );
-                self.send(pc, m, json!({"preset":preset})).await?;
+                if self.display.extended {
+                    self.send(pc, "display.profile.request", p.clone()).await?;
+                } else {
+                    let legacy = match p["preset"].as_str() {
+                        Some("hd" | "fhd" | "fhd60") => "hd",
+                        Some("qhd" | "qhd60") => "qhd",
+                        Some("uhd" | "uhd60") => "uhd",
+                        Some("smooth" | "fhd30") => "smooth",
+                        _ => bail!("CAPABILITY_UNAVAILABLE: peer only supports legacy presets"),
+                    };
+                    self.send(pc, m, json!({"preset":legacy})).await?;
+                }
             }
             "input.state" | "input.key" | "input.button" | "input.motion" | "input.absolute"
             | "input.wheel" => {
@@ -543,29 +565,6 @@ impl Office {
                     .await?;
                 return Ok(json!({"enabled":on,"lease_seconds":if on{15}else{0}}));
             }
-            "virtual_display.create" | "virtual_display.remove" => {
-                ensure!(self.host, "FORBIDDEN: local Host only");
-                ensure!(cfg!(windows)&&self.overlay.is_none(),"CAPABILITY_UNAVAILABLE: Windows Host required; turn off privacy before changing topology");
-                let num = |key: &str, default: u64| {
-                    p.get(key)
-                        .map(|v| v.as_u64().context("expected integer"))
-                        .unwrap_or(Ok(default))
-                };
-                return rd_media::desktop::query(&[
-                    if m.ends_with("create") {
-                        "--virtual-create"
-                    } else {
-                        "--virtual-remove"
-                    },
-                    "--width",
-                    &num("width", 1920)?.to_string(),
-                    "--height",
-                    &num("height", 1080)?.to_string(),
-                    "--fps",
-                    &num("fps", 60)?.to_string(),
-                ])
-                .await;
-            }
             _ => bail!("unsupported session method"),
         }
         Ok(json!({}))
@@ -640,6 +639,13 @@ impl Office {
                 );
                 self.peer_file_epoch = self.peer_file_epoch.max(epoch as u32);
             }
+            "display.capabilities" | "display.vdd.request" | "display.vdd.result" => {
+                self.display_control(pc, t, &f).await?;
+            }
+            "display.profile.request" if self.display.extended && self.host => {
+                self.permit("view")?;
+                self.requested_profile = Some(p.clone());
+            }
             "media.profile.request" if self.host => {
                 self.permit("view")?;
                 let preset = val(p, "preset")?;
@@ -647,7 +653,16 @@ impl Office {
                     matches!(preset, "smooth" | "hd" | "qhd" | "uhd"),
                     "invalid requested preset"
                 );
-                self.requested_profile = Some(preset.to_owned());
+                self.requested_profile = Some(json!({"preset":preset}));
+            }
+            "display.profile.result"
+                if self.display.extended && !self.host && self.remote_profiles =>
+            {
+                self.permit("view")?;
+                event(
+                    "media.profile.result",
+                    json!({"sid":self.sid,"generation":1,"applied":p["applied"],"preset":p["preset"],"profile":p["profile"],"reason":p["reason"]}),
+                );
             }
             "media.profile.result" if !self.host && self.remote_profiles => {
                 self.permit("view")?;

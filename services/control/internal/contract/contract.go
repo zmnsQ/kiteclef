@@ -28,6 +28,7 @@ type Param struct {
 type Operation struct {
 	ID, Pattern, Input, Output string
 	Status                     int
+	Outputs                    map[int]string
 	Auth, Idempotent           bool
 	Params                     []Param
 }
@@ -99,10 +100,17 @@ func Load() (*Contracts, error) {
 		for method, op := range methods {
 			item := Operation{ID: op.OperationID, Pattern: strings.ToUpper(method) + " /v1" + path, Auth: len(op.Security) > 0, Params: op.Parameters}
 			item.Input = strings.TrimPrefix(op.RequestBody.Content["application/json"].Schema["$ref"], "#/components/schemas/")
+			item.Outputs = map[int]string{}
 			for code, response := range op.Responses {
 				if code != "default" {
-					fmt.Sscan(code, &item.Status)
-					item.Output = strings.TrimPrefix(response.Content["application/json"].Schema["$ref"], "#/components/schemas/")
+					var status int
+					fmt.Sscan(code, &status)
+					model := strings.TrimPrefix(response.Content["application/json"].Schema["$ref"], "#/components/schemas/")
+					item.Outputs[status] = model
+					if status >= 200 && status < 300 && (item.Status == 0 || status < item.Status) {
+						item.Status = status
+						item.Output = model
+					}
 				}
 			}
 			for _, p := range op.Parameters {

@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import '../rpc/node_rpc_client.dart';
 import '../state/desk_controller.dart';
 import 'design.dart';
+import 'device_stage.dart';
+import 'device_session_tools.dart';
 import 'local_role.dart';
 import 'login.dart';
 import 'assistance_state.dart';
@@ -93,9 +95,14 @@ class DevicesPage extends StatefulWidget {
     this.selectedDeviceId,
     this.onShowAll,
     this.onSelectDevice,
+    this.onCanvas,
+    this.onSettings,
+    this.onAccount,
+    this.onIncoming,
   });
   final DeskController d;
   final VoidCallback onAssist;
+  final VoidCallback? onCanvas, onSettings, onAccount, onIncoming;
   final String? selectedDeviceId;
   final VoidCallback? onShowAll;
   final ValueChanged<String>? onSelectDevice;
@@ -134,9 +141,7 @@ class _DeviceState extends State<DevicesPage> {
   @override
   Widget build(BuildContext context) {
     final d = widget.d;
-    final entries = d.signedIn
-        ? d.devices.where((e) => e['revoked'] != true).toList()
-        : <Obj>[];
+    final entries = d.signedIn ? d.directoryForDisplay : <Obj>[];
     final me = d.identity?['device_id'];
     final local = entries.where((e) => e['device_id'] == me).firstOrNull;
     final selected = entries
@@ -148,6 +153,11 @@ class _DeviceState extends State<DevicesPage> {
         selected,
         isLocal: selected['device_id'] == me,
         onBack: back,
+        onAssist: widget.onAssist,
+        onCanvas: widget.onCanvas,
+        onAccount: widget.onAccount,
+        onSettings: widget.onSettings,
+        onIncoming: widget.onIncoming,
       );
     }
     final all = entries.where((e) => e['device_id'] != me).toList()
@@ -370,26 +380,6 @@ class _GroupTitle extends StatelessWidget {
   );
 }
 
-class _DeviceMark extends StatelessWidget {
-  const _DeviceMark(this.os, {this.large = false, this.online = true});
-  final String? os;
-  final bool large, online;
-  @override
-  Widget build(BuildContext context) {
-    final color = online ? primary : muted;
-    return Container(
-      width: large ? 68 : 38,
-      height: large ? 68 : 38,
-      alignment: Alignment.center,
-      decoration: BoxDecoration(
-        color: online ? selectedSurface : panel2,
-        borderRadius: BorderRadius.circular(large ? 14 : 9),
-      ),
-      child: Icon(platformIcon(os), size: large ? 34 : 21, color: color),
-    );
-  }
-}
-
 const changedDeviceNotice =
     '这台设备的身份发生了变化，连接已暂停。确认对方重新安装或更换设备后，可在设备详情的“连接安全”中忘记旧记录。';
 
@@ -479,11 +469,17 @@ class _DeviceDetails extends StatelessWidget {
     this.device, {
     required this.isLocal,
     required this.onBack,
+    required this.onAssist,
+    this.onCanvas,
+    this.onAccount,
+    this.onSettings,
+    this.onIncoming,
   });
   final DeskController d;
   final Obj device;
   final bool isLocal;
-  final VoidCallback onBack;
+  final VoidCallback onBack, onAssist;
+  final VoidCallback? onCanvas, onAccount, onSettings, onIncoming;
 
   Future<void> revoke(BuildContext context) async {
     final yes = await showDialog<bool>(
@@ -511,288 +507,204 @@ class _DeviceDetails extends StatelessWidget {
     }
   }
 
+  Future<void> rename(BuildContext context) async {
+    final initial = device['display_name'] as String? ?? '';
+    var value = initial;
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名设备'),
+        content: TextFormField(
+          initialValue: initial,
+          autofocus: true,
+          maxLength: 64,
+          decoration: const InputDecoration(labelText: '此设备在本机的显示名称'),
+          onChanged: (s) => value = s,
+          onFieldSubmitted: (s) {
+            if (s.trim().isNotEmpty) Navigator.pop(ctx, s.trim());
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (value.trim().isNotEmpty) Navigator.pop(ctx, value.trim());
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (name != null && context.mounted) {
+      await d.renameDevice(device['device_id'], name);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final id = device['device_id'] as String,
+        name = device['display_name'] as String? ?? '设备',
+        os = device['platform'] as String? ?? 'linux',
         online = device['presence'] == 'online';
-    final os = device['platform'] as String?,
-        name = device['display_name'] as String? ?? '设备';
-    final mobile = ['android', 'ios'].contains(os);
-    void identity() {
-      if (isLocal) {
-        showIdentity(context, d);
-      } else {
-        _showRemoteIdentity(context, d, device);
+    final hasSession = d.sid != null;
+    final session = d.sid;
+    final sessionPeer = d.peer;
+    final sessionHost = d.isSessionHost;
+    bool sameSession() =>
+        context.mounted &&
+        d.sid == session &&
+        d.peer == sessionPeer &&
+        d.isSessionHost == sessionHost;
+    final matched = hasSession && d.peer == id;
+    final outgoing = matched && !d.isSessionHost;
+    final canOpen =
+        !isLocal &&
+        online &&
+        (matched && d.ready ||
+            !hasSession && !d.connecting && d.invite == null);
+    void control() {
+      if (!sameSession() || (outgoing && !d.ready)) return;
+      if (outgoing) {
+        onCanvas?.call();
+        return;
+      }
+      if (isLocal || matched) {
+        onAssist();
+        return;
+      }
+      if (!online) {
+        action(context, () => d.wake(id));
+        return;
+      }
+      showPair(context, d, device);
+    }
+
+    void tool(String which) {
+      if (!sameSession()) return;
+      if (d.sid != null) {
+        if (d.peer == id && d.ready) {
+          openDeviceSessionTool(context, d, id, which);
+        }
+      } else if (!isLocal && !d.connecting && online) {
+        showPair(context, d, device, forTool: which);
       }
     }
 
-    return ColoredBox(
-      color: panel,
-      child: LayoutBuilder(
-        builder: (ctx, b) {
-          final pad = b.maxWidth < 460 ? 18.0 : 28.0,
-              room = b.maxWidth - 2 * pad;
-          final compact = room < 505;
-          final art = mobile
-              ? Center(child: _DeviceMark(os, large: true, online: online))
-              : Image.asset(
-                  'assets/studio/empty_devices.png',
-                  fit: BoxFit.contain,
-                  alignment: Alignment.centerRight,
-                  semanticLabel: '电脑硬件示意',
-                  errorBuilder: (_, _, _) => Center(
-                    child: _DeviceMark(os, large: true, online: online),
-                  ),
-                );
-          final profile = Padding(
-            padding: EdgeInsets.all(compact ? 20 : 26),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(platformIcon(os), size: 15, color: muted),
-                    const SizedBox(width: 6),
-                    Text(
-                      osName(os),
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: muted,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  name,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 26,
-                    fontWeight: FontWeight.w700,
-                    height: 1.18,
-                    letterSpacing: -.6,
-                    color: ink,
-                  ),
-                ),
-                const SizedBox(height: 9),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      Icons.circle,
-                      size: 7,
-                      color: online ? onlineDot : faint,
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      isLocal
-                          ? '本机'
-                          : online
-                          ? '在线'
-                          : '离线',
-                      style: const TextStyle(fontSize: 12, color: muted),
-                    ),
-                  ],
-                ),
-                if (!isLocal) ...[
-                  const SizedBox(height: 22),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 7,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: online
-                            ? () => action(
-                                context,
-                                () => showPair(context, d, device),
-                              )
-                            : null,
-                        icon: const Icon(
-                          Icons.desktop_windows_outlined,
-                          size: 15,
-                        ),
-                        label: const Text('远程控制'),
-                      ),
-                      OutlinedButton.icon(
-                        onPressed: online
-                            ? () => action(
-                                context,
-                                () =>
-                                    showPair(context, d, device, forFile: true),
-                              )
-                            : null,
-                        icon: const Icon(Icons.folder_open_outlined, size: 15),
-                        label: const Text('传文件'),
-                      ),
-                      for (final choice in const [
-                        ('terminal', '远程终端', Icons.terminal),
-                        ('seamless', '融合桌面', Icons.filter_none),
-                      ])
-                        OutlinedButton.icon(
-                          key: ValueKey('device-${choice.$1}'),
-                          onPressed: online && d.sid == null
-                              ? () => showPair(
-                                  context,
-                                  d,
-                                  device,
-                                  forTool: choice.$1,
-                                )
-                              : null,
-                          icon: Icon(choice.$3, size: 15),
-                          label: Text(choice.$2),
-                        ),
-                    ],
-                  ),
-                ],
-              ],
+    DeviceStageAction dockAction(String label, IconData icon, String which) =>
+        DeviceStageAction(
+          label,
+          icon,
+          canOpen ? () => tool(which) : null,
+          key: Key('device-$which'),
+        );
+    final note = d.hasInbound || outgoing
+        ? DeviceStageNotice(
+            title: d.isSessionHost ? '本机被控中' : '远控中',
+            message: d.isSessionHost
+                ? '${d.visitorName} 正在访问本机'
+                : '本机正在控制 $name',
+            actionLabel: '断开所有远控',
+            onAction: () {
+              if (session != null && sameSession()) {
+                action(context, d.disconnect);
+              }
+            },
+          )
+        : null;
+    return DeviceStage(
+      key: ValueKey(id),
+      name: name,
+      platform: os,
+      online: online,
+      heroLabel: isLocal
+          ? '这台设备'
+          : outgoing
+          ? '已建立远程连接'
+          : online
+          ? '${osName(os)} · 可远程连接'
+          : '设备离线',
+      primaryLabel: isLocal || (matched && d.isSessionHost)
+          ? '本机远程协助'
+          : outgoing
+          ? '显示远控窗口'
+          : online
+          ? '远程控制'
+          : '远程开机',
+      heroIcon: isLocal
+          ? Icons.desktop_mac_rounded
+          : Icons.cast_connected_rounded,
+      onPrimary: isLocal || matched || !online || canOpen ? control : null,
+      notice: note,
+      deviceActions: [
+        if (!isLocal)
+          DeviceStageAction(
+            '远程开机',
+            Icons.power_settings_new_rounded,
+            () => action(context, () => d.wake(id)),
+          ),
+        DeviceStageAction(
+          '重命名',
+          Icons.drive_file_rename_outline,
+          () => action(context, () => rename(context)),
+        ),
+        DeviceStageAction(
+          isLocal ? '本机信息' : '连接安全',
+          Icons.verified_user_outlined,
+          () => isLocal
+              ? showIdentity(context, d)
+              : _showRemoteIdentity(context, d, device),
+        ),
+        if (!isLocal)
+          DeviceStageAction(
+            '移除设备',
+            Icons.delete_outline,
+            () => action(context, () => revoke(context)),
+            destructive: true,
+          ),
+      ],
+      tools: [
+        DeviceStageAction('远程协助', Icons.support_agent_rounded, onAssist),
+        DeviceStageAction(
+          d.allowIncoming ? '本机已允许被控' : '本机已关闭被控',
+          Icons.phonelink_lock_outlined,
+          d.changingIncoming ? null : onIncoming,
+        ),
+        DeviceStageAction('账号', Icons.account_circle_outlined, onAccount),
+        DeviceStageAction(
+          '系统设置',
+          Icons.tune_rounded,
+          onSettings,
+          key: const Key('nav-settings'),
+        ),
+      ],
+      dock: [
+        dockAction('文件传输', Icons.folder_outlined, 'files'),
+        dockAction('融合桌面', Icons.filter_none_rounded, 'seamless'),
+        dockAction('终端', Icons.terminal_rounded, 'terminal'),
+        dockAction('端口映射', Icons.device_hub_outlined, 'ports'),
+      ],
+      moreActions: [
+        DeviceStageAction(
+          '观看模式（仅看屏）',
+          Icons.visibility_outlined,
+          canOpen && !hasSession ? () => tool('watch') : null,
+          key: const Key('device-watch'),
+        ),
+        dockAction('外设与 USB/IP', Icons.usb_rounded, 'usb'),
+        dockAction('麦克风与手柄', Icons.sports_esports_outlined, 'avinput'),
+        dockAction('游戏键位工作室', Icons.gamepad_outlined, 'gaming'),
+      ],
+      below: d.wakeJobs[id] == null
+          ? null
+          : Text(
+              wakeLabel(d.wakeJobs[id]),
+              style: const TextStyle(color: muted),
             ),
-          );
-          return ListView(
-            padding: EdgeInsets.fromLTRB(pad, 22, pad, 32),
-            children: [
-              Row(
-                children: [
-                  TextButton.icon(
-                    onPressed: onBack,
-                    icon: const Icon(Icons.chevron_left_rounded, size: 17),
-                    label: const Text('全部设备'),
-                  ),
-                  const Spacer(),
-                  if (!isLocal)
-                    PopupMenuButton<String>(
-                      tooltip: '更多设备操作',
-                      icon: const Icon(Icons.more_horiz),
-                      onSelected: (_) => action(context, () => revoke(context)),
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(
-                          value: 'revoke',
-                          child: Text('吊销设备', style: TextStyle(color: danger)),
-                        ),
-                      ],
-                    ),
-                ],
-              ),
-              const SizedBox(height: 13),
-              Container(
-                clipBehavior: Clip.antiAlias,
-                decoration: BoxDecoration(
-                  color: const Color(0xffedeef2),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: line),
-                ),
-                child: compact
-                    ? Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          SizedBox(height: 139, child: art),
-                          profile,
-                        ],
-                      )
-                    : Stack(
-                        children: [
-                          Positioned(
-                            top: 0,
-                            right: 0,
-                            bottom: 0,
-                            width: room * .54,
-                            child: art,
-                          ),
-                          SizedBox(
-                            width: room * .5,
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(minHeight: 228),
-                              child: profile,
-                            ),
-                          ),
-                        ],
-                      ),
-              ),
-              const SizedBox(height: 29),
-              const _GroupTitle('设备管理'),
-              _ManagementRow(
-                icon: Icons.verified_user_outlined,
-                title: isLocal ? '本机信息' : '连接安全',
-                note: isLocal
-                    ? '查看本机的远程访问状态'
-                    : _identityChanged(d, id, device['public_key'])
-                    ? '设备信息已变化，连接已暂停'
-                    : d.paired(id) != null
-                    ? '已记住这台设备'
-                    : '首次连接后自动记住设备',
-                onTap: identity,
-              ),
-              if (!isLocal)
-                _ManagementRow(
-                  icon: Icons.power_settings_new_rounded,
-                  title: '远程开机',
-                  note: d.wakeJobs[id] == null
-                      ? '通过同一网络中的设备唤醒'
-                      : wakeLabel(d.wakeJobs[id]),
-                  onTap: () => action(context, () => d.wake(id)),
-                ),
-            ],
-          );
-        },
-      ),
     );
   }
-}
-
-class _ManagementRow extends StatelessWidget {
-  const _ManagementRow({
-    required this.icon,
-    required this.title,
-    required this.note,
-    required this.onTap,
-  });
-  final IconData icon;
-  final String title, note;
-  final VoidCallback onTap;
-  @override
-  Widget build(BuildContext context) => Material(
-    color: panel,
-    child: InkWell(
-      onTap: onTap,
-      child: Container(
-        height: 64,
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: line, width: .7)),
-        ),
-        child: Row(
-          children: [
-            Icon(icon, size: 19, color: muted),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 14,
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    note,
-                    style: const TextStyle(fontSize: 12, color: muted),
-                  ),
-                ],
-              ),
-            ),
-            const Icon(Icons.chevron_right_rounded, size: 18, color: faint),
-          ],
-        ),
-      ),
-    ),
-  );
 }
 
 String wakeLabel(dynamic v) => switch (v) {
@@ -865,11 +777,17 @@ Future<void> showPair(
       ? Set<String>.from(grant['scopes'] as List)
       : forTool == 'terminal' || forTool == 'seamless'
       ? {'view', forTool!, if (requestWindowInput) 'input'}
+      : forTool == 'files'
+      ? {'view', 'file.read', 'file.write'}
+      : forTool == 'avinput'
+      ? {'view', 'audio', 'input'}
+      : const {'watch', 'ports', 'usb', 'gaming'}.contains(forTool)
+      ? {'view'}
       : forFile
       ? {'view', 'file.write'}
       : {'view', 'audio', 'input'};
   d.openFilesOnConnect = forFile;
-  d.openToolOnConnect = forTool;
+  d.openToolOnConnect = forTool == 'watch' ? null : forTool;
   try {
     await d.connect(
       device: peer,

@@ -30,17 +30,25 @@ for frame in signal["oneOf"]:
     flags = ", ".join(str(b).lower() for b in [source, dest, "sid" in fields])
     output.append(f"  '{kind}': ('{payload}', {flags}),")
 output.extend(["};", "", "const restOperations = {"])
+alternative_responses = {}
 for path, methods in api["paths"].items():
     for method, op in methods.items():
         def shape(obj):
             spec = obj.get("content", {}).get("application/json", {}).get("schema", {})
             return spec.get("$ref", "").split("/")[-1]
         req = shape(op.get("requestBody", {}))
-        status, schema = next((code, obj) for code, obj in op["responses"].items() if code != "default")
+        status, schema = next((code, obj) for code, obj in op["responses"].items() if code.startswith("2"))
+        others = {int(code): shape(obj) for code, obj in op["responses"].items()
+                  if code not in (status, "default")}
+        if others:
+            alternative_responses[op["operationId"]] = others
         resp = shape(schema)
         idem = any(p["name"] == "Idempotency-Key" for p in op.get("parameters", []))
         auth = bool(op.get("security"))
         output.append(f"  '{op['operationId']}': ('{method.upper()}', '{path}', '{req}', '{resp}', {status}, {str(auth).lower()}, {str(idem).lower()}),")
+output.extend(["};", "", "const restAlternativeResponses = <String, Map<int, String>>{"])
+for name, responses in alternative_responses.items():
+    output.append(f"  '{name}': {responses},")
 output.extend(["};", ""])
 (mobile / "lib/core/protocol/contract.g.dart").write_text("\n".join(output))
 subprocess.run(["dart", "format", "--line-length", "100", str(mobile / "lib/core/protocol/contract.g.dart")], check=True)

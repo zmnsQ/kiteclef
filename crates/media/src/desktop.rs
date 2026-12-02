@@ -15,7 +15,7 @@ pub fn helper() -> Result<PathBuf> {
 }
 pub async fn query(args: &[&str]) -> Result<Value> {
     let timeout = match args.first().copied() {
-        Some("--probe") => 150,
+        Some("--probe") => 20,
         Some("--virtual-create" | "--virtual-remove") => 40,
         _ => 18,
     };
@@ -35,7 +35,11 @@ pub async fn query(args: &[&str]) -> Result<Value> {
     );
     Ok(serde_json::from_slice(&output.stdout)?)
 }
-pub const MODES: [(u32, u32); 4] = [(320, 180), (1920, 1080), (2560, 1440), (3840, 2160)];
+#[path = "profiles.rs"]
+mod profiles;
+pub use profiles::{bitrate_for_rate, rates_for, MAX_BITRATE, MODES};
+
+const LEGACY_MODES: [(u32, u32); 4] = [(320, 180), (1920, 1080), (2560, 1440), (3840, 2160)];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub width: u32,
@@ -58,56 +62,61 @@ impl Default for Profile {
 impl Profile {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            MODES.contains(&(self.width, self.height))
-                && matches!(self.fps, 30 | 60)
+            rates_for(self.width, self.height).contains(&self.fps)
                 && matches!(self.codec.as_str(), "h264" | "hevc")
-                && (100_000..=100_000_000).contains(&self.bitrate),
+                && (100_000..=MAX_BITRATE).contains(&self.bitrate),
             "CAPABILITY_UNAVAILABLE: unsupported RTC profile"
         );
         Ok(())
     }
     pub fn format(&self) -> Value {
-        json!({"width":self.width,"height":self.height,"fps":self.fps,"codec":self.codec,"depth":8,"chroma":"420","hdr":false})
+        desktop_format(self.width, self.height, self.fps, &self.codec)
     }
 }
 pub fn formats() -> Vec<Value> {
     formats_for(false)
 }
 pub fn bitrate_for(width: u32) -> u32 {
-    match width {
-        3840 => 45_000_000,
-        2560 => 28_000_000,
-        1920 => 18_000_000,
-        _ => 800_000,
-    }
+    bitrate_for_rate(width, 60)
 }
-pub fn formats_for(hevc: bool) -> Vec<Value> {
-    let mut formats: Vec<Value> = MODES
-        .into_iter()
-        .flat_map(|(width, height)| {
-            [60, 30].map(|fps| {
-                Profile {
-                    width,
-                    height,
-                    fps,
-                    ..Profile::default()
-                }
-                .format()
-            })
-        })
-        .collect();
-    if hevc {
-        let hevc = formats
-            .iter()
-            .cloned()
-            .map(|mut f| {
-                f["codec"] = json!("hevc");
-                f
-            })
-            .collect::<Vec<_>>();
-        formats.extend(hevc);
+
+/// The original invitation catalog fits the v1 signed request's 16-format limit.
+pub fn legacy_formats_for(hevc: bool) -> Vec<Value> {
+    let mut formats = Vec::new();
+    for &codec in codecs(hevc) {
+        for (width, height) in LEGACY_MODES {
+            for fps in [60, 30] {
+                formats.push(desktop_format(width, height, fps, codec));
+            }
+        }
     }
     formats
+}
+
+pub fn formats_for(hevc: bool) -> Vec<Value> {
+    let mut formats = legacy_formats_for(hevc);
+    for &codec in codecs(hevc) {
+        for (width, height) in MODES {
+            for &fps in rates_for(width, height) {
+                if !LEGACY_MODES.contains(&(width, height)) || fps > 60 {
+                    formats.push(desktop_format(width, height, fps, codec));
+                }
+            }
+        }
+    }
+    formats
+}
+
+fn codecs(hevc: bool) -> &'static [&'static str] {
+    if hevc {
+        &["h264", "hevc"]
+    } else {
+        &["h264"]
+    }
+}
+
+fn desktop_format(width: u32, height: u32, fps: u32, codec: &str) -> Value {
+    json!({"width":width,"height":height,"fps":fps,"codec":codec,"depth":8,"chroma":"420","hdr":false})
 }
 #[derive(Clone, Default, Debug)]
 pub struct CaptureSettings {
@@ -131,6 +140,8 @@ impl CaptureSettings {
             &self.profile.codec,
             "--fps",
             &self.profile.fps.to_string(),
+            "--bitrate",
+            &self.profile.bitrate.to_string(),
         ])
         .await?;
         ensure!(
@@ -159,7 +170,7 @@ impl CaptureSettings {
         );
         if let Some(hz) = d["refresh_hz"].as_f64().filter(|n| *n > 0.0) {
             ensure!(
-                hz + 0.1 >= f64::from(self.profile.fps),
+                hz + (f64::from(self.profile.fps) / 1000.).max(0.1) >= f64::from(self.profile.fps),
                 "CAPABILITY_UNAVAILABLE: requested frame rate exceeds display refresh"
             );
         }
@@ -192,31 +203,63 @@ mod tests {
         assert!(config.choose_display(&listed).is_err());
     }
     #[test]
+    fn fractional_display_clock_accepts_its_nominal_rate() {
+        let mut config = CaptureSettings::default();
+        for fps in [60, 90, 120, 144, 240] {
+            config.profile.fps = fps;
+            let display = |hz| json!({"displays":[{"display_id":"panel","width":2560,"height":1440,"refresh_hz":hz,"primary":true}]});
+            assert!(config
+                .choose_display(&display(f64::from(fps) / 1.001))
+                .is_ok());
+            assert!(config
+                .choose_display(&display(f64::from(fps) - 1.))
+                .is_err());
+        }
+    }
+    #[test]
     fn rtc_profiles_match_negotiable_formats() {
-        assert_eq!(formats().len(), 8);
-        assert_eq!(formats_for(true).len(), 16);
-        assert_eq!(
-            formats_for(true)
-                .iter()
-                .filter(|f| f["codec"] == "hevc")
-                .count(),
-            8
-        );
+        for (hevc, count) in [(false, 28), (true, 56)] {
+            let all = formats_for(hevc);
+            let legacy = legacy_formats_for(hevc);
+            assert_eq!(legacy.len(), if hevc { 16 } else { 8 });
+            assert!(all.starts_with(&legacy));
+            assert_eq!(all.len(), count);
+            assert_eq!(all[0], super::super::format());
+            for (i, wire) in all.iter().enumerate() {
+                let profile = Profile {
+                    width: wire["width"].as_u64().unwrap() as u32,
+                    height: wire["height"].as_u64().unwrap() as u32,
+                    fps: wire["fps"].as_u64().unwrap() as u32,
+                    codec: wire["codec"].as_str().unwrap().to_owned(),
+                    ..Profile::default()
+                };
+                profile.validate().unwrap();
+                assert_eq!(profile.format(), *wire);
+                assert!(!all[..i].contains(wire));
+            }
+        }
+        assert_eq!(rates_for(320, 180), &[60, 30]);
+        assert!(rates_for(1920, 1080).contains(&240));
+        assert!(!rates_for(3840, 2160).contains(&240));
+        assert_eq!(rates_for(3440, 1440), &[60, 120, 144]);
+        assert!(rates_for(3440, 1600).is_empty());
         assert_eq!(
             [1920, 2560, 3840].map(bitrate_for),
             [18_000_000, 28_000_000, 45_000_000]
         );
-        assert_eq!(formats()[0], super::super::format());
-        for f in formats() {
-            assert_eq!(f["codec"], "h264");
-            assert!(f["fps"] == 60 || f["fps"] == 30);
+        assert_eq!(bitrate_for_rate(2560, 240), 112_000_000);
+        assert_eq!(bitrate_for_rate(3840, u32::MAX), MAX_BITRATE);
+        for (bps, valid) in [(120_000_000, true), (120_000_001, false), (99_999, false)] {
+            assert_eq!(
+                Profile {
+                    bitrate: bps,
+                    ..Default::default()
+                }
+                .validate()
+                .is_ok(),
+                valid
+            );
         }
-        assert!(Profile {
-            bitrate: 101_000_000,
-            ..Default::default()
-        }
-        .validate()
-        .is_err());
         assert!(Profile {
             codec: "av1".into(),
             ..Default::default()

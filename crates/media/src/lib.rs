@@ -23,7 +23,7 @@ use openh264::{
     formats::{YUVBuffer, YUVSlices, YUVSource},
     OpenH264API, Timestamp,
 };
-use rd_rtc::{codec_for, RtcEngine};
+use rd_rtc::RtcEngine;
 use rtc::{
     media::Sample,
     media_stream::MediaStreamTrack,
@@ -183,7 +183,10 @@ impl ScreenSource {
             .spawn()?;
         let mut out = child.stdout.take().context("screen helper stdout")?;
         let mut magic = [0; 4];
-        tokio::time::timeout(Duration::from_secs(6), out.read_exact(&mut magic))
+        // The Windows sidecar trials the chosen hardware encoder before emitting
+        // its first PES. Allow its 12-second adapter-selection budget to finish.
+        let startup = if cfg!(windows) && !audio { 20 } else { 6 };
+        tokio::time::timeout(Duration::from_secs(startup), out.read_exact(&mut magic))
             .await
             .context("screen permission or startup timeout")??;
         ensure!(
@@ -277,6 +280,7 @@ impl VideoSource for ScreenSource {
 pub struct Track {
     track: Arc<TrackLocalStaticSample>,
     sender: Arc<dyn RtpSender>,
+    codec: rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters,
     ssrc: u32,
 }
 impl Track {
@@ -285,6 +289,7 @@ impl Track {
     }
     pub async fn attach_codec(pc: &RtcEngine, kind: RtpCodecKind, hevc: bool) -> Result<Self> {
         let ssrc = rand::random();
+        let codec = pc.track_codec(kind, hevc);
         let track = Arc::new(TrackLocalStaticSample::new(
             Instant::now(),
             MediaStreamTrack::new(
@@ -297,7 +302,7 @@ impl Track {
                         ssrc: Some(ssrc),
                         ..Default::default()
                     },
-                    codec: codec_for(kind, hevc).rtp_codec,
+                    codec: codec.rtp_codec.clone(),
                     ..Default::default()
                 }],
             ),
@@ -306,19 +311,14 @@ impl Track {
         Ok(Self {
             track,
             sender,
+            codec,
             ssrc,
         })
     }
     async fn payload_type(&self) -> Result<u8> {
-        Ok(self
-            .sender
-            .get_parameters()
-            .await?
-            .rtp_parameters
-            .codecs
-            .first()
-            .context("no negotiated codec")?
-            .payload_type)
+        let negotiated = self.sender.get_parameters().await?.rtp_parameters.codecs;
+        rd_rtc::encoder_payload_type(&self.codec, &negotiated)
+            .context("no matching negotiated encoder payload")
     }
     async fn write(&self, pt: u8, data: Vec<u8>, duration: Duration) -> Result<()> {
         self.track
@@ -1056,6 +1056,82 @@ fn jpeg_range(value: u8, range: u16) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_and_high_receivers_agree_with_sent_rtp() -> Result<()> {
+        use rd_rtc::{sdp_supports_high_video, RtcConfig, VideoLevels};
+        for hevc in [false, true] {
+            for (new_viewer, new_host) in [(false, true), (true, false), (true, true)] {
+                let viewer = if new_viewer {
+                    RtcEngine::with_video_levels(
+                        RtcConfig::local(),
+                        None,
+                        &[true, false],
+                        false,
+                        VideoLevels::OfferBoth,
+                    )
+                    .await?
+                } else {
+                    RtcEngine::with_codecs(RtcConfig::local(), None, &[true, false]).await?
+                };
+                viewer.receive_media(false).await?;
+                let offer = viewer.create_offer().await?;
+                assert_eq!(sdp_supports_high_video(&offer, hevc), new_viewer);
+                let high = new_host && sdp_supports_high_video(&offer, hevc);
+                let host = if high {
+                    RtcEngine::with_video_levels(
+                        RtcConfig::local(),
+                        None,
+                        &[hevc],
+                        false,
+                        VideoLevels::High,
+                    )
+                    .await?
+                } else {
+                    RtcEngine::with_codecs(RtcConfig::local(), None, &[hevc]).await?
+                };
+                let video = Track::attach_codec(&host, Kind::Video, hevc).await?;
+                let answer = host.accept_offer(&offer).await?;
+                assert_eq!(
+                    sdp_supports_high_video(&answer, hevc),
+                    high,
+                    "unexpected answer: {answer}"
+                );
+                viewer.accept_answer(&answer).await?;
+                tokio::try_join!(host.wait_connected(), viewer.wait_connected())?;
+                let pt = video.payload_type().await?;
+                assert_eq!(
+                    pt,
+                    match (high, hevc) {
+                        (true, false) => 106,
+                        (true, true) => 108,
+                        (false, false) => 102,
+                        (false, true) => 104,
+                    }
+                );
+                let unit = if hevc {
+                    vec![0, 0, 0, 1, 0x26, 1, 0xab, 0xcd]
+                } else {
+                    vec![0, 0, 0, 1, 0x65, 0xab, 0xcd]
+                };
+                video.write(pt, unit, Duration::from_millis(16)).await?;
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let remote = viewer.next_track().await?;
+                    while let Some(event) = remote.poll().await {
+                        if let TrackRemoteEvent::OnRtpPacket(p) = event {
+                            assert_eq!(p.header.payload_type, pt);
+                            assert!(p.payload.ends_with(&[0xab, 0xcd]));
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                    }
+                    anyhow::bail!("closed before media")
+                })
+                .await??;
+                tokio::try_join!(host.close(), viewer.close())?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn measured_frame_rate_needs_two_recent_samples() {

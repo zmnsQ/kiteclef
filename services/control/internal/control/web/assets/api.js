@@ -1,3 +1,8 @@
+import {
+  withSessionLock,
+  pendingSignout,
+  acknowledgeSignout,
+} from "./session-lock.js";
 import { id, identityFor, sign } from "./identity.js";
 export class Api {
   tokens = null;
@@ -8,20 +13,55 @@ export class Api {
   stop() {
     this.abort.abort();
     this.tokens = null;
+    this.legacyRefresh = null;
   }
-  async call(path, body, { auth = true, idem = false } = {}) {
-    if (auth && this.tokens && Date.now() >= this.expires - 15000) {
-      this.refreshTask ??= this.call(
-        "auth/refresh",
-        { refresh_token: this.tokens.refresh_token },
-        { auth: false },
-      )
+  async finishSignout() {
+    if (!pendingSignout()) return;
+    await withSessionLock(this.abort.signal, async () => {
+      const intent = pendingSignout();
+      if (!intent) return;
+      const body = { forget_device: intent.startsWith("forget:") };
+      if (this.legacyRefresh) body.refresh_token = this.legacyRefresh;
+      try {
+        await this.call("auth/logout", body, { auth: false, locked: true });
+      } catch (e) {
+        if (e.status !== 404) throw e;
+      }
+      acknowledgeSignout(intent);
+    });
+  }
+  renew() {
+    if (!this.refreshTask) {
+      const body = this.legacyRefresh
+        ? { refresh_token: this.legacyRefresh }
+        : {};
+      this.refreshTask = this.call("auth/refresh", body, { auth: false })
         .then((tokens) => this.install(tokens))
         .finally(() => {
           this.refreshTask = null;
         });
-      await this.refreshTask;
     }
+    return this.refreshTask;
+  }
+  async call(
+    path,
+    body,
+    {
+      auth = true,
+      idem = false,
+      method = body ? "POST" : "GET",
+      locked = false,
+    } = {},
+  ) {
+    if (auth && this.tokens && Date.now() >= this.expires - 15000)
+      await this.renew();
+    const cookie = [
+      "auth/refresh",
+      "auth/login",
+      "auth/register",
+      "auth/login/verify",
+      "auth/logout",
+    ].includes(path);
     const headers = { Accept: "application/json" };
     if (auth) {
       if (!this.tokens) throw Error("请重新登录");
@@ -29,42 +69,83 @@ export class Api {
     }
     if (body) headers["Content-Type"] = "application/json";
     if (idem) headers["Idempotency-Key"] = id();
-    const r = await fetch("/v1/" + path, {
-      method: body ? "POST" : "GET",
-      headers,
-      body: body && JSON.stringify(body),
-      cache: "no-store",
-      credentials: "omit",
-      redirect: "error",
-      signal: this.abort.signal,
-    });
-    const data = await r.json();
-    if (!r.ok)
-      throw Object.assign(
-        Error(
-          {
-            UNAUTHENTICATED: "登录或设备身份验证失败",
-            FORBIDDEN: "未获授权",
-            DEVICE_OFFLINE: "设备已离线",
-            NOT_FOUND: "未找到设备或协助码",
-            RATE_LIMITED: "请求过于频繁，请稍后再试",
-            CONFLICT: "请求冲突，请刷新",
-          }[data.code] ||
-            data.code ||
-            "服务不可用",
-        ),
-        { code: data.code },
-      );
-    return data;
+    if (cookie) headers["X-Kiteclef-Auth"] = "1";
+    const send = async () => {
+      const timeout = new AbortController();
+      const stop = () => timeout.abort();
+      const timer = cookie ? setTimeout(stop, 20000) : null;
+      this.abort.signal.addEventListener("abort", stop, { once: true });
+      if (this.abort.signal.aborted) stop();
+      try {
+        const r = await fetch("/v1/" + path, {
+          method,
+          headers,
+          body: body && JSON.stringify(body),
+          cache: "no-store",
+          keepalive: path === "auth/logout",
+          credentials: cookie ? "same-origin" : "omit",
+          referrerPolicy: cookie ? "strict-origin" : "no-referrer",
+          redirect: "error",
+          signal: timeout.signal,
+        });
+        if (r.status === 204) return null;
+        const data = await r.json();
+        if (!r.ok)
+          throw Object.assign(
+            Error(
+              {
+                UNAUTHENTICATED: "登录或设备身份验证失败",
+                FORBIDDEN: "未获授权",
+                DEVICE_OFFLINE: "设备已离线",
+                NOT_FOUND: "未找到设备或协助码",
+                RATE_LIMITED: "请求过于频繁，请稍后再试",
+                CONFLICT: "请求冲突，请刷新",
+              }[data.code] ||
+                data.code ||
+                "服务不可用",
+            ),
+            { code: data.code, retryAfter: data.retry_after, status: r.status },
+          );
+        return data;
+      } finally {
+        clearTimeout(timer);
+        this.abort.signal.removeEventListener("abort", stop);
+      }
+    };
+    return cookie && !locked
+      ? withSessionLock(this.abort.signal, send)
+      : send();
   }
   install(tokens) {
-    this.tokens = tokens;
-    this.expires = Date.now() + tokens.expires_in * 1000;
+    if (this.abort.signal.aborted)
+      throw new DOMException("Aborted", "AbortError");
+    const account = tokens.account_id ?? tokens.user?.id;
+    const access = tokens.access_token ?? tokens.token;
+    const expires = Number.isFinite(tokens.expires_in)
+      ? Date.now() + tokens.expires_in * 1000
+      : Date.parse(tokens.expires_at);
+    if (!account || !access || !Number.isFinite(expires))
+      throw Error("无效的登录响应");
+    if (this.tokens && this.tokens.account_id !== account) {
+      throw Object.assign(Error("账号已切换"), { code: "ACCOUNT_CHANGED" });
+    }
+    this.email = tokens.user?.email;
+    this.legacyRefresh = tokens.refresh_expires_at
+      ? null
+      : tokens.refresh_token;
+    this.tokens = { account_id: account, access_token: access };
+    this.expires = expires;
   }
   async login(email, password) {
-    this.install(
-      await this.call("auth/login", { email, password }, { auth: false }),
+    const response = await this.call(
+      "auth/login",
+      { email, password },
+      { auth: false },
     );
+    if (response.mfa_required) return response;
+    this.install(response);
+  }
+  async prepareDevice() {
     this.identity = await identityFor(this.tokens.account_id);
     const i = this.identity;
     let device;
@@ -170,9 +251,9 @@ export class Signals {
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = (this.ws = new WebSocket(url, ["rd.v1", "rd.ticket." + ticket]));
     ws.onmessage = (e) => this.receive(e.data);
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       this.stop();
-      this.onclose?.();
+      this.onclose?.(event);
     };
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

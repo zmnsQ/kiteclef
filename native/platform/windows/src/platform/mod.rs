@@ -14,9 +14,10 @@ pub fn run() -> Result<()> {
         RoInitialize(RO_INIT_MULTITHREADED)?;
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    let codec = encoder::Codec::from_args(&args)?;
     let has = |s: &str| args.iter().any(|x| x == s);
     let opt = |s: &str| args.windows(2).find(|x| x[0] == s).map(|x| x[1].as_str());
-    if has("--watch-stdin") {
+    if has("--watch-stdin") && !has("--guard-vdd") && !has("--watch-vdd-recovery") {
         // Capture and WASAPI may wait forever on a static or silent desktop.
         // The node owns the only writer. EOF also closes the encoder's input.
         std::thread::spawn(|| {
@@ -24,9 +25,12 @@ pub fn run() -> Result<()> {
             std::process::exit(0);
         });
     }
-    if has("--guard-vdd") {
+    if has("--watch-vdd-recovery") {
+        return vdd::watch_recovery(opt("--operation").context("VDD operation missing")?);
+    } else if has("--guard-vdd") {
         let result = vdd::transaction(
             has("--add"),
+            has("--lease"),
             (
                 opt("--width").context("width")?.parse()?,
                 opt("--height").context("height")?.parse()?,
@@ -39,7 +43,10 @@ pub fn run() -> Result<()> {
             return Err(e);
         }
     } else if has("--guard-topology") {
-        vdd::guardian()?
+        if let Err(error) = vdd::guardian() {
+            println!("{}", json!({"error":format!("{error:#}")}));
+            return Err(error);
+        }
     } else if has("--preflight") {
         let mode = if has("--width") || has("--height") || has("--fps") {
             Some((
@@ -47,10 +54,20 @@ pub fn run() -> Result<()> {
                 opt("--height").context("missing height")?.parse()?,
                 opt("--fps").unwrap_or("60").parse()?,
             ))
+        } else if has("--codec") {
+            Some((1920, 1080, 60))
         } else {
             None
         };
-        println!("{}", encoder::preflight(opt("--display"), mode)?);
+        println!(
+            "{}",
+            encoder::preflight_with_bitrate(
+                opt("--display"),
+                mode,
+                opt("--bitrate").map(str::parse).transpose()?,
+                codec
+            )?
+        );
     } else if has("--capture-probe") {
         let mut capture = capture::Capture::automatic(opt("--display"))?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -109,6 +126,8 @@ pub fn run() -> Result<()> {
     } else if has("--virtual-list") {
         println!("{}", vdd::list()?)
     } else if has("--virtual-create") || has("--virtual-remove") {
+        anyhow::ensure!(!has("--virtual-create") || has("--persistent"),
+            "use --guard-vdd --add --lease for a session display or --persistent for an explicitly persistent display");
         println!(
             "{}",
             vdd::configure(
@@ -128,6 +147,7 @@ pub fn run() -> Result<()> {
                 .unwrap_or("12000000")
                 .parse()
                 .context("invalid bitrate")?,
+            codec,
         )?;
     }
     Ok(())

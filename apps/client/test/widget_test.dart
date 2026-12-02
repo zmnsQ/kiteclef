@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:remote_desktop/main.dart';
 import 'package:remote_desktop/rpc/node_rpc_client.dart';
 import 'package:remote_desktop/state/desk_controller.dart';
+import 'package:remote_desktop/ui/devices.dart';
 import 'package:remote_desktop/ui/session.dart';
 import 'package:remote_desktop/ui/settings.dart';
 
@@ -224,7 +225,7 @@ void main() {
     expect(find.text('复制协助码'), findsOneWidget);
     final issued = node.calls.singleWhere((c) => c.$1 == 'assist.create');
     expect(issued.$2['scopes'], ['view', 'input']);
-    await t.tap(find.byKey(const Key('nav-0')));
+    await t.tap(find.byKey(const Key('nav-all-devices')));
     await t.pumpAndSettle();
     await clean(t, d);
   });
@@ -233,8 +234,8 @@ void main() {
     'ordinary same-account control enters the session directly and releases captured input on focus loss',
     (t) async {
       final (node, d) = await mount(t);
-      expect(find.text('登录工作台'), findsNothing);
-      expect(find.text('未登录'), findsOneWidget);
+      expect(find.text('登录筝序'), findsNothing);
+      expect(find.byKey(const Key('account-login')), findsOneWidget);
       await t.tap(find.byKey(const Key('account-login')));
       await t.pumpAndSettle();
       await t.tap(find.byKey(const Key('login')));
@@ -512,7 +513,7 @@ void main() {
       await t.pumpAndSettle();
       expect(d.sameAccountApproval, 'auto');
       expect(d.autoScopes, {'view', 'audio', 'input'});
-      await t.tap(find.byKey(const Key('nav-4')));
+      await t.tap(find.byKey(const Key('nav-settings')));
       await t.pumpAndSettle();
       await t.tap(find.byKey(const Key('incoming-approval-policy')));
       await t.pumpAndSettle();
@@ -573,7 +574,7 @@ void main() {
       await t.tap(input);
       await t.pumpAndSettle();
       expect(d.scopes, {'view', 'input'});
-      await t.tap(find.byKey(const Key('nav-0')));
+      await t.tap(find.byKey(const Key('nav-all-devices')));
       await t.pumpAndSettle();
       expect(find.byKey(const Key('incoming-disconnect')), findsOneWidget);
       expect(d.canReceive('clipboard'), isFalse);
@@ -664,7 +665,7 @@ void main() {
         ),
         starter: (c) async {
           final n = FakeNode(
-            registrationError: sessions.isEmpty
+            registrationError: sessions.length == 1
                 ? const RpcFailure('FORBIDDEN', 'denied')
                 : null,
           );
@@ -686,7 +687,7 @@ void main() {
       await t.tap(find.byKey(const Key('submit-registration')));
       await t.pumpAndSettle();
       expect(find.text('密码需为 12 至 256 个字符'), findsOneWidget);
-      expect(sessions, isEmpty);
+      expect(sessions.single.$2.calls.single.$1, 'account.registration_policy');
       await t.enterText(
         find.byKey(const Key('register-password')),
         'local-example-pwd',
@@ -696,7 +697,7 @@ void main() {
       await t.runAsync(() => Future<void>.delayed(Duration.zero));
       await t.pumpAndSettle();
       expect(find.textContaining('服务器未开放注册'), findsOneWidget);
-      expect(sessions.first.$2.calls.single.$2, isNot(contains('invite_code')));
+      expect(sessions.last.$2.calls.single.$2, isNot(contains('invite_code')));
       await t.enterText(
         find.byKey(const Key('register-invite')),
         'valid-invite',
@@ -723,6 +724,7 @@ void main() {
       );
       expect(d.authenticated, isFalse);
       expect(sessions.expand((s) => s.$2.calls).map((c) => c.$1), [
+        'account.registration_policy',
         'account.register',
         'account.register',
       ]);
@@ -764,45 +766,37 @@ void main() {
     expect(d.invite, isNull);
     await clean(t, d);
   });
-  testWidgets(
-    'file center selects one online peer and asks only for permission to send',
-    (t) async {
-      final (node, d) = await mount(t);
-      await t.tap(find.byKey(const Key('account-login')));
-      await t.pumpAndSettle();
-      await t.tap(find.byKey(const Key('login')));
-      await t.pumpAndSettle();
-      await t.runAsync(() => Future<void>.delayed(Duration.zero));
-      await t.pumpAndSettle();
-      await t.tap(find.byKey(const Key('nav-2')));
-      await t.pumpAndSettle();
-      expect(find.text('还没有传输记录'), findsOneWidget);
-      await t.tap(find.byKey(const Key('transfer-connect')));
-      await t.pumpAndSettle();
-      await t.tap(
-        find.descendant(
-          of: find.byType(AlertDialog),
-          matching: find.text('Studio Mac'),
-        ),
-      );
-      await t.pump();
-      await t.pump(const Duration(milliseconds: 400));
-      final req = node.calls.singleWhere((c) => c.$1 == 'connect').$2;
-      expect(req['peer_id'], FakeNode.peer);
-      expect(req['scopes'], unorderedEquals(['view', 'file.write']));
-      node.stream.add(
-        const NodeEvent('session.ready', {
-          'sid': 'session',
-          'role': 'viewer',
-          'scopes': ['view', 'file.write'],
-          'path': {'badge': 'LAN'},
-        }),
-      );
-      await t.pump();
-      expect(find.text('选择文件发送'), findsOneWidget);
-      await clean(t, d);
-    },
-  );
+  testWidgets('file dock requests access for the selected online device', (
+    t,
+  ) async {
+    final (node, d) = await mount(t);
+    await t.tap(find.byKey(const Key('account-login')));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const Key('login')));
+    await t.pumpAndSettle();
+    await t.runAsync(() => Future<void>.delayed(Duration.zero));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('sidebar-device-${FakeNode.peer}')));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const Key('device-files')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    final req = node.calls.singleWhere((c) => c.$1 == 'connect').$2;
+    expect(req['peer_id'], FakeNode.peer);
+    expect(req['scopes'], unorderedEquals(['view', 'file.read', 'file.write']));
+    node.stream.add(
+      const NodeEvent('session.ready', {
+        'sid': 'session',
+        'role': 'viewer',
+        'scopes': ['view', 'file.read', 'file.write'],
+        'path': {'badge': 'LAN'},
+      }),
+    );
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.text('双栏文件管理'), findsOneWidget);
+    await clean(t, d);
+  });
 
   testWidgets(
     'settings shows measured latency and region health only after the user starts diagnostics',
@@ -814,7 +808,7 @@ void main() {
       await t.pumpAndSettle();
       await t.runAsync(() => Future<void>.delayed(Duration.zero));
       await t.pumpAndSettle();
-      await t.tap(find.byKey(const Key('nav-4')));
+      await t.tap(find.byKey(const Key('nav-settings')));
       await t.pumpAndSettle();
       final list = find
           .descendant(
@@ -886,7 +880,7 @@ void main() {
       expect(state['controls']['file']['available'], false);
       expect(state['controls']['input']['enabled'], true);
       expect(find.byKey(const Key('incoming-expand')), findsNothing);
-      expect(find.byKey(const Key('nav-0')), findsOneWidget);
+      expect(find.byKey(const Key('nav-all-devices')), findsOneWidget);
       Future<Map> send(
         String id,
         String op, {
@@ -937,7 +931,7 @@ void main() {
         'generation': 1,
       });
       expect((await send(sid, 'input', enabled: true))['ok'], false);
-      expect(find.byKey(const Key('nav-0')), findsOneWidget);
+      expect(find.byKey(const Key('nav-all-devices')), findsOneWidget);
       await clean(t, d);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.macOS),
@@ -1026,7 +1020,7 @@ void main() {
       await t.pump();
       noInternals();
       await enter(find.byKey(const Key('account-login')));
-      expect(find.text('登录工作台'), findsOneWidget);
+      expect(find.text('登录筝序'), findsOneWidget);
       noInternals();
       await enter(find.byKey(const Key('login')));
       await t.runAsync(() => Future<void>.delayed(Duration.zero));
@@ -1035,8 +1029,14 @@ void main() {
       await enter(find.byKey(const Key('open-assist')));
       expect(find.text('允许他人协助本机'), findsOneWidget);
       noInternals();
-      await enter(find.byKey(const Key('nav-0')));
-      expect(find.text('Studio Mac'), findsOneWidget);
+      await enter(find.byKey(const Key('nav-all-devices')));
+      expect(
+        find.descendant(
+          of: find.byType(DevicesPage),
+          matching: find.text('Studio Mac'),
+        ),
+        findsOneWidget,
+      );
       noInternals();
 
       node.stream.add(

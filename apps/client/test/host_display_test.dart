@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:remote_desktop/main.dart';
+import 'package:remote_desktop/ui/host_quality.dart';
 import 'package:remote_desktop/rpc/node_rpc_client.dart';
 import 'package:remote_desktop/state/desk_controller.dart';
 
@@ -252,6 +253,81 @@ void main() {
       await openDisplays(t);
       expect(find.text('12.345678 Mbps'), findsOneWidget);
       expect(find.text('60 FPS'), findsOneWidget);
+      await cleanup(t, d);
+    },
+  );
+  testWidgets(
+    'Host picker and startup preference use reported high refresh formats',
+    (t) async {
+      final (node, d) = await mount(t);
+      node.messages.add(
+        NodeEvent('session.display_capabilities', {
+          'sid': 'session',
+          'generation': 1,
+          'extended_profiles': true,
+          'profile_formats': [
+            for (final s in [(1920, 1080), (2560, 1440), (3840, 2160)])
+              for (final rate in [30, 60, 90, 120, 144, if (s.$1 != 3840) 240])
+                {'width': s.$1, 'height': s.$2, 'fps': rate, 'codec': 'h264'},
+          ],
+          'remote_virtual_display': true,
+          'virtual_display_authorized': false,
+        }),
+      );
+      await t.pump();
+      await openDisplays(t);
+      await t.tap(find.byKey(const Key('profile-fps')));
+      await t.pumpAndSettle();
+      await t.tap(find.text('240 FPS').last);
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('apply-profile')));
+      await t.pumpAndSettle();
+      expect(node.profile['fps'], 240);
+      await t.tap(find.byKey(const Key('profile-size')));
+      await t.pumpAndSettle();
+      await t.tap(find.text('3840 × 2160').last);
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('profile-fps')));
+      await t.pumpAndSettle();
+      expect(find.text('240 FPS'), findsNothing);
+      await t.tap(find.text('144 FPS').last);
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('apply-profile')));
+      await t.pumpAndSettle();
+      expect(node.profile['width'], 3840);
+      expect(node.profile['fps'], 144);
+      await t.tap(find.text('虚拟显示器'));
+      await t.pumpAndSettle();
+      expect(
+        t
+            .widget<SwitchListTile>(find.byKey(const Key('allow-remote-vdd')))
+            .value,
+        false,
+      );
+      await t.tap(find.byKey(const Key('allow-remote-vdd')));
+      await t.pumpAndSettle();
+      expect(node.calls.last.$1, 'virtual_display.allow');
+      expect(node.calls.last.$2, {
+        'sid': 'session',
+        'generation': 1,
+        'enabled': true,
+      });
+      await t.tap(find.text('完成'));
+      await t.pumpAndSettle();
+      String? saved;
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HostQuality(d, saving: false, onSave: (v) => saved = v),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('default-profile-rate')));
+      await t.pumpAndSettle();
+      await t.tap(find.text('240 FPS').last);
+      await t.pumpAndSettle();
+      expect(saved, 'fhd240');
       await cleanup(t, d);
     },
   );

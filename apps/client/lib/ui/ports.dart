@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../rpc/node_rpc_client.dart';
 import '../state/desk_controller.dart';
 import 'design.dart';
+import 'flat_art.dart';
 
 class PortsPage extends StatefulWidget {
   const PortsPage(this.d, {super.key});
@@ -166,12 +167,7 @@ class _PortsPageState extends State<PortsPage> {
               padding: const EdgeInsets.symmetric(vertical: 28),
               child: Column(
                 children: [
-                  Image.asset(
-                    'assets/studio/ports.png',
-                    width: 62,
-                    height: 62,
-                    excludeFromSemantics: true,
-                  ),
+                  const FlatIllustration(icon: Icons.lan_outlined, size: 88),
                   const SizedBox(height: 12),
                   Text(
                     unavailable

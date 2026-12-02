@@ -20,11 +20,11 @@ const wireShapes = {
   'Error':
       r'''{"type":"object","additionalProperties":false,"properties":{"code":{"type":"string","enum":["INVALID_MESSAGE","VERSION_UNSUPPORTED","UNAUTHENTICATED","FORBIDDEN","NOT_FOUND","CONFLICT","STALE_GENERATION","EXPIRED","CAPABILITY_UNAVAILABLE","DEVICE_OFFLINE","RATE_LIMITED","RELAY_UNAVAILABLE","UNAVAILABLE"]},"request_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"retry_after_ms":{"type":"integer","minimum":0,"maximum":86400000}},"required":["code","request_id"]}''',
   'Credentials':
-      r'''{"type":"object","additionalProperties":false,"properties":{"email":{"type":"string","format":"email","maxLength":254},"password":{"type":"string","minLength":1,"maxLength":256}},"required":["email","password"]}''',
+      r'''{"type":"object","additionalProperties":false,"properties":{"email":{"type":"string","format":"email","maxLength":254},"password":{"type":"string","minLength":1,"maxLength":256},"trust_token":{"type":"string","maxLength":4096},"device_name":{"type":"string","minLength":1,"maxLength":96}},"required":["email","password"]}''',
   'Tokens':
-      r'''{"type":"object","additionalProperties":false,"properties":{"access_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"refresh_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"expires_in":{"const":900},"token_type":{"const":"Bearer"},"account_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},"required":["access_token","refresh_token","expires_in","token_type","account_id"]}''',
+      r'''{"type":"object","additionalProperties":false,"properties":{"access_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"refresh_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"expires_in":{"const":900},"token_type":{"const":"Bearer"},"account_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"expires_at":{"type":"string","format":"date-time"},"refresh_expires_at":{"type":"string","format":"date-time"},"user":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"email":{"type":"string","format":"email","maxLength":254}},"required":["id","email"]},"trust_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}},"required":["access_token","refresh_token","expires_in","token_type","account_id"]}''',
   'Refresh':
-      r'''{"type":"object","additionalProperties":false,"properties":{"refresh_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}},"required":["refresh_token"]}''',
+      r'''{"type":"object","additionalProperties":false,"properties":{"refresh_token":{"type":"string","maxLength":4096}},"required":[]}''',
   'ChallengeRequest':
       r'''{"type":"object","additionalProperties":false,"properties":{"purpose":{"type":"string","enum":["register","rotate","socket"]},"device_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},"required":["purpose","device_id"]}''',
   'Challenge':
@@ -64,9 +64,9 @@ const wireShapes = {
   'Wake':
       r'''{"type":"object","additionalProperties":false,"properties":{"wake_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"target_device_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"state":{"type":"string","enum":["queued","sent","online","failed","expired"]},"expires_at":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},"error_code":{"type":"string","enum":["INVALID_MESSAGE","VERSION_UNSUPPORTED","UNAUTHENTICATED","FORBIDDEN","NOT_FOUND","CONFLICT","STALE_GENERATION","EXPIRED","CAPABILITY_UNAVAILABLE","DEVICE_OFFLINE","RATE_LIMITED","RELAY_UNAVAILABLE","UNAVAILABLE"]}},"required":["wake_id","target_device_id","state","expires_at"]}''',
   'RegisterAccount':
-      r'''{"type":"object","additionalProperties":false,"properties":{"email":{"type":"string","format":"email","maxLength":254},"password":{"type":"string","minLength":12,"maxLength":256},"invite_code":{"type":"string","minLength":1,"maxLength":128}},"required":["email","password"]}''',
+      r'''{"type":"object","additionalProperties":false,"properties":{"email":{"type":"string","format":"email","maxLength":254},"password":{"type":"string","minLength":12,"maxLength":256},"invite_code":{"type":"string","minLength":1,"maxLength":128},"email_code":{"type":"string","pattern":"^[0-9]{6}$","minLength":6,"maxLength":6,"description":"Required when the instance enables registration email verification. Incorrect, missing, exhausted and expired codes share FORBIDDEN."}},"required":["email","password"]}''',
   'AccountCreated':
-      r'''{"type":"object","additionalProperties":false,"properties":{"account_id":{"$ref":"#/components/schemas/Uuid"}},"required":["account_id"]}''',
+      r'''{"type":"object","additionalProperties":false,"properties":{"access_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"refresh_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"expires_in":{"const":900},"token_type":{"const":"Bearer"},"account_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"expires_at":{"type":"string","format":"date-time"},"refresh_expires_at":{"type":"string","format":"date-time"},"user":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"email":{"type":"string","format":"email","maxLength":254}},"required":["id","email"]},"trust_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}},"required":["access_token","refresh_token","expires_in","token_type","account_id"]}''',
   'PasswordChange':
       r'''{"type":"object","additionalProperties":false,"properties":{"old_password":{"type":"string","minLength":1,"maxLength":256},"new_password":{"type":"string","minLength":12,"maxLength":256}},"required":["old_password","new_password"]}''',
   'PasswordChanged':
@@ -74,7 +74,7 @@ const wireShapes = {
   'RelayRegion':
       r'''{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","minLength":1,"maxLength":64},"region":{"type":"string","minLength":1,"maxLength":64},"healthy":{"type":"boolean"},"health_checked_at":{"$ref":"#/components/schemas/Time"},"rtt_ms":{"type":"integer","minimum":0}},"required":["id","region","healthy"]}''',
   'Instance':
-      r'''{"type":"object","additionalProperties":false,"properties":{"registration_mode":{"type":"string","enum":["closed","invite","open"]},"version":{"const":"v1"},"stun_urls":{"type":"array","items":{"type":"string","minLength":1,"maxLength":512},"maxItems":128},"relay_regions":{"type":"array","items":{"$ref":"#/components/schemas/RelayRegion"},"maxItems":64}},"required":["registration_mode","version","stun_urls","relay_regions"]}''',
+      r'''{"type":"object","additionalProperties":false,"properties":{"registration_mode":{"type":"string","enum":["closed","invite","open"]},"version":{"const":"v1"},"stun_urls":{"type":"array","items":{"type":"string","minLength":1,"maxLength":512},"maxItems":128},"relay_regions":{"type":"array","items":{"$ref":"#/components/schemas/RelayRegion"},"maxItems":64},"registration_email_verification":{"type":"boolean","description":"When true, registering an account requires a code sent to the same email address."},"login_email_2fa":{"type":"boolean"},"latest_release":{"$ref":"#/components/schemas/LatestRelease"}},"required":["registration_mode","version","stun_urls","relay_regions"]}''',
   'AuditEntry':
       r'''{"type":"object","additionalProperties":false,"properties":{"id":{"$ref":"#/components/schemas/Uuid"},"at":{"$ref":"#/components/schemas/Time"},"action":{"type":"string","minLength":1,"maxLength":64},"outcome":{"type":"string","minLength":1,"maxLength":64},"device_id":{"$ref":"#/components/schemas/Uuid"},"session_id":{"$ref":"#/components/schemas/Uuid"}},"required":["id","at","action","outcome"]}''',
   'AuditPage':
@@ -85,6 +85,28 @@ const wireShapes = {
       r'''{"type":"object","additionalProperties":false,"properties":{"device_id":{"$ref":"#/components/schemas/Uuid"},"generation":{"type":"integer","minimum":1},"path":{"type":"string","enum":["LAN","IPv6","P2P","RELAY"]}},"required":["device_id","generation","path"]}''',
   'PathRecorded':
       r'''{"type":"object","additionalProperties":false,"properties":{"recorded":{"const":true}},"required":["recorded"]}''',
+  'GuestStart':
+      r'''{"type":"object","additionalProperties":false,"properties":{"public_key":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"}},"required":["public_key"]}''',
+  'GuestTokens':
+      r'''{"type":"object","additionalProperties":false,"properties":{"access_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"refresh_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"expires_in":{"const":900},"token_type":{"const":"Bearer"},"account_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"device_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},"required":["access_token","refresh_token","expires_in","token_type","account_id","device_id"]}''',
+  'RegistrationEmailRequest':
+      r'''{"type":"object","additionalProperties":false,"properties":{"email":{"type":"string","format":"email","maxLength":254},"invite_code":{"type":"string","minLength":1,"maxLength":128}},"required":["email"]}''',
+  'RegistrationEmailAccepted':
+      r'''{"type":"object","additionalProperties":false,"properties":{"expires_in":{"type":"integer","const":600},"retry_after":{"type":"integer","const":60}},"required":["expires_in","retry_after"]}''',
+  'LogoutRequest':
+      r'''{"type":"object","additionalProperties":false,"properties":{"refresh_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"trust_token":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"forget_device":{"type":"boolean"}},"required":[]}''',
+  'LoginCodeRequest':
+      r'''{"type":"object","additionalProperties":false,"properties":{"challenge_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"}},"required":["challenge_id"]}''',
+  'LoginCodeVerify':
+      r'''{"type":"object","additionalProperties":false,"properties":{"challenge_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"email_code":{"type":"string","pattern":"^[0-9]{6}$","minLength":6,"maxLength":6},"remember_device":{"type":"boolean"},"device_name":{"type":"string","minLength":1,"maxLength":96}},"required":["challenge_id","email_code"]}''',
+  'LoginChallenge':
+      r'''{"type":"object","additionalProperties":false,"properties":{"expires_in":{"type":"integer","minimum":1,"maximum":600},"retry_after":{"type":"integer","minimum":0,"maximum":60},"mfa_required":{"const":true},"challenge_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"masked_email":{"type":"string","minLength":1,"maxLength":254}},"required":["expires_in","retry_after","mfa_required","challenge_id","masked_email"]}''',
+  'TrustedLoginDevices':
+      r'''{"type":"object","additionalProperties":false,"properties":{"devices":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"name":{"type":"string","minLength":1,"maxLength":96},"created_at":{"type":"string","format":"date-time"},"last_used_at":{"type":"string","format":"date-time"},"expires_at":{"type":"string","format":"date-time"},"current":{"type":"boolean"}},"required":["id","name","created_at","last_used_at","expires_at","current"]}}},"required":["devices"]}''',
+  'LatestRelease':
+      r'''{"type":"object","additionalProperties":false,"properties":{"version":{"type":"string","minLength":1,"maxLength":64},"tag":{"type":"string","minLength":1,"maxLength":128},"release_url":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048},"notes":{"type":"string","maxLength":16384},"downloads":{"type":"object","additionalProperties":false,"properties":{"macos_arm64":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048},"windows_x64":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048},"windows_arm64":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048},"android_arm64":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048},"android_universal":{"type":"string","format":"uri","pattern":"^https://","maxLength":2048}},"required":["macos_arm64","windows_x64","windows_arm64","android_arm64","android_universal"]}},"required":["version","tag","release_url","notes","downloads"]}''',
+  'LoginCodeRateLimit':
+      r'''{"type":"object","additionalProperties":false,"properties":{"code":{"const":"RATE_LIMITED"},"request_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"retry_after":{"type":"integer","minimum":1}},"required":["code","request_id","retry_after"]}''',
   'Heartbeat':
       r'''{"type":"object","additionalProperties":false,"properties":{"wake_targets":{"type":"array","items":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"minItems":0,"maxItems":64,"uniqueItems":true}},"required":["wake_targets"]}''',
   'Presence':
@@ -249,4 +271,41 @@ const restOperations = {
     true,
     false,
   ),
+  'startGuest': ('POST', '/auth/guest', 'GuestStart', 'GuestTokens', 201, false, false),
+  'endGuest': ('DELETE', '/auth/guest', '', '', 204, true, false),
+  'issueRegistrationEmailCode': (
+    'POST',
+    '/auth/register/email-code',
+    'RegistrationEmailRequest',
+    'RegistrationEmailAccepted',
+    202,
+    false,
+    false,
+  ),
+  'logout': ('POST', '/auth/logout', 'LogoutRequest', '', 204, false, false),
+  'resendLoginCode': (
+    'POST',
+    '/auth/login/email-code',
+    'LoginCodeRequest',
+    'RegistrationEmailAccepted',
+    202,
+    false,
+    false,
+  ),
+  'verifyLoginCode': ('POST', '/auth/login/verify', 'LoginCodeVerify', 'Tokens', 200, false, false),
+  'listTrustedDevices': (
+    'GET',
+    '/auth/trusted-devices',
+    '',
+    'TrustedLoginDevices',
+    200,
+    true,
+    false,
+  ),
+  'removeTrustedDevice': ('DELETE', '/auth/trusted-devices/{id}', '', '', 204, true, false),
+};
+
+const restAlternativeResponses = <String, Map<int, String>>{
+  'login': {202: 'LoginChallenge', 429: 'LoginCodeRateLimit'},
+  'resendLoginCode': {429: 'LoginCodeRateLimit'},
 };

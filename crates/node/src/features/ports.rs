@@ -575,7 +575,18 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 pair.send_from_b(stop).await;
-                assert!(TcpStream::connect(("127.0.0.1", listen)).await.is_err());
+                // A process fork concurrent with close may briefly retain the
+                // kernel listen backlog until exec. No such socket may deliver
+                // data, and the listener itself must disappear.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while let Ok(mut stale) = TcpStream::connect(("127.0.0.1", listen)).await {
+                        let mut byte = [0];
+                        assert!(!matches!(stale.read(&mut byte).await, Ok(1..)));
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("stopped listener still accepts connections");
                 for b in [&pair.a, &pair.b] {
                     let e = &b.rules[&id];
                     assert_eq!(e.counters().uploaded, payload.len() as u64);

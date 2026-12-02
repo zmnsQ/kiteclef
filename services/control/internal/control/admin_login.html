@@ -1,0 +1,46 @@
+{{ define "head" }}
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><meta
+    name="referrer"
+    content="same-origin"
+  /><link rel="icon" href="/assets/mark.png" /><link rel="stylesheet" href="/admin/style.css" />
+{{ end }}
+{{ define "brand" }}
+  <span class="brand"
+    ><img src="/assets/mark.png" width="38" height="38" alt="" /><span>筝序 <b>·</b> Kiteclef</span></span
+  >
+{{ end }}
+{{ define "csrf" }}<input type="hidden" name="csrf" value="{{ . }}" />{{ end }} <!doctype html>
+<html lang="zh-CN">
+  <head>
+    {{ template "head" }}
+    <title>管理员登录 · 筝序 · Kiteclef</title>
+  </head>
+  <body class="access">
+    <header class="access-head">{{ template "brand" }}<a href="/">返回官网 ↗</a></header>
+    <main class="access-box">
+      <div class="hero"><img src="/assets/login_hero.jpg" alt="两台显示器由朱砂色风筝线连接" /></div>
+      <div class="auth">
+        <h1>超级管理后台</h1>
+        <p>使用管理员身份登录，管理账号、设备与连接。</p>
+        {{ if .Flash }}<div class="alert" role="status">{{ .Flash }}</div>{{ end }}
+        {{ if .Error }}<div class="alert error" role="alert">{{ .Error }}</div>{{ end }}
+        <form action="/admin/login" method="post">
+          <label
+            >管理员用户名<input
+              name="username"
+              autocomplete="username"
+              autocapitalize="none"
+              spellcheck="false"
+              required
+              autofocus /></label
+          ><label
+            >密码<input name="password" type="password" autocomplete="current-password" required /></label
+          ><button class="primary wide">继续验证 <span aria-hidden="true">→</span></button>
+        </form>
+        <small class="help"
+          >首次登录使用用户名 admin 和部署时设置的初始密码，随后绑定动态验证码与设备通行证。</small
+        >
+      </div>
+    </main>
+  </body>
+</html>

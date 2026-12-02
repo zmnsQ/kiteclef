@@ -263,6 +263,8 @@ void main() {
       expect(d.attempts, isEmpty);
       expect(find.text(changedDeviceNotice), findsOneWidget);
       noSecrets(t);
+      await t.tap(find.byTooltip('设备选项'));
+      await t.pumpAndSettle();
       await t.tap(find.text('连接安全'));
       await t.pumpAndSettle();
       await t.tap(find.text('忘记这台设备'));
@@ -271,6 +273,8 @@ void main() {
       await t.tap(find.text('取消'));
       await t.pumpAndSettle();
       expect(d.trusted, 'C' * 43);
+      await t.tap(find.byTooltip('设备选项'));
+      await t.pumpAndSettle();
       await t.tap(find.text('连接安全'));
       await t.pumpAndSettle();
       await t.tap(find.text('忘记这台设备'));

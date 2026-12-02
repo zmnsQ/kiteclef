@@ -10,7 +10,8 @@ import 'native_media.dart';
 typedef Obj = Map<String, dynamic>;
 
 class RpcFailure implements Exception {
-  const RpcFailure(this.code, this.message);
+  const RpcFailure(this.code, this.message, {this.retryAfter});
+  final int? retryAfter;
   final String code;
   final String message;
   @override
@@ -165,6 +166,22 @@ class NodeConfig {
         .path;
   }
 
+  String get localDataRoot {
+    final e = {...Platform.environment, ...environment};
+    final home = e['HOME'] ?? e['USERPROFILE'];
+    return e['RD_DATA_DIR'] ??
+        (Platform.isWindows
+            ? '${e['LOCALAPPDATA'] ?? home}/RemoteDesktop'
+            : Platform.isMacOS
+            ? '$home/Library/Application Support/RemoteDesktop'
+            : '${e['XDG_DATA_HOME'] ?? '$home/.local/share'}/remote-desktop');
+  }
+
+  String get identityDirectory =>
+      environment['RD_IDENTITY_DIR'] ??
+      Platform.environment['RD_IDENTITY_DIR'] ??
+      '$localDataRoot/identity';
+
   Future<Map<String, String>> childEnvironment() async {
     final e = {...Platform.environment, ...environment};
     e.removeWhere(
@@ -182,16 +199,8 @@ class NodeConfig {
       e.remove('RD_FORCE_TURN');
     }
     if (e['RD_STUN_URL'] == '') e.remove('RD_STUN_URL');
-    final home = e['HOME'] ?? e['USERPROFILE'];
-    final root =
-        e['RD_DATA_DIR'] ??
-        (Platform.isWindows
-            ? '${e['LOCALAPPDATA'] ?? home}/RemoteDesktop'
-            : Platform.isMacOS
-            ? '$home/Library/Application Support/RemoteDesktop'
-            : '${e['XDG_DATA_HOME'] ?? '$home/.local/share'}/remote-desktop');
-    e['RD_INBOX'] ??= '$root/received';
-    e['RD_IDENTITY_DIR'] ??= '$root/identity';
+    e['RD_INBOX'] ??= '$localDataRoot/received';
+    e['RD_IDENTITY_DIR'] ??= identityDirectory;
     if (ca.trim().isNotEmpty) {
       e['RD_CA_DER'] = ca.trim();
     } else {
@@ -303,6 +312,10 @@ class NodeRpcClient implements NodeTransport {
                 ? error['data']['code']?.toString() ?? 'RPC'
                 : 'RPC',
             error['message']?.toString() ?? '节点请求失败',
+            retryAfter: switch (error['data']) {
+              {'retry_after': final int seconds} => seconds,
+              _ => null,
+            },
           ),
         );
       } else if (m['result'] case final Obj result) {

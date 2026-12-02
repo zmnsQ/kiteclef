@@ -33,15 +33,24 @@ class _LocalCardState extends State<_LocalCard> {
         children: [
           Row(
             children: [
-              _DeviceMark(os, large: false),
+              Container(
+                width: 44,
+                height: 44,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: selectedSurface,
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(platformIcon(os), size: 24, color: primary),
+              ),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      '本机',
-                      style: TextStyle(
+                    Text(
+                      '本机 · ${osName(os)}',
+                      style: const TextStyle(
                         fontSize: 11,
                         color: muted,
                         fontWeight: FontWeight.w600,
@@ -60,7 +69,7 @@ class _LocalCardState extends State<_LocalCard> {
                   ],
                 ),
               ),
-              ChipLabel(osName(os), color: muted),
+              if (d.authenticated) DeviceStatusPill(online: d.signalingOnline),
               IconButton(
                 tooltip: '本机详情',
                 onPressed: widget.onDetails,
@@ -179,81 +188,105 @@ class _RemoteCardState extends State<_RemoteCard> {
   @override
   Widget build(BuildContext context) {
     final item = widget.device, d = widget.d;
-    final os = item['platform'] as String?,
-        online = item['presence'] == 'online';
+    final os = item['platform'] as String?;
+    final online = item['presence'] == 'online';
     final wake = d.wakeJobs[item['device_id']];
+    final name = item['display_name']?.toString() ?? '设备';
+    final open = widget.onDetails;
+    void wakeDevice() => action(context, () => d.wake(item['device_id']));
+    final label = online ? '远程控制' : '远程开机';
     return MouseRegion(
       onEnter: (_) => setState(() => hover = true),
       onExit: (_) => setState(() => hover = false),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 140),
-        decoration: cardDecoration(hover: hover),
-        child: Material(
-          color: Colors.transparent,
-          clipBehavior: Clip.antiAlias,
+        duration: const Duration(milliseconds: 130),
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: panel,
           borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: hover ? const Color(0xffd0d5dd) : line),
+          boxShadow: hover
+              ? const [
+                  BoxShadow(
+                    color: Color(0x0d101828),
+                    offset: Offset(0, 6),
+                    blurRadius: 18,
+                  ),
+                ]
+              : null,
+        ),
+        child: Material(
+          color: panel,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              InkWell(
-                onTap: widget.onDetails,
+              SizedBox(
+                height: 118,
                 child: Stack(
+                  fit: StackFit.expand,
                   children: [
-                    SizedBox(
-                      height: 117,
-                      width: double.infinity,
-                      child: Image.asset(
-                        'assets/studio/cover_${switch (os) {
-                          'windows' => 'windows',
-                          'linux' || 'android' => 'linux',
-                          _ => 'macos',
-                        }}.png',
-                        fit: BoxFit.cover,
-                        excludeFromSemantics: true,
-                        errorBuilder: (_, _, _) => ColoredBox(
-                          color: selectedSurface,
-                          child: Center(
-                            child: Icon(
-                              platformIcon(os),
-                              color: primary,
-                              size: 29,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      top: 10,
-                      left: 11,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: panel.withValues(alpha: .94),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
+                    DeviceCoverSurface(platform: os),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          DeviceStatusPill(online: online),
+                          const Spacer(),
+                          Row(
                             children: [
-                              Icon(
-                                Icons.circle,
-                                size: 6,
-                                color: online ? onlineDot : faint,
+                              Container(
+                                width: 26,
+                                height: 26,
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: panel,
+                                  borderRadius: BorderRadius.circular(7),
+                                  border: Border.all(color: hairline),
+                                ),
+                                child: Icon(
+                                  platformIcon(os),
+                                  color: online ? primary : faint,
+                                  size: 15,
+                                ),
                               ),
-                              const SizedBox(width: 5),
-                              Text(
-                                online ? '在线' : '离线',
-                                style: const TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: ink,
+                              const SizedBox(width: 7),
+                              Expanded(
+                                child: Text(
+                                  name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontSize: 15.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -.2,
+                                    color: ink,
+                                  ),
                                 ),
                               ),
                             ],
                           ),
+                          const SizedBox(height: 3),
+                          Text(
+                            wake == null
+                                ? osName(os)
+                                : '${osName(os)} · ${wakeLabel(wake)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: muted, fontSize: 11.5),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Semantics(
+                      button: true,
+                      label: '打开$name的设备详情',
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: open,
+                          mouseCursor: SystemMouseCursors.click,
+                          child: const SizedBox.expand(),
                         ),
                       ),
                     ),
@@ -261,113 +294,70 @@ class _RemoteCardState extends State<_RemoteCard> {
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.fromLTRB(12, 10, 9, 0),
+                padding: const EdgeInsets.fromLTRB(6, 4, 4, 4),
                 child: Row(
                   children: [
                     Expanded(
-                      child: InkWell(
-                        onTap: widget.onDetails,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              item['display_name'] as String? ?? '设备',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: -.3,
-                              ),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(
+                            foregroundColor: online ? primary : muted,
+                            minimumSize: const Size(40, 32),
+                            padding: const EdgeInsets.symmetric(horizontal: 7),
+                            textStyle: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
                             ),
-                            const SizedBox(height: 4),
-                            Row(
-                              children: [
-                                Icon(platformIcon(os), size: 13, color: muted),
-                                const SizedBox(width: 5),
-                                Flexible(
-                                  child: Text(
-                                    wake == null
-                                        ? osName(os)
-                                        : '${osName(os)} · ${wakeLabel(wake)}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: muted,
-                                      fontSize: 12,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    PopupMenuButton<String>(
-                      tooltip: '更多操作',
-                      icon: const Icon(Icons.more_horiz_rounded, size: 18),
-                      onSelected: (choice) {
-                        if (choice == 'details') {
-                          widget.onDetails();
-                        } else {
-                          action(context, () => d.wake(item['device_id']));
-                        }
-                      },
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'details', child: Text('设备详情')),
-                        PopupMenuItem(value: 'wake', child: Text('远程开机')),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 8, 9),
-                child: Row(
-                  children: [
-                    Flexible(
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          backgroundColor: online ? selectedSurface : panel2,
-                          foregroundColor: online ? primary : muted,
-                          minimumSize: const Size(48, 31),
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        onPressed: online
-                            ? () => showPair(context, d, item)
-                            : () => action(
-                                context,
-                                () => d.wake(item['device_id']),
-                              ),
-                        icon: Icon(
-                          online
-                              ? Icons.open_in_new_rounded
-                              : Icons.power_settings_new_rounded,
-                          size: 14,
-                        ),
-                        label: Text(
-                          online ? '远程控制' : '远程开机',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.w600,
-                            fontSize: 12,
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          onPressed: online
+                              ? () => showPair(context, d, item)
+                              : wakeDevice,
+                          icon: Icon(
+                            online
+                                ? Icons.cast_rounded
+                                : Icons.power_settings_new_rounded,
+                            size: 15,
+                          ),
+                          label: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                           ),
                         ),
                       ),
                     ),
-                    const Spacer(),
                     if (online)
                       IconButton(
                         tooltip: '传文件',
                         onPressed: () =>
                             showPair(context, d, item, forFile: true),
+                        constraints: const BoxConstraints.tightFor(
+                          width: 32,
+                          height: 32,
+                        ),
+                        padding: EdgeInsets.zero,
                         icon: const Icon(
                           Icons.drive_folder_upload_outlined,
                           size: 17,
                         ),
-                        visualDensity: VisualDensity.compact,
                       ),
+                    PopupMenuButton<String>(
+                      tooltip: '更多操作',
+                      icon: const Icon(Icons.more_horiz_rounded, size: 18),
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(30, 32),
+                        maximumSize: const Size(32, 32),
+                        padding: EdgeInsets.zero,
+                      ),
+                      onSelected: (value) =>
+                          value == 'details' ? open() : wakeDevice(),
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 'details', child: Text('设备详情')),
+                        PopupMenuItem(value: 'wake', child: Text('远程开机')),
+                      ],
+                    ),
                   ],
                 ),
               ),

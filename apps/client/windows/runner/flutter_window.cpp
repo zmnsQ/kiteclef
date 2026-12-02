@@ -7,6 +7,7 @@
 
 #include "flutter/generated_plugin_registrant.h"
 #include "incoming_panel.h"
+#include "tray_icon.h"
 #include "win_audio.h"
 
 namespace {
@@ -48,6 +49,7 @@ bool FlutterWindow::OnCreate() {
   win_audio_ = std::make_unique<WinAudio>(flutter_controller_->engine());
   incoming_panel_ = std::make_unique<IncomingPanel>(
       flutter_controller_->engine()->messenger(), GetHandle());
+  tray_ = std::make_unique<TrayIcon>(flutter_controller_->engine()->messenger(), GetHandle());
   using Value = flutter::EncodableValue;
   using Map = flutter::EncodableMap;
   auto prefs = flutter::MethodChannel<Value>(
@@ -113,6 +115,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  tray_.reset();
   incoming_panel_.reset();
   win_audio_.reset();
   bgra_textures_.reset();
@@ -127,6 +130,7 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (tray_ && tray_->Handle(message, lparam)) return 0;
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

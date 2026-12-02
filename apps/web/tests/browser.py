@@ -188,6 +188,23 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
     page.locator("#install").wait_for()
     login(email)
     page.locator(".device button").wait_for()
+    # A separate browser profile owns a different signing key. Neither the live
+    # browser nor its offline record belongs in this account's host directory.
+    other = browser.new_context(**pw.devices["iPhone 13"], ignore_https_errors=True)
+    try:
+        other_page = other.new_page()
+        other_page.goto(url + "/app/")
+        other_page.locator("[name=email]").fill(email)
+        other_page.locator("[name=password]").fill(password)
+        other_page.locator("#submit").click()
+        other_page.locator("#home").wait_for()
+        assert other_page.locator(".device h2").all_text_contents() == ["工作室 Mac"]
+        page.locator("#refresh").click()
+        page.get_by_text("设备列表已刷新").wait_for()
+        assert page.locator(".device h2").all_text_contents() == ["工作室 Mac"]
+    finally:
+        other.close()
+    assert [d["display_name"] for d in host.rpc("devices.list")["devices"]] == ["工作室 Mac"]
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     manifest = page.evaluate("fetch('/manifest.webmanifest').then(r=>r.json())")
     assert manifest["start_url"] == "/app/" and manifest["scope"] == "/"
@@ -275,7 +292,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
     page.reload()
     assert page.locator("#auth").is_visible()
     login(email)
-    assert len(host.rpc("devices.list")["devices"]) == 2
+    assert [d["display_name"] for d in host.rpc("devices.list")["devices"]] == ["工作室 Mac"]
     cached = page.evaluate(
         """async()=>{await navigator.serviceWorker.ready;return (await Promise.all((await caches.keys()).map(async k=>(await (await caches.open(k)).keys()).map(r=>new URL(r.url).pathname)))).flat()}"""
     )
@@ -289,6 +306,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
         )
     )
     page.locator("#logout").click()
+    page.locator("#login").wait_for()
     ctx.set_offline(True)
     page.reload(wait_until="domcontentloaded")
     assert page.locator("#submit").is_visible()

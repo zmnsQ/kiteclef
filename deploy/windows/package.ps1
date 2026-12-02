@@ -154,6 +154,13 @@ try {
         Assert-BundleImages $stage $target
         Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $stage
         Copy-Item -LiteralPath (Join-Path $repo 'assets/brand/exports/windows/kiteclef.ico') -Destination (Join-Path $stage 'Kiteclef.ico') -Force
+        $vddStage = Join-Path $stage 'drivers/vdd'
+        $null = New-Item -ItemType Directory -Force -Path $vddStage
+        foreach ($vddFile in 'install-vdd.ps1','uninstall-vdd.ps1','vdd-common.ps1','MttVddSetup.cs','README.md') {
+            $vddSrc = Join-Path (Join-Path $repo 'drivers/vdd') $vddFile
+            if (!(Test-Path -LiteralPath $vddSrc -PathType Leaf)) { throw "Missing Windows VDD helper: $vddSrc" }
+            Copy-Item -LiteralPath $vddSrc -Destination $vddStage -Force
+        }
         $stem = "Kiteclef-$Version-$target"
         if ($extensions -contains 'zip') {
             Add-Type -AssemblyName System.IO.Compression.FileSystem

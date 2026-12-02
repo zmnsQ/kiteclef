@@ -114,7 +114,7 @@ func TestAdminAndSingleUseInvites(t *testing.T) {
 		t.Fatal(summary)
 	}
 	invitePage, _ := adminForm(t, l, "/admin/invites", url.Values{"csrf": {csrf}}, cookie, adminSecret, 200)
-	code := regexp.MustCompile(`<code>([A-Za-z0-9_-]{43})</code>`).FindStringSubmatch(invitePage)[1]
+	code := issuedRandomInvite(t, invitePage)
 	l.req("POST", "/auth/register", "", M{"email": "wrong@example.test", "password": "invite-password", "invite_code": "unused"}, "", 403)
 	// Simultaneous admission cannot consume a code twice. Avoid the tracking map in lab.req.
 	var wg sync.WaitGroup
@@ -143,7 +143,7 @@ func TestAdminAndSingleUseInvites(t *testing.T) {
 		t.Fatal(counts)
 	}
 	expired, _ := adminForm(t, l, "/admin/invites", url.Values{"csrf": {csrf}}, cookie, adminSecret, 200)
-	expiredCode := regexp.MustCompile(`<code>([A-Za-z0-9_-]{43})</code>`).FindStringSubmatch(expired)[1]
+	expiredCode := issuedRandomInvite(t, expired)
 	l.now.Add(86401)
 	l.req("POST", "/auth/register", "", M{"email": "expired@example.test", "password": "invite-password", "invite_code": expiredCode}, "", 403)
 }

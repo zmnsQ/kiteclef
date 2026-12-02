@@ -228,7 +228,7 @@ pub fn selected(id: Option<&str>) -> Result<Output> {
         .find(|o| id.map_or(o.info["primary"] == true, |s| o.info["display_id"] == s))
         .ok_or_else(|| anyhow::anyhow!("selected display disconnected"))
 }
-pub fn set_mode(id: &str, requested: (u32, u32, u32)) -> Result<()> {
+pub fn set_mode(id: &str, requested: (u32, u32, u32), persist: bool) -> Result<()> {
     let target = selected(Some(id))?;
     let name = windows::core::HSTRING::from(target.info["gdi"].as_str().unwrap());
     let (w, h, hz) = requested;
@@ -242,7 +242,14 @@ pub fn set_mode(id: &str, requested: (u32, u32, u32)) -> Result<()> {
         mode.dmPelsHeight = h;
         mode.dmDisplayFrequency = hz;
         mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-        for flags in [CDS_TEST, CDS_UPDATEREGISTRY] {
+        for flags in [
+            CDS_TEST,
+            if persist {
+                CDS_UPDATEREGISTRY
+            } else {
+                CDS_TYPE(0)
+            },
+        ] {
             let rc = ChangeDisplaySettingsExW(&name, Some(&mode), None, flags, None);
             ensure!(
                 rc == DISP_CHANGE_SUCCESSFUL,

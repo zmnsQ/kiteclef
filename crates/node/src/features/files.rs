@@ -70,11 +70,22 @@ struct Snapshot {
     skipped: usize,
     total: u64,
 }
+struct TransferLock(File);
+
+impl Drop for TransferLock {
+    fn drop(&mut self) {
+        // On Unix a concurrently spawned helper can briefly inherit the open
+        // file description. End the lease at session teardown, regardless of
+        // when that helper finishes exec and closes its inherited descriptor.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
 struct Sink {
     receiver: FileReceiver,
     path: String,
     stage: PathBuf,
-    _lock: File,
+    _lock: TransferLock,
 }
 struct Store {
     private: PathBuf,
@@ -359,6 +370,7 @@ impl Store {
                     .open(stage.join("lock"))?;
                 fs2::FileExt::try_lock_exclusive(&lock)
                     .context("CONFLICT: transfer already running")?;
+                let lock = TransferLock(lock);
                 // A crash or revocation after digest verification but before
                 // publication can leave the entire verified file in staging.
                 let part = stage.join(format!(".{key}.part"));
@@ -1086,6 +1098,8 @@ mod tests {
         first
             .op("write", &json!({"lease":old_lease}), &bytes, true)
             .unwrap();
+        #[cfg(unix)]
+        let _inherited_fd = first.writes[&key]._lock.0.try_clone().unwrap();
         drop(first);
         let (mut next, _grants) = fixture(private, peer, true);
         assert!(next

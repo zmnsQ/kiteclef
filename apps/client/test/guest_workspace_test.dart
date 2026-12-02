@@ -38,7 +38,11 @@ void main() {
             source: 'synthetic',
             inputBackend: 'echo',
           ),
-          starter: (c) async => c.renderMedia ? account : guest,
+          starter: (c) async => c.renderMedia
+              ? account
+              : c.bidirectional
+              ? guest
+              : FakeNode(),
         );
         await t.pumpWidget(DeskApp(controller: d));
         await t.pumpAndSettle();
@@ -55,7 +59,7 @@ void main() {
         expect(guest.calls.single.$2.keys, unorderedEquals(['name', 'server']));
         await tapKey(t, 'guest-connect');
         expect(find.byKey(const Key('account-dialog')), findsOneWidget);
-        await t.tap(find.text('连接设置'));
+        await tapKey(t, 'auth-server-settings');
         await t.pumpAndSettle();
         expect(find.byKey(const Key('server')), findsOneWidget);
         await t.tap(find.widgetWithText(TextButton, '取消').last);
@@ -63,7 +67,7 @@ void main() {
         expect(find.byKey(const Key('account-dialog')), findsOneWidget);
         await tapKey(t, 'open-registration');
         expect(find.text('创建账号'), findsWidgets);
-        await t.tap(find.text('返回登录'));
+        await tapKey(t, 'select-login');
         await t.pumpAndSettle();
         await tapKey(t, 'account-cancel');
         expect(find.byKey(const Key('guest-connect')), findsOneWidget);
@@ -203,6 +207,8 @@ void main() {
         'https://new.example.test/v1',
       );
       await tapKey(t, 'account-login');
+      await t.enterText(find.byKey(const Key('email')), 'local@example.test');
+      await t.enterText(find.byKey(const Key('password')), 'incorrect');
       await tapKey(t, 'login');
       await finishIdentityChange(t);
       expect(find.byKey(const Key('account-login-error')), findsOneWidget);

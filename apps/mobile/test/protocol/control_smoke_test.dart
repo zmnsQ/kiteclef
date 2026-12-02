@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,7 +6,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_mobile/core/protocol/mobile_client.dart';
 
 /// Uses a new, loopback-only, in-memory Go instance for every test run.
-Future<(Uri, SecurityContext)> launchControl() async {
+Future<(Uri, SecurityContext)> launchControl({
+  Completer<String>? deliveredCode,
+  bool loginVerification = false,
+}) async {
   final temp = await Directory.systemTemp.createTemp('mobile-control-smoke-');
   addTearDown(() => temp.delete(recursive: true));
   final binary = '${temp.path}/control';
@@ -36,6 +40,12 @@ Future<(Uri, SecurityContext)> launchControl() async {
       'TLS_KEY': '${temp.path}/server.key',
       'TLS_CERT': '${temp.path}/server.pem',
       'REGISTRATION_MODE': 'open',
+      if (deliveredCode != null) ...await localMailbox(temp, deliveredCode),
+      if (deliveredCode != null)
+        (loginVerification
+                ? 'RD_LOGIN_EMAIL_2FA'
+                : 'RD_REGISTRATION_EMAIL_VERIFICATION'):
+            'true',
       'TURN_URLS': 'turn:127.0.0.1:3478',
       'TURN_SECRET': 'ephemeral-control-smoke-ticket-key',
     },
@@ -69,9 +79,315 @@ Future<(Uri, SecurityContext)> launchControl() async {
   }
 }
 
+/// A TLS mailbox confined to loopback. It only accepts the synthetic recipient.
+Future<Map<String, String>> localMailbox(
+  Directory temp,
+  Completer<String> code,
+) async {
+  final tls = SecurityContext()
+    ..useCertificateChain('${temp.path}/server.pem')
+    ..usePrivateKey('${temp.path}/server.key');
+  final server = await SecureServerSocket.bind(
+    InternetAddress.loopbackIPv4,
+    0,
+    tls,
+  );
+  addTearDown(server.close);
+  server.listen((socket) async {
+    socket.write('220 localhost test mailbox\r\n');
+    final lines = socket
+        .cast<List<int>>()
+        .transform(utf8.decoder)
+        .transform(const LineSplitter());
+    final message = <String>[];
+    bool data = false;
+    await for (final line in lines) {
+      if (data) {
+        if (line != '.') {
+          message.add(line);
+          continue;
+        }
+        final digits = message
+            .skipWhile((line) => line.isNotEmpty)
+            .where((line) => RegExp(r'^[0-9]{6}$').hasMatch(line))
+            .single;
+        if (!code.isCompleted) code.complete(digits);
+        data = false;
+        socket.write('250 queued\r\n');
+      } else if (line.startsWith('EHLO ')) {
+        socket.write('250-localhost\r\n250 AUTH PLAIN\r\n');
+      } else if (line.startsWith('AUTH PLAIN ')) {
+        socket.write('235 OK\r\n');
+      } else if (line.startsWith('MAIL FROM:') ||
+          line.toLowerCase() == 'rcpt to:<android@example.test>') {
+        socket.write('250 OK\r\n');
+      } else if (line == 'DATA') {
+        data = true;
+        socket.write('354 continue\r\n');
+      } else if (line == 'QUIT') {
+        socket.write('221 bye\r\n');
+        await socket.close();
+        return;
+      } else {
+        socket.write('550 rejected\r\n');
+      }
+    }
+  });
+  return {
+    'RD_SMTP_HOST': '127.0.0.1',
+    'RD_SMTP_PORT': '${server.port}',
+    'RD_SMTP_USERNAME': 'sender@example.test',
+    'RD_SMTP_PASSWORD': 'local-fixture',
+    'RD_SMTP_CA_FILE': '${temp.path}/ca.pem',
+  };
+}
+
 void main() {
   test(
-    'real Go control: 23 REST operations and 17 signaling types across accounts',
+    'mobile wire sends optional invite and six-character code only when supplied',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final received = <(String, String, Json)>[];
+      server.listen((req) async {
+        final body = jsonDecode(await utf8.decoder.bind(req).join()) as Json;
+        received.add((req.method, req.uri.path, body));
+        final sending = req.uri.path.endsWith('email-code');
+        req.response.statusCode = sending ? 202 : 201;
+        req.response.headers.contentType = ContentType.json;
+        req.response.write(
+          jsonEncode(
+            sending
+                ? {'expires_in': 600, 'retry_after': 60}
+                : {'account_id': newId()},
+          ),
+        );
+        await req.response.close();
+      });
+      final client = MobileClient(
+        Uri.parse('http://127.0.0.1:${server.port}/v1'),
+      );
+      addTearDown(client.close);
+      const email = 'local@example.test',
+          password = 'temporary-fixture-password';
+      expect(
+        (await client.issueRegistrationEmailCode(
+          email,
+          inviteCode: 'inv',
+        ))['retry_after'],
+        60,
+      );
+      await client.issueRegistrationEmailCode(email);
+      await client.registerAccount(
+        email,
+        password,
+        inviteCode: 'inv',
+        emailCode: '000492',
+      );
+      await client.registerAccount(email, password);
+      expect(received.map((r) => r.$1), everyElement('POST'));
+      expect(received.map((r) => r.$2), [
+        '/v1/auth/register/email-code',
+        '/v1/auth/register/email-code',
+        '/v1/auth/register',
+        '/v1/auth/register',
+      ]);
+      expect(received.map((r) => r.$3), [
+        {'email': email, 'invite_code': 'inv'},
+        {'email': email},
+        {
+          'email': email,
+          'password': password,
+          'invite_code': 'inv',
+          'email_code': '000492',
+        },
+        {'email': email, 'password': password},
+      ]);
+    },
+  );
+  test(
+    'local Go server verifies a code delivered to a loopback TLS mailbox',
+    () async {
+      final delivered = Completer<String>();
+      final (uri, trust) = await launchControl(deliveredCode: delivered);
+      final client = MobileClient(uri, tlsContext: trust);
+      addTearDown(client.close);
+      const email = 'android@example.test',
+          password = 'local-only-android-password';
+      expect(
+        (await client.instance())['registration_email_verification'],
+        true,
+      );
+      final accepted = await client.issueRegistrationEmailCode(email);
+      expect(accepted, {'expires_in': 600, 'retry_after': 60});
+      await expectLater(
+        client.issueRegistrationEmailCode(email),
+        throwsA(
+          isA<ProtocolException>().having(
+            (e) => e.code,
+            'code',
+            'RATE_LIMITED',
+          ),
+        ),
+      );
+      final code = await delivered.future.timeout(const Duration(seconds: 4));
+      final wrong = code == '000000' ? '000001' : '000000';
+      await expectLater(
+        client.registerAccount(email, password, emailCode: wrong),
+        throwsA(
+          isA<ProtocolException>().having((e) => e.code, 'code', 'FORBIDDEN'),
+        ),
+      );
+      expect(
+        (await client.registerAccount(
+          email,
+          password,
+          emailCode: code,
+        ))['account_id'],
+        isNotNull,
+      );
+      expect((await client.login(email, password))['account_id'], isNotNull);
+    },
+  );
+
+  for (final explicitRemoval in [true, false]) {
+    final revokeMethod = explicitRemoval ? 'device list' : 'forget on logout';
+    test(
+      'real Go login challenge, trusted handset, rotation and revocation via $revokeMethod',
+      () async {
+        final delivered = Completer<String>();
+        final (uri, trust) = await launchControl(
+          deliveredCode: delivered,
+          loginVerification: true,
+        );
+        MobileClient client() {
+          final c = MobileClient(uri, tlsContext: trust);
+          addTearDown(c.close);
+          return c;
+        }
+
+        final phone = client(), observer = client();
+        const email = 'android@example.test',
+            password = 'local-login-fixture-password';
+        final created = await observer.registerAccount(email, password);
+        expect(observer.accountId, created['account_id']);
+        expect(await observer.listDevices(), isEmpty);
+        final pending = await phone.login(
+          email,
+          password,
+          deviceName: 'My handset',
+        );
+        expect(pending['mfa_required'], true);
+        expect(pending['masked_email'], isNot(email));
+        expect(phone.tokens, isNull);
+        final id = pending['challenge_id'] as String;
+        await Future<void>.delayed(const Duration(milliseconds: 1100));
+        final repeated = await phone.login(
+          email,
+          password,
+          deviceName: 'My handset',
+        );
+        expect(repeated['challenge_id'], id);
+        expect(repeated['expires_in'], lessThan(600));
+        expect(repeated['retry_after'], inInclusiveRange(0, 59));
+        await expectLater(
+          phone.resendLoginCode(id),
+          throwsA(
+            isA<ProtocolException>()
+                .having((e) => e.status, 'status', 429)
+                .having(
+                  (e) => e.retryAfterMs,
+                  'retry in milliseconds',
+                  inInclusiveRange(1000, 60000),
+                ),
+          ),
+        );
+        final code = await delivered.future.timeout(const Duration(seconds: 5));
+        await expectLater(
+          phone.verifyLogin(
+            id,
+            code == '000000' ? '000001' : '000000',
+            rememberDevice: true,
+          ),
+          throwsA(
+            isA<ProtocolException>().having((e) => e.status, 'status', 401),
+          ),
+        );
+        final verified = await phone.verifyLogin(
+          id,
+          code,
+          rememberDevice: true,
+          deviceName: 'My handset',
+        );
+        final trustToken = verified['trust_token'] as String;
+        expect(phone.tokens, isNot(contains('trust_token')));
+        expect(
+          (await phone.trustedDevices()).single,
+          containsPair('current', true),
+        );
+        await phone.logout();
+        final trusted = await phone.login(
+          email,
+          password,
+          trustToken: trustToken,
+          deviceName: 'My handset',
+        );
+        final restored = client()
+          ..restoreTokens({'refresh_token': trusted['refresh_token']});
+        await Future.wait([
+          restored.ensureFreshTokens(),
+          restored.ensureFreshTokens(),
+          restored.listDevices(),
+        ]);
+        final fresh = restored.tokens!;
+        expect(fresh['refresh_token'], isNot(trusted['refresh_token']));
+        final trustedRow = (await restored.trustedDevices()).single;
+        expect(trustedRow, containsPair('name', 'My handset'));
+        expect(trustedRow, containsPair('current', true));
+        expect(
+          (await observer.trustedDevices()).single,
+          containsPair('current', false),
+        );
+        if (explicitRemoval) {
+          await observer.removeTrustedDevice(trustedRow['id'] as String);
+          expect(await restored.trustedDevices(), isEmpty);
+        }
+        await restored.logout(forgetDevice: !explicitRemoval);
+        expect(await observer.trustedDevices(), isEmpty);
+        final signedOut = client()
+          ..restoreTokens({'refresh_token': fresh['refresh_token']});
+        await expectLater(
+          signedOut.ensureFreshTokens(),
+          throwsA(
+            isA<ProtocolException>().having(
+              (e) => e.status,
+              'revoked refresh',
+              401,
+            ),
+          ),
+        );
+        expect(signedOut.tokens, isNull);
+        // The existing mail cooldown can apply immediately after forgetting a handset.
+        try {
+          expect(
+            (await signedOut.login(
+              email,
+              password,
+              trustToken: trustToken,
+            ))['mfa_required'],
+            true,
+          );
+        } on ProtocolException catch (e) {
+          expect(e.status, 429);
+          expect(e.retryAfterMs, greaterThan(0));
+        }
+        expect(signedOut.tokens, isNull);
+      },
+    );
+  }
+
+  test(
+    'real Go control: registration, REST operations and 17 signaling types across accounts',
     () async {
       final (uri, trust) = await launchControl();
       final host = MobileClient(uri, tlsContext: trust),
@@ -79,7 +395,15 @@ void main() {
       addTearDown(host.close);
       addTearDown(viewer.close);
       const pass = 'Only-ephemeral-smoke-account';
-      expect((await host.instance())['registration_mode'], 'open');
+      final instance = await host.instance();
+      expect(instance['registration_mode'], 'open');
+      expect(instance['registration_email_verification'] ?? false, isFalse);
+      await expectLater(
+        host.issueRegistrationEmailCode('host@example.test'),
+        throwsA(
+          isA<ProtocolException>().having((e) => e.code, 'code', 'FORBIDDEN'),
+        ),
+      );
       for (final (client, email) in [
         (host, 'host@example.test'),
         (viewer, 'viewer@example.test'),

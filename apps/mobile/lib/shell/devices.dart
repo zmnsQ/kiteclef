@@ -167,9 +167,10 @@ class _DevicesState extends State<DevicesPage> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                fontSize: 23,
+                                fontSize: 22,
                                 fontWeight: FontWeight.bold,
-                                color: Colors.white,
+                                letterSpacing: -.4,
+                                color: ink,
                               ),
                             ),
                           ],
@@ -404,7 +405,7 @@ class _AssistanceState extends State<AssistancePage> {
         if (err.isNotEmpty)
           Padding(
             padding: const EdgeInsets.all(12),
-            child: Text(err, style: const TextStyle(color: Color(0xffa5352c))),
+            child: Text(err, style: const TextStyle(color: accentInk)),
           ),
       ],
     );

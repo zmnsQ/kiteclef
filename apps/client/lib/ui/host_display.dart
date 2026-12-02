@@ -4,11 +4,12 @@ import 'package:material_ui/material_ui.dart';
 import '../rpc/node_rpc_client.dart';
 import '../state/desk_controller.dart';
 import 'design.dart';
+import 'display_modes.dart';
 
 Future<void> showHostDisplays(BuildContext context, DeskController d) =>
     showDialog<void>(context: context, builder: (_) => HostDisplays(d));
 
-const _sizes = [(1920, 1080), (2560, 1440), (3840, 2160)];
+const _sizes = streamSizes;
 const _ratePresets = [
   8000000,
   18000000,
@@ -34,12 +35,10 @@ class _HostDisplaysState extends State<HostDisplays> {
   Obj? virtual, probe;
   String? error;
   bool busy = false, virtualTab = false;
-  int resolution = 0,
-      fps = 60,
-      bitrate = 18000000,
-      virtualResolution = 0,
-      refresh = 60;
+  DisplayMode? customVirtualMode;
+  int resolution = 0, fps = 60, bitrate = 18000000;
   String codec = 'h264';
+  bool temporary = true;
   Obj? confirmedCapture;
   bool get live =>
       d.isSessionHost && d.authenticated && d.ready && d.sid == session;
@@ -61,7 +60,7 @@ class _HostDisplaysState extends State<HostDisplays> {
       (size) => size.$1 == profile['width'] && size.$2 == profile['height'],
     );
     if (index >= 0) resolution = index;
-    if (profile['fps'] == 30 || profile['fps'] == 60) fps = profile['fps'];
+    if (streamRates.contains(profile['fps'])) fps = profile['fps'];
     if (profile['bitrate'] case final int bits when bits > 0) bitrate = bits;
   }
 
@@ -94,7 +93,9 @@ class _HostDisplaysState extends State<HostDisplays> {
 
   Future<void> _load() async {
     if (virtualTab) {
-      virtual = await d.call('virtual_display.list');
+      virtual = live && d.remoteVirtualDisplay
+          ? await d.active('virtual_display.list')
+          : await d.call('virtual_display.list');
     } else {
       final data = await d.call('displays.list');
       outputs = List<Obj>.from(data['displays'] as List);
@@ -108,16 +109,29 @@ class _HostDisplaysState extends State<HostDisplays> {
   }
 
   String _mode((int, int) s) => '${s.$1} × ${s.$2}';
-  Future<void> _virtualChange(bool add) async {
-    if (!live || d.mask || virtual?['configurable'] != true) return;
-    final size = _sizes[virtualResolution];
+  Future<void> _virtualChange(bool add, DisplayMode mode) async {
+    if (!live || !d.signedIn || d.mask || virtual?['configurable'] != true) {
+      return;
+    }
+    final size = (mode.width, mode.height);
+    final lease = virtual?['leased_display_id'];
+    final canLease =
+        virtual?.containsKey('supported_modes') == true &&
+        d.remoteVirtualDisplay;
+    final leased = canLease && temporary;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text(add ? '创建虚拟显示器？' : '移除最后一台虚拟显示器？'),
+        title: Text(
+          add
+              ? '创建虚拟显示器？'
+              : lease is String
+              ? '移除本场临时显示器？'
+              : '移除最后一台虚拟显示器？',
+        ),
         content: Text(
           add
-              ? 'MIT VDD 将重新加载配置。新显示模式为 ${_mode(size)}，$refresh Hz。'
+              ? 'MIT VDD 将重新加载配置。新显示模式为 ${_mode(size)}，${mode.fps} Hz。${leased ? "断线后将自动移除。" : "此显示器会保留至手动移除。"}'
               : 'MIT VDD 将减少一台虚拟显示器。重新加载期间显示拓扑可能短暂变化。',
         ),
         actions: [
@@ -132,13 +146,22 @@ class _HostDisplaysState extends State<HostDisplays> {
         ],
       ),
     );
-    if (confirmed != true || !mounted || !live) return;
+    if (confirmed != true || !mounted || !live || d.mask) return;
     await _run(() async {
       final result = await d.active(
         add ? 'virtual_display.create' : 'virtual_display.remove',
-        {'width': size.$1, 'height': size.$2, 'fps': refresh},
+        {
+          if (add) ...{
+            'width': size.$1,
+            'height': size.$2,
+            'fps': mode.fps,
+            'auto_remove_on_disconnect': leased,
+            'select': false,
+          },
+          if (!add && lease is String) 'display_id': lease,
+        },
       );
-      if (mounted) {
+      if (mounted && live) {
         d.alert(
           result['state'] == 'reload_requested'
               ? '配置已提交，可刷新查看驱动枚举结果'
@@ -180,6 +203,43 @@ class _HostDisplaysState extends State<HostDisplays> {
     }
   }
 
+  List<int> _availableRates((int, int) size) {
+    final caps = d.profileFormats;
+    final announced = caps == null
+        ? null
+        : displayModes(
+            caps
+                .where((f) => f['codec'] == null || f['codec'] == codec)
+                .toList(),
+            streaming: true,
+          );
+    final local = probe == null
+        ? null
+        : displayModes(
+            formats
+                .where((f) => f['hardware'] == true && f['codec'] == codec)
+                .toList(),
+            streaming: true,
+          );
+    return [
+      for (final hz in streamRates)
+        if (isStreamMode((width: size.$1, height: size.$2, fps: hz)) &&
+            (announced == null ||
+                announced.contains((
+                  width: size.$1,
+                  height: size.$2,
+                  fps: hz,
+                ))) &&
+            (local == null ||
+                local.contains((width: size.$1, height: size.$2, fps: hz))) &&
+            (hz <= 60 ||
+                announced != null ||
+                local != null ||
+                d.capture['profile']?['fps'] == hz))
+          hz,
+    ];
+  }
+
   List<Widget> _capture() {
     final current = d.capture['display_id'];
     final target = outputs.where((o) => o['display_id'] == current).firstOrNull;
@@ -188,6 +248,7 @@ class _HostDisplaysState extends State<HostDisplays> {
         target == null ||
         ((target['width'] as num) >= s.$1 && (target['height'] as num) >= s.$2);
     final caps = formats.toList();
+    final availableRates = _availableRates(s);
     final supported =
         probe == null ||
         caps.any(
@@ -260,6 +321,10 @@ class _HostDisplaysState extends State<HostDisplays> {
                   ? null
                   : (i) => setState(() {
                       resolution = i;
+                      final rates = _availableRates(_sizes[i]);
+                      if (!rates.contains(fps)) {
+                        fps = rates.contains(60) ? 60 : rates.firstOrNull ?? 60;
+                      }
                       bitrate = [18000000, 28000000, 45000000][i];
                     }),
             ),
@@ -268,11 +333,11 @@ class _HostDisplaysState extends State<HostDisplays> {
           Expanded(
             child: DropdownButtonFormField<int>(
               key: const Key('profile-fps'),
-              initialValue: fps,
+              initialValue: availableRates.contains(fps) ? fps : null,
               isExpanded: true,
               decoration: const InputDecoration(labelText: '帧率'),
               items: [
-                for (final hz in [30, 60])
+                for (final hz in availableRates)
                   DropdownMenuItem(value: hz, child: Text('$hz FPS')),
               ],
               onChanged: busy ? null : (v) => setState(() => fps = v!),
@@ -318,7 +383,13 @@ class _HostDisplaysState extends State<HostDisplays> {
           ),
           FilledButton(
             key: const Key('apply-profile'),
-            onPressed: streaming && !d.mask && !busy && fits && supported
+            onPressed:
+                streaming &&
+                    !d.mask &&
+                    !busy &&
+                    fits &&
+                    supported &&
+                    availableRates.contains(fps)
                 ? () => _run(
                     () => d.setCapture('media.profile.set', {
                       'width': s.$1,
@@ -339,6 +410,8 @@ class _HostDisplaysState extends State<HostDisplays> {
           '该档位硬件编码器：${encoders.isEmpty ? '未检测到' : encoders.join('、')}',
           style: mono,
         ),
+      if (availableRates.isEmpty)
+        const Text('当前屏幕和编码器未确认此分辨率的可用帧率。', style: TextStyle(color: muted)),
       if (!streaming)
         const Text('使用本机屏幕源并建立会话后可切屏、应用画质。', style: TextStyle(color: muted)),
       if (!fits) const Text('此档位超出当前显示器的像素尺寸。', style: TextStyle(color: amber)),
@@ -349,9 +422,25 @@ class _HostDisplaysState extends State<HostDisplays> {
   List<Widget> _virtual() {
     final v = virtual;
     if (v == null) return [];
-    final configurable = v['configurable'] == true;
+    final configurable = v['configurable'] == true && d.signedIn;
     final displays = (v['displays'] as List? ?? []).whereType<Obj>().toList();
     final windows = v['provider'] == 'MIT Virtual Display Driver';
+    final advertised = displayModes(v['supported_modes']);
+    final modes = v.containsKey('supported_modes')
+        ? advertised
+        : [
+            for (final size in _sizes)
+              for (final f in [60, 120, 144])
+                (width: size.$1, height: size.$2, fps: f),
+          ];
+    final dims = modes.map((m) => (m.width, m.height)).toSet().toList();
+    final chosen = modes.contains(customVirtualMode)
+        ? customVirtualMode
+        : modes.where((m) => m.width == 1920 && m.fps == 60).firstOrNull ??
+              modes.firstOrNull;
+    final rates = modes.where(
+      (m) => m.width == chosen?.width && m.height == chosen?.height,
+    );
     return [
       Text(
         windows ? 'Windows · MIT Virtual Display Driver' : '系统显示设备',
@@ -361,6 +450,26 @@ class _HostDisplaysState extends State<HostDisplays> {
       if (windows)
         Text(
           '驱动${v['installed'] == true ? '已检测到' : '未检测到'} · 已配置 ${v['count'] ?? '—'} 台',
+        ),
+      if (windows && v['recovery_pending'] == true)
+        const Text('上次的显示配置正在等待恢复，请先刷新状态。', style: TextStyle(color: amber)),
+      if (windows && v['installed'] != true)
+        const Text('在本机使用管理员账户安装官方已签名的 Virtual Display Driver，然后刷新检测。'),
+      if (windows && live && d.signedIn && d.remoteVirtualDisplay)
+        SwitchListTile(
+          key: const Key('allow-remote-vdd'),
+          contentPadding: EdgeInsets.zero,
+          title: const Text('允许对方管理本场虚拟屏'),
+          subtitle: const Text('本场新创建的临时屏幕会在断开时移除。'),
+          value: d.virtualDisplayAuthorized,
+          onChanged:
+              busy ||
+                  !configurable ||
+                  (!d.virtualDisplayAuthorized && !d.scopes.contains('input'))
+              ? null
+              : (enabled) => _run(() async {
+                  await d.active('virtual_display.allow', {'enabled': enabled});
+                }),
         ),
       if (!windows)
         const Text(
@@ -375,6 +484,20 @@ class _HostDisplaysState extends State<HostDisplays> {
           subtitle: Text(
             '${o['width']} × ${o['height']} · ${o['refresh_hz'] ?? '—'} Hz',
           ),
+          trailing: d.capture['display_id'] == o['display_id']
+              ? const ChipLabel('采集中')
+              : streaming && o['display_id'] is String
+              ? TextButton(
+                  onPressed: busy || d.mask
+                      ? null
+                      : () => _run(
+                          () => d.setCapture('display.select', {
+                            'display_id': o['display_id'],
+                          }),
+                        ),
+                  child: const Text('采集此屏'),
+                )
+              : null,
         ),
       if (v['guide'] is String)
         TextButton.icon(
@@ -386,26 +509,65 @@ class _HostDisplaysState extends State<HostDisplays> {
           },
         ),
       if (configurable) ...[
+        if (v['supported_modes'] is List && d.remoteVirtualDisplay)
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('断线后自动移除'),
+            subtitle: const Text('关闭后创建持久虚拟显示器'),
+            value: temporary,
+            onChanged: busy
+                ? null
+                : (value) => setState(() => temporary = value),
+          ),
         const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
-              child: _sizeSelector(
-                'virtual-size',
-                virtualResolution,
-                busy ? null : (i) => setState(() => virtualResolution = i),
+              child: DropdownButtonFormField<(int, int)>(
+                key: const Key('virtual-size'),
+                initialValue: chosen == null
+                    ? null
+                    : (chosen.width, chosen.height),
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: '分辨率'),
+                items: [
+                  for (final size in dims)
+                    DropdownMenuItem(value: size, child: Text(_mode(size))),
+                ],
+                onChanged: busy
+                    ? null
+                    : (s) {
+                        if (s != null) {
+                          setState(
+                            () => customVirtualMode = modes.firstWhere(
+                              (m) => m.width == s.$1 && m.height == s.$2,
+                            ),
+                          );
+                        }
+                      },
               ),
             ),
             const SizedBox(width: 12),
             Expanded(
               child: DropdownButtonFormField<int>(
-                initialValue: refresh,
+                key: const Key('virtual-rate'),
+                initialValue: chosen?.fps,
                 decoration: const InputDecoration(labelText: '刷新率'),
                 items: [
-                  for (final hz in [60, 120, 144])
-                    DropdownMenuItem(value: hz, child: Text('$hz Hz')),
+                  for (final m in rates)
+                    DropdownMenuItem(value: m.fps, child: Text('${m.fps} Hz')),
                 ],
-                onChanged: busy ? null : (v) => setState(() => refresh = v!),
+                onChanged: busy
+                    ? null
+                    : (hz) {
+                        if (hz != null) {
+                          setState(
+                            () => customVirtualMode = rates.firstWhere(
+                              (m) => m.fps == hz,
+                            ),
+                          );
+                        }
+                      },
               ),
             ),
           ],
@@ -417,17 +579,32 @@ class _HostDisplaysState extends State<HostDisplays> {
             FilledButton.icon(
               key: const Key('virtual-create'),
               icon: const Icon(Icons.add),
-              onPressed: busy || !live || d.mask
+              onPressed:
+                  busy ||
+                      !live ||
+                      d.mask ||
+                      chosen == null ||
+                      v['recovery_pending'] == true
                   ? null
-                  : () => _virtualChange(true),
+                  : () => _virtualChange(true, chosen),
               label: const Text('创建虚拟屏'),
             ),
             OutlinedButton(
               key: const Key('virtual-remove'),
-              onPressed: busy || !live || d.mask || (v['count'] ?? 0) < 1
+              onPressed:
+                  busy ||
+                      !live ||
+                      d.mask ||
+                      (v['count'] ?? 0) < 1 ||
+                      v['recovery_pending'] == true
                   ? null
-                  : () => _virtualChange(false),
-              child: const Text('移除最后一台'),
+                  : () => _virtualChange(
+                      false,
+                      chosen ?? (width: 1920, height: 1080, fps: 60),
+                    ),
+              child: Text(
+                v['leased_display_id'] is String ? '移除本场临时屏' : '移除最后一台',
+              ),
             ),
           ],
         ),

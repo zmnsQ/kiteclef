@@ -30,7 +30,23 @@ type device struct {
 type storedDevice struct {
 	device
 	GuestFamily string `json:"guest_family,omitempty"`
+	Client      string `json:"client,omitempty"`
 }
+
+const (
+	nativeClient = "native"
+	webViewer    = "web_viewer"
+)
+
+func (d storedDevice) directoryTarget() bool {
+	if d.Client != "" {
+		return d.Client != webViewer
+	}
+	// Early iOS PWAs registered with this fixed name and no client marker.
+	// A native socket subsequently identifies even a same-named native iPhone.
+	return d.Platform != "ios" || d.Name != "筝序网页端"
+}
+
 type challenge struct {
 	Wire    M
 	Until   int64
@@ -83,13 +99,17 @@ type job struct {
 	Until        int64
 }
 
-func deviceBy(u *unit, id string) (device, bool) {
+func storedDeviceBy(u *unit, id string) (storedDevice, bool) {
 	var row storedDevice
 	ok := u.get("device", id, &row)
 	if ok && row.GuestFamily != "" {
 		var f family
 		ok = u.get("family", row.GuestFamily, &f) && !f.Revoked && f.Until > u.now.Unix() && f.Account == row.Owner
 	}
+	return row, ok
+}
+func deviceBy(u *unit, id string) (device, bool) {
+	row, ok := storedDeviceBy(u, id)
 	return row.device, ok
 }
 func readACL(u *unit, id string) acl {
@@ -153,13 +173,19 @@ func (s *Server) handle(u *unit, o call) result {
 	case "endGuest":
 		return s.endGuest(u, o.auth)
 	case "instance":
-		return good(s.instance(u.now))
+		return good(s.instance(u))
 	case "metricsSummary":
 		return good(s.metrics(u, o.actor))
 	case "listAudit":
 		return good(s.auditPage(u, o.actor, o.cursor, o.limit))
 	case "reportPath":
 		return s.reportPath(u, o)
+	case "verifyLoginCode":
+		return s.verifyLoginCode(u, o)
+	case "logout":
+		return s.logoutAccount(u, o)
+	case "listTrustedDevices", "removeTrustedDevice":
+		return s.manageTrust(u, o)
 	case "refresh":
 		return s.refresh(u, o)
 	case "createChallenge":
@@ -179,15 +205,15 @@ func (s *Server) handle(u *unit, o call) result {
 			if id <= o.cursor {
 				continue
 			}
-			d, ok := deviceBy(u, id)
-			if !ok || !s.visible(u, o.actor, d) {
+			row, ok := storedDeviceBy(u, id)
+			if !ok || !row.directoryTarget() || !s.visible(u, o.actor, row.device) {
 				continue
 			}
 			if len(list) >= o.limit {
 				out["next_cursor"] = list[len(list)-1].ID
 				break
 			}
-			list = append(list, s.view(d))
+			list = append(list, s.view(row.device))
 		}
 		out["devices"] = list
 		return good(out)
@@ -213,7 +239,8 @@ func (s *Server) handle(u *unit, o call) result {
 		expireWake(u, &j)
 		return good(j.Wake)
 	}
-	d, ok := deviceBy(u, o.dev)
+	row, ok := storedDeviceBy(u, o.dev)
+	d := row.device
 	if !ok {
 		return fail("NOT_FOUND")
 	}
@@ -231,8 +258,8 @@ func (s *Server) handle(u *unit, o call) result {
 			return fail("FORBIDDEN")
 		}
 		if !d.Revoked {
-			d.Revoked = true
-			u.put("device", d.ID, d, 0)
+			row.Revoked = true
+			u.put("device", d.ID, row, 0)
 			s.invalidateDeviceCredentials(u, d.ID)
 		}
 		return good(nil)
@@ -349,12 +376,14 @@ func (s *Server) prove(u *unit, o call, purpose string) result {
 	if str(c.Wire, "purpose") != purpose || str(c.Wire, "account_id") != o.actor || str(c.Wire, "device_id") != id {
 		return fail("UNAUTHENTICATED")
 	}
-	d, ok := deviceBy(u, id)
+	row, ok := storedDeviceBy(u, id)
+	d := row.device
 	if purpose == "register" {
 		if ok {
 			return fail("CONFLICT")
 		}
 		d = device{ID: id, Owner: o.actor, Name: str(o.data, "display_name"), Platform: str(o.data, "platform"), Key: str(o.data, "public_key"), Version: 1}
+		row.Client = o.client
 	} else if !ok || d.Owner != o.actor || d.Revoked || d.Version != c.Version {
 		return fail("UNAUTHENTICATED")
 	}
@@ -387,7 +416,8 @@ func (s *Server) prove(u *unit, o call, purpose string) result {
 	if o.auth.GuestDevice != "" {
 		expires = o.auth.Until
 	}
-	u.put("device", id, storedDevice{device: d, GuestFamily: guestFamily}, expires)
+	row.device, row.GuestFamily = d, guestFamily
+	u.put("device", id, row, expires)
 	v := s.view(d)
 	if purpose == "rotate" {
 		v.Presence = "offline"

@@ -2,6 +2,8 @@
 
 Android 与 iOS 共用一个 Flutter 客户端。首次启动即可登录或注册，默认连接 `https://remote.zmns.tech/v1`。使用自建服务时，在登录页「连接设置」修改控制服务地址。在同一账号下点击设备卡上的「远程控制」发起连接。跨账号在「协助」输入对方的 8 位码，接收方确认本次访问。手机分享屏幕还需要系统授权。
 
+注册时，移动端会读取所选服务的设置。启用邮箱验证的服务会显示六位验证码，重发倒计时取自服务响应。邀请制服务在发码与注册时使用同一邀请码。旧服务保留原来的注册流程。
+
 [登录页](docs/login.jpg) · [在线设备页](docs/devices.jpg) · [多标签终端](docs/terminal.jpg) · [关闭终端](docs/terminal-exit.jpg) · [Rust 主机串流实测](docs/stream.jpg)
 
 ## 运行
@@ -61,7 +63,7 @@ flutter build ios --simulator --no-codesign
 flutter build apk --debug
 ```
 
-协议测试会在随机回环端口启动仓库中的 Go 控制面，使用临时 CA、HTTPS/WSS、内存存储与一次性账号，覆盖 23 个 REST 操作、17 类 WSS 消息、8 位协助码，以及 `terminal` 和 `seamless` 的独立授权。独立签名向量取自 protocol/v1/vectors.json。保留仓库相对目录结构，并为工作台的 JavaScript 测试准备 Node 20 或更高版本。Widget 和手势测试覆盖登录、导航、虚拟手柄、FPS 触控、编辑器与云端冲突。文件测试包含错误偏移、篡改内容、拒收、断点、最终确认丢失以及共享目录权限。
+协议测试会在随机回环端口启动仓库中的 Go 控制面，使用临时 CA、HTTPS/WSS、内存存储与一次性账号，使用本地 TLS 测试邮箱验证发码、重发限流、错误码拒绝和成功注册，覆盖 注册与设备等 REST 操作、17 类 WSS 消息、8 位协助码，以及 `terminal` 和 `seamless` 的独立授权。独立签名向量取自 protocol/v1/vectors.json。保留仓库相对目录结构，并为工作台的 JavaScript 测试准备 Node 20 或更高版本。Widget 和手势测试覆盖登录、导航、虚拟手柄、FPS 触控、编辑器与云端冲突。文件测试包含错误偏移、篡改内容、拒收、断点、最终确认丢失以及共享目录权限。
 
 登录和设备页截自 iPhone 17e 模拟器，设备页通过 Go TLS 控制面登录并显示真实在线的 Rust 测试主机。两张终端图来自 iPhone 18 Pro 模拟器：XCTest 操作正式终端页面，打开两个标签并触发退出对话框，输出来自模拟对端的固定 ANSI 日志。`test/terminal/rust_vectors.json` 记录了 Rust `Connection` 使用本地测试 PTY 实际产生的九组请求/响应和一条 ANSI 输出，Flutter 测试验证同一批数据的字段、字节及顺序。
 

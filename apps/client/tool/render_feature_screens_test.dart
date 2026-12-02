@@ -188,7 +188,9 @@ void main() {
         ),
       );
       await pumpFrames();
-      await t.tap(find.text('传输中心').first);
+      await t.tap(find.byKey(const Key('incoming-tools')));
+      await pumpFrames();
+      await t.tap(find.text('打开传输中心'));
       await pumpFrames();
       await t.tap(find.byKey(const Key('open-file-browser')));
       await pumpFrames();
@@ -197,15 +199,25 @@ void main() {
       await shot('03-dual-pane-files');
       await t.tap(find.byTooltip('关闭文件管理'));
       await pumpFrames();
-      await t.tap(find.byKey(const Key('nav-ports')));
+      await t.tap(find.byTooltip('关闭').last);
+      await pumpFrames();
+      await t.tap(find.byKey(ValueKey('sidebar-device-${d.peer}')));
+      await pumpFrames();
+      await t.tap(find.byKey(const Key('device-ports')));
       await pumpFrames();
       expect(find.text('审片预览服务'), findsOneWidget);
       expect(find.text('本地交付预览'), findsOneWidget);
       await shot('04-bidirectional-ports');
-      await t.tap(find.text('外设管理').first);
+      await t.tap(find.byTooltip('关闭').last);
+      await pumpFrames();
+      await t.tap(find.byTooltip('更多设备功能'));
+      await pumpFrames();
+      await t.tap(find.text('外设与 USB/IP'));
       await pumpFrames();
       expect(find.text('USB 手柄 · 样例'), findsOneWidget);
       await shot('05a-peripherals');
+      await t.tap(find.byTooltip('关闭').last);
+      await pumpFrames();
       await t.tap(find.byKey(const Key('incoming-tools')));
       await pumpFrames();
       await t.tap(find.text('麦克风接收设置'));
@@ -219,9 +231,9 @@ void main() {
       d.sessionRole = null;
       d.changed();
       await pumpFrames();
-      await t.tap(find.text('融合桌面').first);
+      await t.tap(find.byKey(const Key('device-seamless')));
       await pumpFrames();
-      expect(find.text('选择设备，请对方共享应用和窗口。'), findsOneWidget);
+      expect(find.text('申请融合桌面'), findsOneWidget);
       await shot('07-seamless-entry');
 
       final events = StreamController<NodeEvent>.broadcast(sync: true);

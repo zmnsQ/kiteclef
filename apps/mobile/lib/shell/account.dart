@@ -57,6 +57,21 @@ const _desktopScopes = [
 const _buildControlUrl = String.fromEnvironment('CONTROL_URL');
 
 class Account extends ChangeNotifier {
+  Account({MobileClient Function(Uri)? clientFactory})
+    : _makeClient = clientFactory ?? ((uri) => MobileClient(uri));
+
+  final MobileClient Function(Uri) _makeClient;
+  MobileClient? _authenticating;
+  Json? loginChallenge;
+  String _pendingEmail = '', _pendingName = '', _pendingServer = '';
+  bool _deviceRegistered = false;
+  Future<void>? _resuming;
+
+  String _key(Uri endpoint, String owner) =>
+      sha256.convert(utf8.encode('$endpoint|$owner')).toString();
+
+  String _trustKey(MobileClient client, String user) =>
+      'mobile.trust.${_key(client.server, user.trim().toLowerCase())}';
   MobileClient? api;
   DeviceIdentity? identity;
   SignalConnection? socket;
@@ -105,6 +120,8 @@ class Account extends ChangeNotifier {
   }
 
   Future<Json?> read(String key) async {
+    // A new login may begin while a previous logout is still writing its vault records.
+    await _stored.catchError((Object _) {});
     final raw = await NativeBridge.readSecret(key);
     return raw == null ? null : jsonDecode(raw) as Json;
   }
@@ -116,13 +133,46 @@ class Account extends ChangeNotifier {
       return;
     }
     server = savedServer.trim();
-    email = cfg['email'];
-    name = cfg['name'];
-    final token = await read('mobile.${cfg['ns']}.tokens');
+    email = cfg['email'] as String? ?? '';
+    name = cfg['name'] as String? ?? '';
+    final ns = cfg['ns'];
+    if (ns is! String || ns.isEmpty) return;
+    final token = await read('mobile.$ns.tokens');
     if (token == null) return;
-    final client = MobileClient(Uri.parse(server));
-    client.restoreTokens(token);
-    await _enter(client);
+    final client = _makeClient(Uri.parse(server));
+    try {
+      client.restoreTokens(token);
+      await _enter(client, restoredNamespace: ns);
+    } catch (_) {
+      client.close();
+      rethrow;
+    }
+  }
+
+  Future<Json> registrationInstance(String endpoint) async {
+    final client = _makeClient(Uri.parse(endpoint.trim()));
+    try {
+      return await client.instance();
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<int> requestRegistrationCode(
+    String endpoint,
+    String email, {
+    String? inviteCode,
+  }) async {
+    final client = _makeClient(Uri.parse(endpoint.trim()));
+    try {
+      final response = await client.issueRegistrationEmailCode(
+        email,
+        inviteCode: inviteCode,
+      );
+      return response['retry_after'] as int;
+    } finally {
+      client.close();
+    }
   }
 
   Future<void> login({
@@ -132,39 +182,176 @@ class Account extends ChangeNotifier {
     required String deviceName,
     bool register = false,
     String? inviteCode,
+    String? emailCode,
   }) async {
     if (deviceName.trim().isEmpty || !user.contains('@') || password.isEmpty) {
       throw const FormatException();
     }
-    final uri = Uri.parse(endpoint.trim()), client = MobileClient(uri);
+    cancelLoginChallenge();
+    final client = _makeClient(Uri.parse(endpoint.trim()));
+    final address = user.trim(), device = deviceName.trim();
+    _authenticating = client;
     try {
       if (register) {
-        await client.registerAccount(
-          user.trim(),
+        final created = await client.registerAccount(
+          address,
           password,
           inviteCode: inviteCode,
+          emailCode: emailCode,
         );
+        if (client != _authenticating) return;
+        if (created['refresh_token'] != null) {
+          await _completeLogin(
+            client,
+            created,
+            endpoint.trim(),
+            address,
+            device,
+          );
+          return;
+        }
       }
-      await client.login(user.trim(), password);
-      server = endpoint.trim();
-      email = user.trim();
-      name = deviceName.trim();
-      await _enter(client);
+      final trust = await read(_trustKey(client, address));
+      final response = await client.login(
+        address,
+        password,
+        trustToken: trust?['trust_token'] as String?,
+        deviceName: device,
+      );
+      if (client != _authenticating) return;
+      if (response['mfa_required'] == true) {
+        _pendingEmail = address;
+        _pendingServer = endpoint.trim();
+        _pendingName = device;
+        loginChallenge = response;
+        notifyListeners();
+        return;
+      }
+      await _completeLogin(client, response, endpoint.trim(), address, device);
     } catch (_) {
+      if (_authenticating == client) _authenticating = null;
       client.close();
       rethrow;
     }
   }
 
-  Future<void> _enter(MobileClient client) async {
-    api = client;
-    _accountNamespace = sha256
-        .convert(utf8.encode('${client.server}|${client.accountId}'))
-        .toString();
-    final ns = namespace,
-        tokenKey = 'mobile.$ns.tokens',
-        pinKey = 'mobile.$ns.pins';
+  void cancelLoginChallenge() {
+    final hadChallenge = loginChallenge != null;
+    _authenticating?.close();
+    _authenticating = null;
+    loginChallenge = null;
+    _pendingEmail = _pendingName = _pendingServer = '';
+    if (hadChallenge) notifyListeners();
+  }
+
+  Future<Json> resendLoginCode() async {
+    final client = _authenticating, challenge = loginChallenge;
+    if (client == null || challenge == null) throw StateError('请重新登录');
+    final result = await client.resendLoginCode(challenge['challenge_id']);
+    if (client == _authenticating && identical(challenge, loginChallenge)) {
+      loginChallenge = {...challenge, ...result};
+      notifyListeners();
+    }
+    return result;
+  }
+
+  Future<void> verifyLoginCode(
+    String digits, {
+    required bool rememberDevice,
+  }) async {
+    final client = _authenticating, challenge = loginChallenge;
+    if (client == null || challenge == null) throw StateError('请重新登录');
+    final result = await client.verifyLogin(
+      challenge['challenge_id'],
+      digits,
+      rememberDevice: rememberDevice,
+      deviceName: _pendingName,
+    );
+    if (client != _authenticating) return;
+    await _completeLogin(
+      client,
+      result,
+      _pendingServer,
+      _pendingEmail,
+      _pendingName,
+    );
+  }
+
+  Future<void> _completeLogin(
+    MobileClient client,
+    Json result,
+    String endpoint,
+    String address,
+    String device,
+  ) async {
+    final trust = result['trust_token'];
+    bool trustSaved = true;
+    if (trust is String && trust.isNotEmpty) {
+      try {
+        await remember(
+          _trustKey(client, address),
+          jsonEncode({'trust_token': trust}),
+        );
+      } catch (_) {
+        // Verification succeeded. An optional trust record must not strand an
+        // already consumed challenge or discard the newly issued session.
+        trustSaved = false;
+      }
+    }
+    if (_authenticating != client) return;
+    _authenticating = null;
+    loginChallenge = null;
+    _pendingEmail = _pendingName = _pendingServer = '';
+    server = endpoint;
+    email = address;
+    name = device;
+    notice = '';
     try {
+      await _enter(client);
+      if (!trustSaved && api == client) {
+        setNotice('已登录；本机未能保存设备信任，下次登录时需要重新验证邮箱');
+      }
+    } catch (_) {
+      setNotice('无法恢复本机登录信息，请重新登录');
+      rethrow;
+    }
+  }
+
+  Future<void> _enter(MobileClient client, {String? restoredNamespace}) async {
+    final ns = restoredNamespace ?? _key(client.server, client.accountId!);
+    final tokenKey = 'mobile.$ns.tokens', pinKey = 'mobile.$ns.pins';
+    api = client;
+    _accountNamespace = ns;
+    _deviceRegistered = false;
+    try {
+      client.onTokensChanged = (t) {
+        if (api != client) return;
+        if (t == null || _key(client.server, client.accountId!) != ns) {
+          unawaited(_endSession(client, expired: true));
+          return;
+        }
+        unawaited(
+          remember(tokenKey, jsonEncode(t)).catchError((Object _) {
+            if (api == client) setNotice('登录凭据保存失败');
+          }),
+        );
+      };
+      if (restoredNamespace == null) {
+        await remember(tokenKey, jsonEncode(client.tokens));
+        await remember(
+          'mobile.last',
+          jsonEncode({
+            'ns': ns,
+            'server': server,
+            'email': email,
+            'name': name,
+          }),
+        );
+      } else if (client.accountId != null &&
+          _key(client.server, client.accountId!) != ns) {
+        await _endSession(client, expired: true);
+        return;
+      }
       final stored = await read(scoped('identity'));
       final device = stored == null
           ? await DeviceIdentity.generate()
@@ -179,45 +366,62 @@ class Account extends ChangeNotifier {
         );
       }
       client.onPinsChanged = () {
+        if (api != client) return;
         unawaited(
           remember(pinKey, jsonEncode(client.trustedPeers)).catchError((
-            Object e,
+            Object _,
           ) {
-            setNotice('设备信任记录保存失败');
+            if (api == client) setNotice('设备信任记录保存失败');
           }),
         );
       };
-      client.onTokensChanged = (t) {
-        if (t == null && identity != null && api == client) {
-          unawaited(_sessionExpired(client));
-        }
-        unawaited(
-          remember(tokenKey, t == null ? null : jsonEncode(t)).catchError((
-            Object e,
-          ) {
-            setNotice('登录凭据保存失败');
-          }),
-        );
-      };
-      await client.ensureDevice(
-        device,
-        name: name,
-        platform: Platform.isAndroid ? 'android' : 'ios',
-      );
-      devices = await client.listDevices();
-      await remember(tokenKey, jsonEncode(client.tokens));
-      await remember(
-        'mobile.last',
-        jsonEncode({'ns': ns, 'server': server, 'email': email, 'name': name}),
-      );
       identity = device;
       await reconnect();
-      notifyListeners();
+      await _stored;
     } catch (_) {
-      identity = null;
-      api = null;
+      if (client == api) {
+        identity = null;
+        api = null;
+        _accountNamespace = null;
+        _retry?.cancel();
+      }
       client.close();
       rethrow;
+    }
+  }
+
+  Future<void> resume() =>
+      _resuming ??= _resume().whenComplete(() => _resuming = null);
+
+  Future<void> _resume() async {
+    final owner = api, connection = socket;
+    if (owner == null || identity == null) return;
+    if (!online || connection == null) {
+      await reconnect();
+    } else {
+      try {
+        await owner.ensureFreshTokens();
+        if (api != owner) return;
+        await refresh();
+        if (socket == connection) {
+          try {
+            await connection.heartbeat();
+          } catch (_) {
+            if (socket == connection) {
+              _lostSignal(connection);
+              unawaited(connection.close().catchError((Object _) {}));
+            }
+          }
+        }
+        if (api == owner && !online) await reconnect();
+      } catch (e) {
+        if (api == owner) setNotice(friendly(e));
+      }
+    }
+    try {
+      await _stored;
+    } catch (_) {
+      if (api == owner) setNotice('登录凭据保存失败');
     }
   }
 
@@ -231,11 +435,25 @@ class Account extends ChangeNotifier {
     connecting = true;
     final owner = api!;
     try {
+      await owner.ensureFreshTokens();
+      if (api != owner) return;
+      if (!_deviceRegistered) {
+        await owner.ensureDevice(
+          identity!,
+          name: name,
+          platform: Platform.isAndroid ? 'android' : 'ios',
+        );
+        if (api != owner) return;
+        _deviceRegistered = true;
+      }
+      await refresh();
+      if (api != owner) return;
       final s = await owner.openSignals(identity!);
       if (api != owner) {
         await s.close();
         return;
       }
+      _retry?.cancel();
       socket = s;
       online = true;
       notice = '';
@@ -243,31 +461,32 @@ class Account extends ChangeNotifier {
         (f) {
           unawaited(_frame(f).catchError((Object e) => setNotice(friendly(e))));
         },
-        onError: (Object e) => setNotice(friendly(e)),
-        onDone: () {
-          if (socket != s) return;
-          _withdraw();
-          online = false;
-          socket = null;
-          session?.fail('信令连接已断开');
-          notifyListeners();
-          _scheduleRetry();
+        onError: (Object e) {
+          if (socket == s) setNotice(friendly(e));
         },
+        onDone: () => _lostSignal(s),
       );
-      await refresh();
     } catch (e) {
-      setNotice(friendly(e));
-      _scheduleRetry();
+      if (api == owner) {
+        setNotice(friendly(e));
+        _scheduleRetry();
+      }
     } finally {
-      connecting = false;
-      notifyListeners();
+      if (api == owner) {
+        connecting = false;
+        notifyListeners();
+      }
     }
   }
 
-  Future<void> _sessionExpired(MobileClient owner) async {
-    if (api != owner) return;
-    await logout();
-    setNotice('登录已过期，请重新登录');
+  void _lostSignal(SignalConnection connection) {
+    if (socket != connection) return;
+    _withdraw();
+    online = false;
+    socket = null;
+    session?.fail('信令连接已断开');
+    notifyListeners();
+    _scheduleRetry();
   }
 
   void _scheduleRetry() {
@@ -286,7 +505,7 @@ class Account extends ChangeNotifier {
         notifyListeners();
       }
     } finally {
-      refreshing = false;
+      if (a == api) refreshing = false;
     }
   }
 
@@ -493,29 +712,62 @@ class Account extends ChangeNotifier {
     _wakeTimer = Timer(const Duration(seconds: 2), poll);
   }
 
-  Future<void> logout() async {
-    if (api == null) return;
-    _withdraw();
-    final tokenKey = scoped('tokens');
+  Future<List<Json>> trustedLoginDevices() => api!.trustedDevices();
+
+  Future<void> revokeTrustedLoginDevice(Json device) async {
+    final owner = api!;
+    final key = _trustKey(owner, email);
+    await owner.removeTrustedDevice(device['id'] as String);
+    if (api == owner && device['current'] == true) await remember(key, null);
+  }
+
+  Future<void> logout({bool forgetDevice = false}) async {
+    final owner = api;
+    if (owner != null) await _endSession(owner, forgetDevice: forgetDevice);
+  }
+
+  Future<void> _endSession(
+    MobileClient owner, {
+    bool expired = false,
+    bool forgetDevice = false,
+  }) async {
+    if (api != owner) return;
+    final tokenKey = scoped('tokens'), trustKey = _trustKey(owner, email);
+    final room = session, subscription = sub, connection = socket;
+    owner.onTokensChanged = null;
+    owner.onPinsChanged = null;
     _retry?.cancel();
     _wakeTimer?.cancel();
-    await session?.finish('已退出账号');
-    session?.removeListener(notifyListeners);
-    session = null;
-    await sub?.cancel();
-    final s = socket;
-    socket = null;
-    await s?.close();
-    api?.close();
-    await remember(tokenKey, null);
-    identity = null;
+    _withdraw();
+    room?.removeListener(notifyListeners);
     api = null;
+    identity = null;
+    session = null;
+    sub = null;
+    socket = null;
     _accountNamespace = null;
+    _deviceRegistered = connecting = refreshing = online = false;
+    _early.clear();
     devices = [];
-    code = null;
-    wake = null;
-    online = false;
-    notice = '';
+    code = wake = null;
+    notice = expired ? '登录已过期，请重新登录' : '';
+    final clearing = Future.wait([
+      remember(tokenKey, null),
+      if (forgetDevice) remember(trustKey, null),
+    ]);
     notifyListeners();
+    try {
+      await Future.wait<void>([
+        clearing.then((_) {}),
+        if (room != null) room.finish('已退出账号'),
+        if (subscription != null) subscription.cancel(),
+        if (connection != null) connection.close(),
+        if (!expired) owner.logout(forgetDevice: forgetDevice),
+      ]);
+    } catch (_) {
+      if (api == null && !expired) setNotice('已退出本机，服务端注销尚未确认');
+    } finally {
+      owner.close();
+    }
   }
 }

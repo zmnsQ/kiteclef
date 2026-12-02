@@ -38,13 +38,16 @@ pub struct Capture {
 }
 impl Capture {
     pub fn automatic(id: Option<&str>) -> Result<Self> {
+        Self::at_rate(id, 60)
+    }
+    pub fn at_rate(id: Option<&str>, fps: u32) -> Result<Self> {
         match std::env::var("RD_WINDOWS_CAPTURE").as_deref() {
-            Ok("wgc") => Self::open(id, true),
-            Ok("dxgi") => Self::open(id, false),
-            _ => Self::open(id, false).or_else(|_| Self::open(id, true)),
+            Ok("wgc") => Self::open(id, true, fps),
+            Ok("dxgi") => Self::open(id, false, fps),
+            _ => Self::open(id, false, fps).or_else(|_| Self::open(id, true, fps)),
         }
     }
-    pub fn open(id: Option<&str>, wgc: bool) -> Result<Self> {
+    fn open(id: Option<&str>, wgc: bool, fps: u32) -> Result<Self> {
         super::input::interactive().context("display capture requires the active desktop")?;
         unsafe {
             let Output {
@@ -87,6 +90,17 @@ impl Capture {
                     item.Size()?,
                 )?;
                 let session = pool.CreateCaptureSession(&item)?;
+                // Older WGC runtimes lack the cadence setting and retain their OS default.
+                if fps > 60 {
+                    let interval = windows::Foundation::TimeSpan {
+                        Duration: 10_000_000 / i64::from(fps),
+                    };
+                    if let Err(error) = session.SetMinUpdateInterval(interval) {
+                        if error.code() != windows::Win32::Foundation::E_NOINTERFACE {
+                            return Err(error.into());
+                        }
+                    }
+                }
                 let (tx, arrived) = std::sync::mpsc::sync_channel(1);
                 let token = pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(
                     move |_, _| {
@@ -125,12 +139,15 @@ impl Capture {
         }
     }
     pub fn frame(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>> {
+        self.frame_with_timeout(Duration::from_millis(8))
+    }
+    pub fn frame_with_timeout(&mut self, timeout: Duration) -> Result<Option<(u32, u32, Vec<u8>)>> {
         unsafe {
             let (texture, acquired, held) = match &mut self.source {
                 Source::Dxgi(d) => {
                     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                     let mut resource = None;
-                    match d.AcquireNextFrame(8, &mut info, &mut resource) {
+                    match d.AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut resource) {
                         Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
                         other => other?,
                     }
@@ -150,7 +167,7 @@ impl Capture {
                     arrived,
                     ..
                 } => {
-                    if arrived.recv_timeout(Duration::from_millis(8)).is_err() {
+                    if arrived.recv_timeout(timeout).is_err() {
                         return Ok(None);
                     }
                     let frame = match pool.TryGetNextFrame() {

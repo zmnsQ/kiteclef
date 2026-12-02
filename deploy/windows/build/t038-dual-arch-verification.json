@@ -1,0 +1,185 @@
+{
+  "kind": "packaging fixture (generated PE and ELF, synthetic Flutter data)",
+  "version": "0.1.0.38",
+  "guest": "Parallels Windows 11 ARM64 10.0.26300.9974",
+  "compiler": "Inno Setup 6.7.4",
+  "compiler_banner": "Non-commercial use only",
+  "windows_sdk": "Microsoft.Windows.SDK.BuildTools 10.0.26100.9457",
+  "archives": {
+    "x64": {
+      "package_sha256": {
+        "Kiteclef-0.1.0.38-x64.zip": "e69e05359d6fe0b450578180483c48da2e0f6f29dfa3c2d6e00e6f771867f1d4",
+        "Kiteclef-0.1.0.38-x64.exe": "9c70c0614f39765fd3b61446733c98632d5bae5af01390e301d0fecbf48aa6b5",
+        "Kiteclef-0.1.0.38-x64.msix": "957e6c771beda893fc01767eec552d7b759fc5702e31f7106502e0cbc22d86ef"
+      },
+      "common_files_compared": 15,
+      "common_payload_sha256": {
+        "Kiteclef.ico": "74db6f87119693d0b95191d9e70a1055ee6d7397f0dbe3c1034cf8f48c4e7ac7",
+        "LICENSE": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
+        "data/app.so": "ac4394254cb5db6a1854e9984ea3ec470e9383bad2bb6c44252f2288e37babce",
+        "data/flutter_assets/AssetManifest.bin": "59d697ea7705e69b6a31cd80bae4b4315ebd35abfd5bcb50044eedd657c62485",
+        "data/icudtl.dat": "a104b8bba23afc7449c54e6f56aff9a21a7fb7eaf20f86f1078a36d7744f910e",
+        "flutter_windows.dll": "b18f81e7b82c9154d4e47fc5f345d4f8a9e061b1597b2ce0f458adfed1820ef2",
+        "msvcp140.dll": "b18f81e7b82c9154d4e47fc5f345d4f8a9e061b1597b2ce0f458adfed1820ef2",
+        "rd-gamepad-win.exe": "32ee321a0a2e2bee53b8ae47f96c733eff188123cbdb15a79d884ebd35e2d67e",
+        "rd-host.exe": "32ee321a0a2e2bee53b8ae47f96c733eff188123cbdb15a79d884ebd35e2d67e",
+        "rd-platform.exe": "32ee321a0a2e2bee53b8ae47f96c733eff188123cbdb15a79d884ebd35e2d67e",
+        "rd-seamless-window.exe": "32ee321a0a2e2bee53b8ae47f96c733eff188123cbdb15a79d884ebd35e2d67e",
+        "rd-viewer.exe": "32ee321a0a2e2bee53b8ae47f96c733eff188123cbdb15a79d884ebd35e2d67e",
+        "remote_desktop.exe": "32ee321a0a2e2bee53b8ae47f96c733eff188123cbdb15a79d884ebd35e2d67e",
+        "vcruntime140.dll": "b18f81e7b82c9154d4e47fc5f345d4f8a9e061b1597b2ce0f458adfed1820ef2",
+        "vcruntime140_1.dll": "b18f81e7b82c9154d4e47fc5f345d4f8a9e061b1597b2ce0f458adfed1820ef2"
+      },
+      "pe_machine": {
+        "flutter_windows.dll": "0x8664",
+        "msvcp140.dll": "0x8664",
+        "rd-gamepad-win.exe": "0x8664",
+        "rd-host.exe": "0x8664",
+        "rd-platform.exe": "0x8664",
+        "rd-seamless-window.exe": "0x8664",
+        "rd-viewer.exe": "0x8664",
+        "remote_desktop.exe": "0x8664",
+        "vcruntime140.dll": "0x8664",
+        "vcruntime140_1.dll": "0x8664"
+      },
+      "dart_fixture_elf_machine": 62,
+      "inno_unpacked_architectures_allowed": "x64compatible",
+      "inno_unpacked_architectures_install_in_64bit_mode": "x64compatible",
+      "inno_mainicon_layers_sha256": {
+        "16": "b6d9b7a707800ef581dde4415cb50110ab600aaf04c7f86ac3e282ada9d140ed",
+        "32": "8880728111eaec139e1bdf47e429edd2eba44848bf93edeeb769afa8174c518c",
+        "48": "a3a169781c51a763e72fb42782ce53af284f7e314107c4dae5617e822bc4f8b2",
+        "256": "cc13166661ad83f2e7f6f20b2d85ec273288b03e2d647bfc8e2f92da2bb45c75"
+      },
+      "msix_identity": {
+        "Name": "Kiteclef",
+        "ProcessorArchitecture": "x64",
+        "Publisher": "CN=Kiteclef",
+        "Version": "0.1.0.38"
+      },
+      "msix_brand": {
+        "Assets/StoreLogo.png": {
+          "pixels": 50,
+          "sha256": "060b2c46ce9f1a7cff5f2caa7738be90dd69dade0d10615dd6061b297e1a1f16"
+        },
+        "Assets/Square44.png": {
+          "pixels": 44,
+          "sha256": "4077bec48191721c3501c734716ed4ddcfff97c044ac7cf665f4033361c6f182"
+        },
+        "Assets/Square150.png": {
+          "pixels": 150,
+          "sha256": "ef193e78a2b9afe10f0049f85879441c160867fcd72feac4e129e5ca7b6f72bb"
+        }
+      },
+      "msix_signed": false,
+      "arch_all_portable_inno_with_microsoft_crt": "passed",
+      "sdk_executable": "bin/10.0.26100.0/x64/makeappx.exe"
+    },
+    "arm64": {
+      "package_sha256": {
+        "Kiteclef-0.1.0.38-arm64.zip": "5f2ad757953f66a3d02375d0667fb79adac968a32ef9802afea92dd2f2532699",
+        "Kiteclef-0.1.0.38-arm64.exe": "6ff3d87db8f2174dee30e2281fd0145af25851af0bf3e9350aed27189ad22a3a",
+        "Kiteclef-0.1.0.38-arm64.msix": "b843b33657b98a892cdde16cffd931e3bd36fe1abb1b0ce4ba699bd5168fe926"
+      },
+      "common_files_compared": 15,
+      "common_payload_sha256": {
+        "Kiteclef.ico": "74db6f87119693d0b95191d9e70a1055ee6d7397f0dbe3c1034cf8f48c4e7ac7",
+        "LICENSE": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
+        "data/app.so": "af12b6ccf79d46aef95d630d564ca93f7d5deb5cc2d81936c9a8e8faf006f9a1",
+        "data/flutter_assets/AssetManifest.bin": "59d697ea7705e69b6a31cd80bae4b4315ebd35abfd5bcb50044eedd657c62485",
+        "data/icudtl.dat": "a104b8bba23afc7449c54e6f56aff9a21a7fb7eaf20f86f1078a36d7744f910e",
+        "flutter_windows.dll": "60b5e992c5a755d29dda100dc845417a522bb9e237809c903db5496358f83942",
+        "msvcp140.dll": "60b5e992c5a755d29dda100dc845417a522bb9e237809c903db5496358f83942",
+        "rd-gamepad-win.exe": "ecc6697aedc558c588db4fcc899717920f8c0a3cb1be618135fe15eb0d838df6",
+        "rd-host.exe": "ecc6697aedc558c588db4fcc899717920f8c0a3cb1be618135fe15eb0d838df6",
+        "rd-platform.exe": "ecc6697aedc558c588db4fcc899717920f8c0a3cb1be618135fe15eb0d838df6",
+        "rd-seamless-window.exe": "ecc6697aedc558c588db4fcc899717920f8c0a3cb1be618135fe15eb0d838df6",
+        "rd-viewer.exe": "ecc6697aedc558c588db4fcc899717920f8c0a3cb1be618135fe15eb0d838df6",
+        "remote_desktop.exe": "ecc6697aedc558c588db4fcc899717920f8c0a3cb1be618135fe15eb0d838df6",
+        "vcruntime140.dll": "60b5e992c5a755d29dda100dc845417a522bb9e237809c903db5496358f83942",
+        "vcruntime140_1.dll": "60b5e992c5a755d29dda100dc845417a522bb9e237809c903db5496358f83942"
+      },
+      "pe_machine": {
+        "flutter_windows.dll": "0xAA64",
+        "msvcp140.dll": "0xAA64",
+        "rd-gamepad-win.exe": "0xAA64",
+        "rd-host.exe": "0xAA64",
+        "rd-platform.exe": "0xAA64",
+        "rd-seamless-window.exe": "0xAA64",
+        "rd-viewer.exe": "0xAA64",
+        "remote_desktop.exe": "0xAA64",
+        "vcruntime140.dll": "0xAA64",
+        "vcruntime140_1.dll": "0xAA64"
+      },
+      "dart_fixture_elf_machine": 183,
+      "inno_unpacked_architectures_allowed": "arm64",
+      "inno_unpacked_architectures_install_in_64bit_mode": "arm64",
+      "inno_mainicon_layers_sha256": {
+        "16": "b6d9b7a707800ef581dde4415cb50110ab600aaf04c7f86ac3e282ada9d140ed",
+        "32": "8880728111eaec139e1bdf47e429edd2eba44848bf93edeeb769afa8174c518c",
+        "48": "a3a169781c51a763e72fb42782ce53af284f7e314107c4dae5617e822bc4f8b2",
+        "256": "cc13166661ad83f2e7f6f20b2d85ec273288b03e2d647bfc8e2f92da2bb45c75"
+      },
+      "msix_identity": {
+        "Name": "Kiteclef",
+        "ProcessorArchitecture": "arm64",
+        "Publisher": "CN=Kiteclef",
+        "Version": "0.1.0.38"
+      },
+      "msix_brand": {
+        "Assets/StoreLogo.png": {
+          "pixels": 50,
+          "sha256": "060b2c46ce9f1a7cff5f2caa7738be90dd69dade0d10615dd6061b297e1a1f16"
+        },
+        "Assets/Square44.png": {
+          "pixels": 44,
+          "sha256": "4077bec48191721c3501c734716ed4ddcfff97c044ac7cf665f4033361c6f182"
+        },
+        "Assets/Square150.png": {
+          "pixels": 150,
+          "sha256": "ef193e78a2b9afe10f0049f85879441c160867fcd72feac4e129e5ca7b6f72bb"
+        }
+      },
+      "msix_signed": false,
+      "arch_all_portable_inno_with_microsoft_crt": "passed",
+      "sdk_executable": "bin/10.0.26100.0/arm64/makeappx.exe"
+    }
+  },
+  "negative_tests": [
+    {
+      "case": "x64 DLL nested in ARM64",
+      "message": "Wrong PE Machine for arm64: expected 0xAA64, got 0x8664: C:\\Temp\\rd-t038\\fixture\\arm64\\data\\flutter_assets\\nested.dll",
+      "partial_outputs": 0
+    },
+    {
+      "case": "All rolls back staged x64 package",
+      "message": "Wrong PE Machine for arm64: expected 0xAA64, got 0x8664: C:\\Temp\\rd-t038\\fixture\\arm64\\data\\flutter_assets\\nested.dll",
+      "partial_outputs": 0
+    },
+    {
+      "case": "ARM64 EXE in x64",
+      "message": "Wrong PE Machine for x64: expected 0x8664, got 0xAA64: C:\\Temp\\rd-t038\\fixture\\x64\\extra.exe",
+      "partial_outputs": 0
+    },
+    {
+      "case": "required seamless helper absent",
+      "message": "Incomplete arm64 bundle: C:\\Temp\\rd-t038\\fixture\\arm64\\rd-seamless-window.exe",
+      "partial_outputs": 0
+    }
+  ],
+  "workflow": {
+    "trigger": "workflow_dispatch",
+    "default_windows_jobs": [
+      "windows-latest / x64",
+      "windows-latest / arm64 (cross)"
+    ],
+    "actionlint": "1.7.9 passed",
+    "hosted_execution": "not dispatched"
+  },
+  "guest_cleanup": {
+    "path": "C:\\Temp\\rd-t038",
+    "absent": true,
+    "verified_at": "2026-12-02T04:59:56.4434483Z"
+  },
+  "status": "passed"
+}

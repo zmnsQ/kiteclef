@@ -6,7 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#B93F30" />
+    <meta name="theme-color" content="#FFFFFF" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <link rel="manifest" href="/manifest.webmanifest" />
@@ -43,7 +43,29 @@
             >邀请码（按服务要求填写）<input
               name="invite"
               autocomplete="off" /></label
-          ><button class="primary" id="submit">登录</button>
+          >
+          <div id="emailVerification" hidden>
+            <label for="emailCode">邮箱验证码</label>
+            <div class="code-row">
+              <input id="emailCode" name="email_code" type="text" inputmode="numeric"
+                autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"
+                placeholder="6 位数字" disabled />
+              <button id="sendEmailCode" type="button">获取验证码</button>
+            </div>
+          </div>
+          <p id="registrationNotice" role="status" aria-live="polite"></p>
+          <button id="retryPolicy" class="link" type="button" hidden>重新读取注册设置</button>
+          <button class="primary" id="submit">登录</button>
+        </form>
+        <form id="mfaForm" class="panel" hidden>
+          <p id="mfaDestination"></p>
+          <label for="loginEmailCode">登录验证码</label>
+          <div class="code-row"><input id="loginEmailCode" name="email_code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="6 位数字" required />
+            <button type="button" id="resendLoginCode">重新发送</button></div>
+          <label class="check-row"><input type="checkbox" name="remember" checked />记住此设备（30 天内免邮箱二次验证）</label>
+          <p id="mfaNotice" role="status"></p>
+          <button class="primary" id="verifyLogin">验证并登录</button>
+          <button class="link" type="button" id="backToPassword">返回密码登录</button>
         </form>
         <button id="switchAuth" class="link">注册新账号</button>
         <details>
@@ -61,9 +83,17 @@
       <section id="home" hidden>
         <div class="heading">
           <h1>我的设备</h1>
-          <button id="refresh">刷新</button>
+          <div class="account-tools"><button id="openAccountSettings" aria-haspopup="dialog">账号设置</button><button id="refresh">刷新</button></div>
         </div>
         <div id="devices"></div>
+        <dialog id="accountSettings" aria-labelledby="settingsTitle">
+          <div class="heading"><h2 id="settingsTitle">账号与设备</h2>
+            <button id="closeAccountSettings" aria-label="关闭账号设置">关闭</button></div>
+          <p id="accountEmail"></p><h2>已信任的登录设备</h2>
+          <div id="trustedDevices" aria-live="polite"></div>
+          <label class="check-row"><input type="checkbox" id="forgetOnLogout" />退出时忘记此设备</label>
+          <button id="drawerLogout">退出账号</button>
+        </dialog>
         <form id="assist" class="panel">
           <h2>远程协助</h2>
           <label

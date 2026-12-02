@@ -95,7 +95,7 @@ void main() {
         throwsA(isA<RpcFailure>()),
       );
       expect(node.pending, hasLength(2));
-      await t.tap(find.byKey(const Key('nav-0')));
+      await t.tap(find.byKey(const Key('sidebar-local-device')));
       await t.pumpAndSettle();
       expect(find.text('协助服务正在重连…'), findsOneWidget);
       expect(

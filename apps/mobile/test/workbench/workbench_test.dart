@@ -140,6 +140,10 @@ void main() {
       ]) {
         expect(find.text(label), findsOneWidget);
       }
+      for (final fps in [60, 90, 120, 144]) {
+        await update(WorkbenchSession(ready: true, fps: fps));
+        expect(find.text('帧率 $fps FPS'), findsOneWidget);
+      }
       await update(const WorkbenchSession(ready: true, path: 'IPv6'));
       expect(find.text('路径 —'), findsOneWidget);
       await update(const WorkbenchSession(ready: true));

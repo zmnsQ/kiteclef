@@ -11,6 +11,7 @@
 
 class IncomingPanel;
 class WinAudio;
+class TrayIcon;
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
@@ -34,6 +35,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<BgraTextures> bgra_textures_;
   std::unique_ptr<WinAudio> win_audio_;
+  std::unique_ptr<TrayIcon> tray_;
   std::unique_ptr<IncomingPanel> incoming_panel_;
 };
 

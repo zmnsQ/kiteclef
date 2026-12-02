@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct Journal {
     version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_count: Option<usize>,
     pub before: Vec<u8>,
     pub proposed: Vec<u8>,
 }
@@ -15,6 +19,8 @@ impl Journal {
     pub fn new(before: Vec<u8>, proposed: Vec<u8>) -> Self {
         Self {
             version: 1,
+            operation: None,
+            original_count: None,
             before,
             proposed,
         }

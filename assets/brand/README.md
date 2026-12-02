@@ -2,6 +2,26 @@
 
 朱砂红风筝的折面指向右上方，牵线在左下回折为谱号。独立标志用于导航栏和品牌露出，暖雾白底的主图标用于启动入口。首轮审图可打开两张原尺寸样张，按 100% 显示查看细节。[浅色底](preview_sheet_light.png) · [深色底](preview_sheet_dark.png)
 
+## 现代扁平通透版（T053）
+
+界面与官网统一改用明亮通透的扁平矢量资产，取代偏暗的 3D 拟物渲染图。源文件位于 [flat](flat/)，由 `apps/web/tools/gen_flat_art.py` 生成，几何与桌面端 `apps/client/lib/ui/flat_art.dart`、移动端 `apps/mobile/lib/shell/flat_art.dart` 的绘制完全一致。
+
+| 用途 | 文件 |
+| --- | --- |
+| 品牌标志（四面风筝 + 谱号牵线） | [mark.svg](flat/mark.svg) |
+| 登录 / 官网主视觉 | [login_hero.svg](flat/login_hero.svg) |
+| 设备封面 | [macOS](flat/cover_macos.svg) · [Windows](flat/cover_windows.svg) · [Linux](flat/cover_linux.svg) · [Android](flat/cover_android.svg) · [默认](flat/cover_default.svg) |
+
+色板：画布 `#F7F8FA`、面板 `#FFFFFF`、描边 `#E4E7EC`、正文 `#0F172A`、次要文字 `#475467`、朱砂主色 `#D63F2A`（白底对比 4.56∶1）。官网静态资源仍以同名 `mark.png`、`login_hero.jpg`、`cover_*.jpg` 发布（控制面暂未声明 SVG MIME），由上述 SVG 栅格化而来：
+
+```sh
+python3 apps/web/tools/gen_flat_art.py assets/brand/flat
+rsvg-convert -w 128 -h 128 assets/brand/flat/mark.svg -o apps/web/public/assets/mark.png
+rsvg-convert -w 1600 -h 1000 assets/brand/flat/login_hero.svg -o /tmp/login_hero.png   # 再转 JPEG q90
+```
+
+以下为上一版（拟物渲染）资产，保留作 App 图标与历史参考。
+
 ## 资产入口
 
 | 用途 | 文件 | 格式 |

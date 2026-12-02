@@ -17,7 +17,7 @@ void call(String id, String method, Map<String, dynamic> params) {
 }
 ```
 
-`RD_INBOX` 指定当前 OS 用户的私有收件目录。Flutter 通过 `RD_IDENTITY_DIR` 指定私有身份目录。双向节点按服务地址与账号保存统一设备 UUID 和 Ed25519 密钥。首次升级优先沿用该账号旧 Host 身份，其次沿用旧 Viewer 身份。全新设备才生成密钥。双向模式省略身份目录时，使用 `RD_INBOX/.node-identity`。旧单角色 CLI 仍沿用各自身份槽，省略身份目录时使用临时身份。App 通过登录请求传入账号密码，Rust 持有设备私钥和会话令牌。私有 CA 可经 `RD_CA_DER` 指定，HTTPS 和 WSS 校验证书链与主机名。
+`RD_INBOX` 指定当前 OS 用户的私有收件目录。Flutter 通过 `RD_IDENTITY_DIR` 指定私有身份目录，缺省为 `RD_INBOX/.node-identity`。双向节点按服务地址与账号保存统一设备 UUID 和 Ed25519 密钥。首次升级优先沿用该账号旧 Host 身份，其次沿用旧 Viewer 身份。单角色 CLI 各用自己的身份槽。在未设置身份目录且旧控制面未签发刷新令牌时，单角色 CLI 继续使用临时身份。私有 CA 可经 `RD_CA_DER` 指定，HTTPS 和 WSS 校验证书链与主机名。
 
 首次登录默认可接收入站。Host 同时核对登录账号、控制面返回的对端账号、设备公钥、签名和邀请。双方同账号且未使用协助码时，双向节点默认接受本机允许的范围。默认范围为 `view,audio,input`，实际授权取来访请求与本机允许范围的交集。请求超出本机自动范围的文件或剪贴板权限时，本次邀请转为人工审批。屏幕和真实输入的系统权限会被动预检，缺失时按待审批邀请交给本机用户。有效协助码请统一走人工批准，包括同账号使用协助码的场次。跨账号请求必须提供控制面签发的一次性 grant。
 
@@ -27,7 +27,15 @@ void call(String id, String method, Map<String, dynamic> params) {
 
 | 方法 | params | result 或通知 |
 | --- | --- | --- |
-| `login` | `server`（含 `/v1` 的 HTTPS URL）、`email`、`password`、可选 `name` | `device_id,public_key,key_version`。节点完成注册或恢复身份，连接 `rd.v1` 并自动发送心跳与刷新令牌。双向模式另返回 `mode:"bidirectional"` 、`incoming_enabled`、`same_account_approval` 和 `auto_scopes` |
+| `account.registration_policy` / `instance.get` | `server` | 公开读取注册策略、`login_email_2fa` 与实例提供的 `latest_release`。旧实例缺省的邮箱验证开关为 false。 |
+| `account.email_code` | `server,email`，可选 `invite_code` | 请求注册邮件，返回 `expires_in,retry_after`（秒）。 |
+| `account.register` / `register` | `server,email,password`，可选 `invite_code,email_code` | 注册成功后返回账号资料。有刷新令牌时节点保存凭据，随后可调用 `auth.restore` 上线。验证码为六位数字字符串，保留前导零。 |
+| `login` | `server`（含 `/v1` 的 HTTPS URL）、`email,password`，可选 `name` 或 `device_name` | 设备身份认证与信令上线后，返回 `mfa_required:false,email,device_id,public_key,key_version` 和原有角色字段。需要邮箱验证码时返回 `mfa_required:true,challenge_id,masked_email,expires_in,retry_after`。 |
+| `login.email_code` | `challenge_id` | 在发起登录的节点进程重发，沿用原挑战 ID，返回 `expires_in,retry_after`（秒）。限流错误携带 `error.data.status:429` 和服务端提供的 `error.data.retry_after`。 |
+| `login.verify` | `challenge_id,email_code,remember_device`，可选 `device_name` | 在同一节点提交六位数字字符串。成功结果与密码直登一致。选中记住设备后，下次登录同一服务器和邮箱时，节点自动附带信任凭据。 |
+| `auth.restore` | 可选 `server,ca` | 缺省尝试最近一次缓存的服务器。成功返回 `restored:true` 和完整登录身份。无缓存、刷新令牌失效或设备已吊销时返回 `{"restored":false}`。网络暂时不可用时返回错误并保留缓存。 |
+| `auth.trusted_devices` / `auth.revoke_trusted_device` | `{}` / `{"id":"…"}` | 当前账号的列表为 `{"devices":[…]}`，条目含 `id,name,created_at,last_used_at,expires_at,current`。以条目 ID 吊销，成功返回 `{}`。 |
+| `logout` | 可选 `forget_device`，默认 false | 显式退出后清除当前刷新令牌；选择忘记设备时也清除该账号的信任凭据。返回 `logged_out:true`。发起远端吊销后，`server_revoked` 表示控制面是否确认。 |
 | `incoming.get` / `incoming.set` | `{}` / 偏好局部更新，可选 `enabled`、`same_account_approval`（`auto` 或 `ask`）、`auto_scopes` | 返回三项完整值。双向节点支持修改 |
 | `pairings.list` | `{}` | `{pairings:[{device_id,public_key}]}`，读取已验证的对端 |
 | `pairings.forget` | `device_id,expected_key` | `{forgotten:true}`，仅删除仍匹配的记录。该设备正在待审或连接时返回 `CONFLICT` |
@@ -39,6 +47,10 @@ void call(String id, String method, Map<String, dynamic> params) {
 | `disconnect` | `sid,generation` | 双端关闭会话、释放输入状态 |
 | `wake` / `wake.status` | `device_id` / `wake_id` | 控制面的 Wake 对象，含 `state,expires_at` |
 | `devices.revoke` | `device_id` | 吊销设备。Go 服务端要求最近五分钟内已重新认证 |
+
+客户端启动时可发出 `auth.restore`，同时保留访客入口。用户在恢复期间选择访客时，访客可直接上线。退出应用时关闭 RPC 管道即可保留下次登录，只有用户显式退出账号才调用 `logout`。运行期间，节点按访问令牌期限提前轮转，并把新刷新令牌原子写回后继续使用。控制面明确拒绝该刷新令牌时，节点清除相应会话缓存。
+
+身份目录中的 `auth-v1` 按角色和服务器隔离。每个服务器记录最近登录会话及按规范化邮箱索引的受信凭据。Unix 新建目录权限为 `0700`，凭据文件为 `0600`，跨进程文件锁保护同一服务器的刷新轮转。密码、访问令牌和待验证挑战只在内存中使用。自签实例可在登录和恢复中传入 `ca`（DER/PEM 文件路径或 PEM 文本），也可通过进程环境配置 `RD_CA_DER`。
 
 配对索引按服务、账号、本机 UUID 和本机公钥隔离。Rust 在双方同意本场会话、Ed25519 签名与 DTLS 三方指纹验证通过、双方交换匹配的 `session.ready` 后写入对端公钥。设备列表和邀请均不会建立配对。已固定的公钥发生冲突时，出站 RPC 返回 `IDENTITY_MISMATCH`，入站邀请被拒绝并通知 `pairing.mismatch {device_id,sid}`。用户明确忘记旧配对后，下一次完整握手成功才会登记新公钥。旧单角色程序继续支持已有 JSON-RPC 调用。
 
@@ -113,7 +125,7 @@ RD_INBOX="$TMPDIR/rd-received" RD_SCREEN_HELPER=/tmp/rd-screen-helper target/deb
 
 可经 `RD_STUN_URL` 配置直连候选发现；`RD_FORCE_TURN=1` 让两端各自以本次已批准会话向控制面申请短期 TURN 凭据并强制 relay-only。`RD_LOOPBACK_ICE=1` 用于单机测试。M3 提供直连和强制中转对照，自动 ICE restart 与跨路径无缝切换尚未接入节点运行循环。
 
-同 LAN 的 WOL 代理在启动前通过 `RD_WOL_MAP` 指定本地 JSON 文件。例如 `{"<已登记目标设备 UUID>":{"mac":[2,0,0,0,0,1],"destination":"192.0.2.255:9"}}`。心跳上报设备 ID，代理仅向本地配置中的 MAC 和目的地址发送魔术包。Go 控制面负责账号和代理资格判断。联调入口和已验证范围见 [M3 验收](../../tests/interop/README.md)。
+同 LAN 的 WOL 代理在启动前通过 `RD_WOL_MAP` 指定本地 JSON 文件。例如 `{"<已登记目标设备 UUID>":{"mac":[2,0,0,0,0,1],"destination":"192.168.1.255:9"}}`。心跳上报设备 ID，代理仅向本地配置中的 MAC 和目的地址发送魔术包。Go 控制面负责账号和代理资格判断。联调入口和已验证范围见 [M3 验收](../../tests/interop/README.md)。
 
 
 ## 被控端显示、编码与输入
@@ -156,8 +168,18 @@ macOS 原生 helper 可用 `--permissions` 检查屏幕录制与辅助功能权�
 
 `network.diagnose {}` 返回控制面实际请求耗时、已发布 UDP STUN 节点的 Binding 往返耗时及控制面测得的 TURN 区域健康状态。实际 P2P/RELAY 路径由已建立会话的 ICE 候选对决定。Viewer 在建立或改变路径后上报分类，遥测失败不影响串流。`RD_RELAY_REGION` 可以设置首选中转区域。`RD_STUN_URL` 可覆盖实例发现的 STUN 地址。
 
-真实屏幕 Host 可在加密的 `session.ready` 内公告 `profile_requests`。Viewer 本地 `media.profile.request {sid,generation,preset}` 向获准观看的会话请求 smooth/hd/qhd/uhd；Host 依已签订的视频格式和本机显示上限切换，结果事件 `media.profile.result {sid,generation,preset,applied}` 反映是否实际应用。显示拓扑与隐私控制沿用被控端本机审批。
+Viewer 从本机 `session.ready` 和后续 `session.display_capabilities` 读取 `remote_profiles`、`extended_profiles`、`profile_formats`。后者列出当前显示器尺寸、刷新率和本场编码格式允许请求的组合。硬件编码器在切换时逐档预检。新版节点在双方签名的 SDP 中确认 `a=x-kiteclef-display-catalog:1` 及对应的高等级 RTP 格式。原版邀请仍最多携带 16 个条目，旧 Viewer 和 Host 继续使用原有动态载荷类型与具名预设。
 
+| 本机 API | 参数与成功条件 |
+| --- | --- |
+| Viewer `media.profile.request` | 附当前 `sid`、`generation:1`，传 `{preset:"uhd144"}` 或 `{width:3840,height:2160,fps:144,codec:"h264",bitrate:108000000}`。新 Viewer 向旧 Host 发送 smooth、hd、qhd 或 uhd。Host 本机使用 `media.profile.set`。同一媒体轨道只能请求已协商的 codec。 |
+| `media.profile.result` | `applied:true` 表示 Host 已取得新配置的首个编码访问单元，`profile` 为实际设置。失败时返回 `applied:false` 和 `reason`。HUD 的 `fps` 来自实际帧样本。 |
+| Windows `virtual_display.list` | `target:"host"` 和本场身份查询被控机。`provider`、`driver_installed`、`supported_modes`、`displays`、`installation` 说明驱动状态与可选物理模式。本场返回 `leased_display_id`。本机设备目录可通过 `target:"local"` 查询。 |
+| Host `virtual_display.allow` | 本机显式设置 `{sid,generation:1,enabled:true}`，并要求本场有有效 input 权限。Viewer 收到 `remote_virtual_display` 和 `virtual_display_authorized` 后可创建临时屏。撤回授权或输入权限会释放 Viewer 创建的租赁。 |
+| Viewer `virtual_display.create` | 传 `{sid,generation:1,target:"host",width:1920,height:1200,fps:144,auto_remove_on_disconnect:true,select:true}`。成功结果包含 `display_id`、实际显示器 `mode` 和 `selected`；已选中时 `profile` 给出实际编码尺寸。节点选择可装入物理屏的最大已协商编码框，等比缩放。Viewer 取本机物理像素宽高比并从 `supported_modes` 选择。 |
+| `virtual_display.remove` | Viewer 带本场 `display_id`，恢复先前采集源并释放该显示器。断线、Host 退出也会释放租赁。仅本机 Windows Host 可用 `auto_remove_on_disconnect:false` 显式配置持久屏，支持在连接前准备无头主机。 |
+
+1080p、1440p 支持 30、60、90、120、144、240；4K 支持前五档。具名预设以 fhd、qhd、uhd 加帧率构成，原有 fhd、hd、qhd、uhd 指向 60。4K90/120/144 默认目标为 67.5/90/108 Mbps，可显式指定至 120 Mbps。高刷会话在同一路径的实测 RTT 持续升高时降低码率，恢复稳定后逐步回升至最近一次手工设定的上限。
 
 ### 本场受控权限
 

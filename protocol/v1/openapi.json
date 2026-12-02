@@ -35,6 +35,26 @@
                 }
               }
             }
+          },
+          "202": {
+            "description": "Password accepted; verify the emailed code to obtain tokens.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginChallenge"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Cooldown in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginCodeRateLimit"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -77,7 +97,7 @@
           }
         },
         "requestBody": {
-          "required": true,
+          "required": false,
           "content": {
             "application/json": {
               "schema": {
@@ -85,7 +105,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Supply the refresh_token in JSON or use the kc_refresh HttpOnly cookie. Cookie requests require the exact same Origin and X-Kiteclef-Auth: 1. Refresh rotates the credential; reuse revokes its family."
       }
     },
     "/devices/challenges": {
@@ -186,7 +207,7 @@
       },
       "get": {
         "operationId": "listDevices",
-        "summary": "List visible devices",
+        "summary": "List visible remote-control targets",
         "security": [
           {
             "accountBearer": []
@@ -194,7 +215,7 @@
         ],
         "responses": {
           "200": {
-            "description": "List visible devices",
+            "description": "Host directory. Browser viewer identities are omitted. Use GET /devices/{device_id} to resolve an authorized session peer's signing key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1160,6 +1181,237 @@
           }
         }
       }
+    },
+    "/auth/register/email-code": {
+      "post": {
+        "operationId": "issueRegistrationEmailCode",
+        "summary": "Email a short-lived registration verification code",
+        "security": [],
+        "responses": {
+          "202": {
+            "description": "SMTP accepted the email. Durations are seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationEmailAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See errors.json; error body includes request_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RegistrationEmailRequest"
+              }
+            }
+          }
+        },
+        "description": "Available for enabled open or invite registrations. Invite registrations require a valid invite_code. Existing and new email addresses receive the same response. Up to five failed attempts per code. Rate limits return RATE_LIMITED. Delivery failure returns UNAVAILABLE and permits retry."
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "Revoke a session, optionally forget its trusted device",
+        "security": [],
+        "responses": {
+          "204": {
+            "description": "Revoke a session, optionally forget its trusted device"
+          },
+          "default": {
+            "description": "See errors.json; error body includes request_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LogoutRequest"
+              }
+            }
+          }
+        },
+        "description": "Supply the refresh_token in JSON or use the kc_refresh HttpOnly cookie. Cookie requests require the exact same Origin and X-Kiteclef-Auth: 1. Refresh rotates the credential; reuse revokes its family."
+      }
+    },
+    "/auth/login/email-code": {
+      "post": {
+        "operationId": "resendLoginCode",
+        "summary": "Resend a login verification email",
+        "security": [],
+        "responses": {
+          "202": {
+            "description": "Resend a login verification email",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistrationEmailAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See errors.json; error body includes request_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Cooldown in seconds",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginCodeRateLimit"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginCodeRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/login/verify": {
+      "post": {
+        "operationId": "verifyLoginCode",
+        "summary": "Complete login with an email code",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Complete login with an email code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tokens"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See errors.json; error body includes request_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginCodeVerify"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/trusted-devices": {
+      "get": {
+        "operationId": "listTrustedDevices",
+        "summary": "List trusted sign-in devices",
+        "security": [
+          {
+            "accountBearer": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "List trusted sign-in devices",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrustedLoginDevices"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "See errors.json; error body includes request_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/trusted-devices/{id}": {
+      "delete": {
+        "operationId": "removeTrustedDevice",
+        "summary": "Forget a trusted sign-in device",
+        "security": [
+          {
+            "accountBearer": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Forget a trusted sign-in device"
+          },
+          "default": {
+            "description": "See errors.json; error body includes request_id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -1274,6 +1526,15 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 256
+          },
+          "trust_token": {
+            "type": "string",
+            "maxLength": 4096
+          },
+          "device_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 96
           }
         },
         "required": [
@@ -1302,6 +1563,41 @@
           "account_id": {
             "type": "string",
             "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "refresh_expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "user": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "email": {
+                "type": "string",
+                "format": "email",
+                "maxLength": 254
+              }
+            },
+            "required": [
+              "id",
+              "email"
+            ]
+          },
+          "trust_token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
           }
         },
         "required": [
@@ -1318,12 +1614,10 @@
         "properties": {
           "refresh_token": {
             "type": "string",
-            "pattern": "^[A-Za-z0-9_-]{43}$"
+            "maxLength": 4096
           }
         },
-        "required": [
-          "refresh_token"
-        ]
+        "required": []
       },
       "ChallengeRequest": {
         "type": "object",
@@ -2054,6 +2348,13 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128
+          },
+          "email_code": {
+            "type": "string",
+            "pattern": "^[0-9]{6}$",
+            "minLength": 6,
+            "maxLength": 6,
+            "description": "Required when the instance enables registration email verification. Incorrect, missing, exhausted and expired codes share FORBIDDEN."
           }
         },
         "required": [
@@ -2065,11 +2366,65 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "access_token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "refresh_token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "expires_in": {
+            "const": 900
+          },
+          "token_type": {
+            "const": "Bearer"
+          },
           "account_id": {
-            "$ref": "#/components/schemas/Uuid"
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "refresh_expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "user": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+              },
+              "email": {
+                "type": "string",
+                "format": "email",
+                "maxLength": 254
+              }
+            },
+            "required": [
+              "id",
+              "email"
+            ]
+          },
+          "trust_token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
           }
         },
         "required": [
+          "access_token",
+          "refresh_token",
+          "expires_in",
+          "token_type",
           "account_id"
         ]
       },
@@ -2166,6 +2521,16 @@
               "$ref": "#/components/schemas/RelayRegion"
             },
             "maxItems": 64
+          },
+          "registration_email_verification": {
+            "type": "boolean",
+            "description": "When true, registering an account requires a code sent to the same email address."
+          },
+          "login_email_2fa": {
+            "type": "boolean"
+          },
+          "latest_release": {
+            "$ref": "#/components/schemas/LatestRelease"
           }
         },
         "required": [
@@ -2365,6 +2730,285 @@
           "token_type",
           "account_id",
           "device_id"
+        ]
+      },
+      "RegistrationEmailRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 254
+          },
+          "invite_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "email"
+        ]
+      },
+      "RegistrationEmailAccepted": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "const": 600
+          },
+          "retry_after": {
+            "type": "integer",
+            "const": 60
+          }
+        },
+        "required": [
+          "expires_in",
+          "retry_after"
+        ]
+      },
+      "LogoutRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "refresh_token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "trust_token": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "forget_device": {
+            "type": "boolean"
+          }
+        },
+        "required": []
+      },
+      "LoginCodeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "challenge_id"
+        ]
+      },
+      "LoginCodeVerify": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "challenge_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "email_code": {
+            "type": "string",
+            "pattern": "^[0-9]{6}$",
+            "minLength": 6,
+            "maxLength": 6
+          },
+          "remember_device": {
+            "type": "boolean"
+          },
+          "device_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 96
+          }
+        },
+        "required": [
+          "challenge_id",
+          "email_code"
+        ]
+      },
+      "LoginChallenge": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "expires_in": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600
+          },
+          "retry_after": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60
+          },
+          "mfa_required": {
+            "const": true
+          },
+          "challenge_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "masked_email": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254
+          }
+        },
+        "required": [
+          "expires_in",
+          "retry_after",
+          "mfa_required",
+          "challenge_id",
+          "masked_email"
+        ]
+      },
+      "TrustedLoginDevices": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "devices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 96
+                },
+                "created_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "last_used_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "expires_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "current": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "created_at",
+                "last_used_at",
+                "expires_at",
+                "current"
+              ]
+            }
+          }
+        },
+        "required": [
+          "devices"
+        ]
+      },
+      "LatestRelease": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "tag": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "release_url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://",
+            "maxLength": 2048
+          },
+          "notes": {
+            "type": "string",
+            "maxLength": 16384
+          },
+          "downloads": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "macos_arm64": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https://",
+                "maxLength": 2048
+              },
+              "windows_x64": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https://",
+                "maxLength": 2048
+              },
+              "windows_arm64": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https://",
+                "maxLength": 2048
+              },
+              "android_arm64": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https://",
+                "maxLength": 2048
+              },
+              "android_universal": {
+                "type": "string",
+                "format": "uri",
+                "pattern": "^https://",
+                "maxLength": 2048
+              }
+            },
+            "required": [
+              "macos_arm64",
+              "windows_x64",
+              "windows_arm64",
+              "android_arm64",
+              "android_universal"
+            ]
+          }
+        },
+        "required": [
+          "version",
+          "tag",
+          "release_url",
+          "notes",
+          "downloads"
+        ]
+      },
+      "LoginCodeRateLimit": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "const": "RATE_LIMITED"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "retry_after": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "code",
+          "request_id",
+          "retry_after"
         ]
       }
     }

@@ -497,7 +497,7 @@ class _WorkbenchState extends State<StreamWorkbench>
                     ),
                 ]),
                 _OptionRow('帧率', [
-                  for (final rate in [30, 60, 120, 144])
+                  for (final rate in [30, 60, 90, 120, 144])
                     ChoiceChip(
                       label: Text('$rate'),
                       selected: s.targetFps == rate,
