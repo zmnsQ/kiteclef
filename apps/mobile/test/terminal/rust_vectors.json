@@ -1,0 +1,237 @@
+[
+  {
+    "request": {
+      "cols": 80,
+      "cwd": "/",
+      "id": 1,
+      "op": "term.open",
+      "rows": 24,
+      "title": "Build",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 1,
+      "op": "term.info",
+      "term": {
+        "attached": false,
+        "cols": 80,
+        "cwd": "/",
+        "first_seq": 0,
+        "next_seq": 0,
+        "number": 1,
+        "rows": 24,
+        "shell": "fixture-pty",
+        "state": {
+          "state": "running"
+        },
+        "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+        "title": "Build",
+        "uptime_ms": 0
+      },
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "id": 2,
+      "op": "term.attach",
+      "since_seq": 0,
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 2,
+      "op": "term.info",
+      "term": {
+        "attached": true,
+        "cols": 80,
+        "cwd": "/",
+        "first_seq": 0,
+        "next_seq": 0,
+        "number": 1,
+        "rows": 24,
+        "shell": "fixture-pty",
+        "state": {
+          "state": "running"
+        },
+        "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+        "title": "Build",
+        "uptime_ms": 0
+      },
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "event": {
+      "data": "G1szMm1LaXRlY2xlZhtbMG0NDQo=",
+      "op": "term.data",
+      "seq": 0,
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "truncated": false,
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "id": 3,
+      "op": "term.rename",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "title": "Build logs",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 3,
+      "op": "term.info",
+      "term": {
+        "attached": true,
+        "cols": 80,
+        "cwd": "/",
+        "first_seq": 0,
+        "next_seq": 20,
+        "number": 1,
+        "rows": 24,
+        "shell": "fixture-pty",
+        "state": {
+          "state": "running"
+        },
+        "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+        "title": "Build logs",
+        "uptime_ms": 2
+      },
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "cols": 72,
+      "id": 4,
+      "op": "term.resize",
+      "rows": 30,
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 4,
+      "op": "term.info",
+      "term": {
+        "attached": true,
+        "cols": 72,
+        "cwd": "/",
+        "first_seq": 0,
+        "next_seq": 20,
+        "number": 1,
+        "rows": 30,
+        "shell": "fixture-pty",
+        "state": {
+          "state": "running"
+        },
+        "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+        "title": "Build logs",
+        "uptime_ms": 2
+      },
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "data": "eA==",
+      "id": 5,
+      "op": "term.data",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 5,
+      "op": "term.ack",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "id": 6,
+      "op": "term.detach",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 6,
+      "op": "term.ack",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "id": 7,
+      "op": "term.list",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 7,
+      "op": "term.list",
+      "tabs": [
+        {
+          "attached": false,
+          "cols": 72,
+          "cwd": "/",
+          "first_seq": 0,
+          "next_seq": 21,
+          "number": 1,
+          "rows": 30,
+          "shell": "fixture-pty",
+          "state": {
+            "state": "running"
+          },
+          "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+          "title": "Build logs",
+          "uptime_ms": 2
+        }
+      ],
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "id": 8,
+      "op": "term.status",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 8,
+      "op": "term.info",
+      "term": {
+        "attached": false,
+        "cols": 72,
+        "cwd": "/",
+        "first_seq": 0,
+        "next_seq": 21,
+        "number": 1,
+        "rows": 30,
+        "shell": "fixture-pty",
+        "state": {
+          "state": "running"
+        },
+        "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+        "title": "Build logs",
+        "uptime_ms": 2
+      },
+      "v": "rd.term.v1"
+    }
+  },
+  {
+    "request": {
+      "id": 9,
+      "op": "term.close",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    },
+    "response": {
+      "id": 9,
+      "op": "term.ack",
+      "term_id": "44cb9010-53ed-416f-8d74-5ef3358df821",
+      "v": "rd.term.v1"
+    }
+  }
+]

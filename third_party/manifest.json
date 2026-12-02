@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "project_license": "AGPL-3.0-only",
+  "notes": "Track all pinned third-party/upstream dependencies, licenses, modifications, and source offers here as components are introduced.",
+  "components": [
+    {
+      "name": "coturn",
+      "role": "STUN/TURN relay infrastructure (fallback only)",
+      "upstream": "https://github.com/coturn/coturn",
+      "license": "BSD-3-Clause",
+      "integration": "deployment container / external service",
+      "status": "planned-p0"
+    },
+    {
+      "name": "Sunshine / Apollo",
+      "role": "Optional high-refresh/HDR/4:4:4 GameStream host backend (bridge.gamestream)",
+      "upstream": "https://github.com/LizardByte/Sunshine",
+      "license": "GPL-3.0-only",
+      "integration": "external paired host process (GPLv3/AGPLv3 Sec.13 compatible)",
+      "status": "planned-p1"
+    },
+    {
+      "name": "moonlight-common-c",
+      "role": "Optional GameStream client core (bridge.gamestream)",
+      "upstream": "https://github.com/moonlight-stream/moonlight-common-c",
+      "license": "GPL-3.0-only",
+      "integration": "native library adapter (GPLv3/AGPLv3 Sec.13 compatible)",
+      "status": "planned-p1"
+    },
+    {
+      "name": "Virtual-Display-Driver",
+      "role": "Windows indirect display driver (replaces unlicensed SudoVDA)",
+      "upstream": "https://github.com/VirtualDrivers/Virtual-Display-Driver",
+      "license": "MIT",
+      "integration": "separately signed driver package",
+      "status": "planned-p1"
+    }
+  ]
+}

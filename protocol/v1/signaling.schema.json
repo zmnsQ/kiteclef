@@ -1,0 +1,1170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "v1 WebSocket text frame",
+  "$defs": {
+    "Format": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 16384
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 16384
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        },
+        "codec": {
+          "type": "string",
+          "enum": [
+            "h264",
+            "hevc",
+            "av1"
+          ]
+        },
+        "chroma": {
+          "type": "string",
+          "enum": [
+            "420",
+            "444"
+          ]
+        },
+        "depth": {
+          "enum": [
+            8,
+            10
+          ]
+        },
+        "hdr": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "width",
+        "height",
+        "fps",
+        "codec",
+        "chroma",
+        "depth",
+        "hdr"
+      ]
+    },
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "Time": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "Key": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+    },
+    "Sig": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{86}$"
+    },
+    "Token": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{43}$"
+    },
+    "Mode": {
+      "type": "string",
+      "enum": [
+        "builtin.rtc",
+        "bridge.gamestream"
+      ]
+    },
+    "Scopes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "view",
+          "audio",
+          "input",
+          "clipboard.read",
+          "clipboard.write",
+          "file.read",
+          "file.write",
+          "terminal",
+          "seamless"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 9,
+      "uniqueItems": true,
+      "contains": {
+        "const": "view"
+      }
+    },
+    "Hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "Error": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "INVALID_MESSAGE",
+            "VERSION_UNSUPPORTED",
+            "UNAUTHENTICATED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "CONFLICT",
+            "STALE_GENERATION",
+            "EXPIRED",
+            "CAPABILITY_UNAVAILABLE",
+            "DEVICE_OFFLINE",
+            "RATE_LIMITED",
+            "RELAY_UNAVAILABLE",
+            "UNAVAILABLE"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400000
+        }
+      },
+      "required": [
+        "code",
+        "request_id"
+      ]
+    },
+    "Heartbeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "wake_targets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+          },
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "wake_targets"
+      ]
+    },
+    "Presence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "device_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "online",
+            "offline"
+          ]
+        },
+        "observed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        }
+      },
+      "required": [
+        "device_id",
+        "state",
+        "observed_at"
+      ]
+    },
+    "Ack": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "request_id"
+      ]
+    },
+    "Invite": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "builtin.rtc",
+            "bridge.gamestream"
+          ]
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "view",
+              "audio",
+              "input",
+              "clipboard.read",
+              "clipboard.write",
+              "file.read",
+              "file.write",
+              "terminal",
+              "seamless"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 9,
+          "uniqueItems": true,
+          "contains": {
+            "const": "view"
+          }
+        },
+        "formats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Format"
+          },
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true
+        },
+        "expires_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        }
+      },
+      "required": [
+        "mode",
+        "scopes",
+        "formats",
+        "expires_at"
+      ]
+    },
+    "Accept": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invite_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "builtin.rtc",
+            "bridge.gamestream"
+          ]
+        },
+        "granted": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "view",
+              "audio",
+              "input",
+              "clipboard.read",
+              "clipboard.write",
+              "file.read",
+              "file.write",
+              "terminal",
+              "seamless"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 9,
+          "uniqueItems": true,
+          "contains": {
+            "const": "view"
+          }
+        },
+        "expires_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        }
+      },
+      "required": [
+        "invite_hash",
+        "mode",
+        "granted",
+        "expires_at"
+      ]
+    },
+    "Reject": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invite_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "declined",
+            "expired",
+            "untrusted",
+            "unsupported"
+          ]
+        }
+      },
+      "required": [
+        "invite_hash",
+        "reason"
+      ]
+    },
+    "Offer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "accept_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sdp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 131072
+        },
+        "fingerprint_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "accept_hash",
+        "sdp",
+        "fingerprint_sha256"
+      ]
+    },
+    "Answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "offer_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sdp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 131072
+        },
+        "fingerprint_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "offer_hash",
+        "sdp",
+        "fingerprint_sha256"
+      ]
+    },
+    "Candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "ufrag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "candidate": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^candidate:[^\r\n]+$"
+        }
+      },
+      "required": [
+        "mid",
+        "ufrag",
+        "candidate"
+      ]
+    },
+    "EndCandidates": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "ufrag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "mid",
+        "ufrag"
+      ]
+    },
+    "Restart": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "consent_lost",
+            "interface_changed",
+            "retry_direct",
+            "relay_failed"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "Close": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "user",
+            "revoked",
+            "expired",
+            "transport",
+            "identity",
+            "unsupported"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "RelayRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "direct_timeout",
+            "direct_failed",
+            "refresh",
+            "test_force"
+          ]
+        }
+      },
+      "required": [
+        "reason"
+      ]
+    },
+    "RelayTicket": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "urls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^turns?:[^ ]+$"
+          },
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "credential": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "expires_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        }
+      },
+      "required": [
+        "request_id",
+        "urls",
+        "username",
+        "credential",
+        "expires_at"
+      ]
+    },
+    "WakeDispatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "wake_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "target_device_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "expires_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        }
+      },
+      "required": [
+        "wake_id",
+        "target_device_id",
+        "expires_at"
+      ]
+    },
+    "WakeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "wake_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "sent",
+            "failed"
+          ]
+        },
+        "error_code": {
+          "type": "string",
+          "enum": [
+            "INVALID_MESSAGE",
+            "VERSION_UNSUPPORTED",
+            "UNAUTHENTICATED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "CONFLICT",
+            "STALE_GENERATION",
+            "EXPIRED",
+            "CAPABILITY_UNAVAILABLE",
+            "DEVICE_OFFLINE",
+            "RATE_LIMITED",
+            "RELAY_UNAVAILABLE",
+            "UNAVAILABLE"
+          ]
+        }
+      },
+      "required": [
+        "wake_id",
+        "state"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "#/$defs/Uuid"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "heartbeat",
+        "presence",
+        "ack",
+        "error",
+        "session.invite",
+        "session.accept",
+        "session.reject",
+        "session.close",
+        "rtc.offer",
+        "rtc.answer",
+        "ice.candidate",
+        "ice.end",
+        "rtc.restart_request",
+        "relay.request",
+        "relay.ticket",
+        "wol.dispatch",
+        "wol.result"
+      ]
+    },
+    "from": {},
+    "to": {},
+    "payload": {},
+    "sid": {
+      "$ref": "#/$defs/Uuid"
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "key_version": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "sig": {
+      "$ref": "#/$defs/Sig"
+    }
+  },
+  "required": [
+    "v",
+    "id",
+    "type",
+    "from",
+    "to",
+    "payload"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "heartbeat"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "const": "server"
+        },
+        "payload": {
+          "$ref": "#/$defs/Heartbeat"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sid"
+            ]
+          },
+          {
+            "required": [
+              "generation"
+            ]
+          },
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "presence"
+        },
+        "from": {
+          "const": "server"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Presence"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sid"
+            ]
+          },
+          {
+            "required": [
+              "generation"
+            ]
+          },
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ack"
+        },
+        "from": {
+          "const": "server"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Ack"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sid"
+            ]
+          },
+          {
+            "required": [
+              "generation"
+            ]
+          },
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "from": {
+          "const": "server"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Error"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sid"
+            ]
+          },
+          {
+            "required": [
+              "generation"
+            ]
+          },
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "session.invite"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Invite"
+        },
+        "generation": {
+          "const": 1
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "session.accept"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Accept"
+        },
+        "generation": {
+          "const": 1
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "session.reject"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Reject"
+        },
+        "generation": {
+          "const": 1
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "session.close"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Close"
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "rtc.offer"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Offer"
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "rtc.answer"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Answer"
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ice.candidate"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Candidate"
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ice.end"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/EndCandidates"
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "rtc.restart_request"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/Restart"
+        }
+      },
+      "required": [
+        "sid",
+        "generation",
+        "sig",
+        "key_version"
+      ]
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "relay.request"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "const": "server"
+        },
+        "payload": {
+          "$ref": "#/$defs/RelayRequest"
+        }
+      },
+      "required": [
+        "sid",
+        "generation"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "relay.ticket"
+        },
+        "from": {
+          "const": "server"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/RelayTicket"
+        }
+      },
+      "required": [
+        "sid",
+        "generation"
+      ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "wol.dispatch"
+        },
+        "from": {
+          "const": "server"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "$ref": "#/$defs/WakeDispatch"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sid"
+            ]
+          },
+          {
+            "required": [
+              "generation"
+            ]
+          },
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "wol.result"
+        },
+        "from": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "to": {
+          "const": "server"
+        },
+        "payload": {
+          "$ref": "#/$defs/WakeResult"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "sid"
+            ]
+          },
+          {
+            "required": [
+              "generation"
+            ]
+          },
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

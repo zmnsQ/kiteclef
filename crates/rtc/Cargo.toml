@@ -1,0 +1,22 @@
+[package]
+name = "rd-rtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+webrtc.workspace = true
+
+rtc = "0.21"
+
+[dev-dependencies]
+rd-identity = { path = "../identity" }
+hex = "0.4"

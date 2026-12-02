@@ -1,0 +1,26 @@
+[package]
+name = "rd-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rd-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rd-input = { path = "../../crates/input" }
+rd-rtc = { path = "../../crates/rtc" }
+rd-session = { path = "../../crates/session" }
+rd-transfer = { path = "../../crates/transfer" }
+tokio.workspace = true
+rd-identity = { path = "../../crates/identity" }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+rd-node = {path="../../crates/node"}
+
+[features]
+interop-tests = ["rd-node/interop-tests"]

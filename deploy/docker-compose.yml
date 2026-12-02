@@ -1,0 +1,61 @@
+name: remotedesktop
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: control
+      POSTGRES_DB: control
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U control -d control"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+  control:
+    labels:
+      rd.tls-revision: "${TLS_REV:-local}"
+    build:
+      context: ../services/control
+      dockerfile: ../../deploy/control/Dockerfile
+    restart: unless-stopped
+    user: "${STACK_UID:-65532}:${STACK_GID:-65532}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CONTROL_ADDR: ":8443"
+      DATABASE_URL: "postgres://control:${PG_PASSWORD}@postgres:5432/control?sslmode=disable"
+      CONTROL_KEY: ${CONTROL_KEY:?set CONTROL_KEY}
+      SEED_EMAIL: ${SEED_EMAIL:?set SEED_EMAIL}
+      SEED_PASSWORD: ${SEED_PASSWORD:?set SEED_PASSWORD}
+      TURN_SECRET: ${TURN_SECRET:?set TURN_SECRET}
+      TURN_URLS: "turn:${TURN_HOST}:3478?transport=udp,turn:${TURN_HOST}:3478?transport=tcp,turns:${TURN_HOST}:${TURN_TLS_PORT:-5349}?transport=tcp"
+      TLS_CERT: /certs/cert.pem
+      TLS_KEY: /certs/key.pem
+    ports:
+      - "${PUBLISH_IP:-127.0.0.1}:8443:8443"
+    volumes:
+      - ./.local/cert.pem:/certs/cert.pem:ro
+      - ./.local/key.pem:/certs/key.pem:ro
+  coturn:
+    labels:
+      rd.tls-revision: "${TLS_REV:-local}"
+      rd.config-revision: "${TURN_REV:-local}"
+    image: coturn/coturn:4.7.0
+    restart: unless-stopped
+    user: "${STACK_UID:-65532}:${STACK_GID:-65532}"
+    entrypoint: ["turnserver","-c","/etc/turnserver.conf"]
+    ports:
+      - "${PUBLISH_IP:-127.0.0.1}:3478:3478/udp"
+      - "${PUBLISH_IP:-127.0.0.1}:3478:3478/tcp"
+      - "${PUBLISH_IP:-127.0.0.1}:${TURN_TLS_PORT:-5349}:5349/tcp"
+      - "${PUBLISH_IP:-127.0.0.1}:49160-49179:49160-49179/udp"
+    volumes:
+      - ./.local/turnserver.conf:/etc/turnserver.conf:ro
+      - ./.local/cert.pem:/certs/cert.pem:ro
+      - ./.local/key.pem:/certs/key.pem:ro
+volumes:
+  pgdata: {}

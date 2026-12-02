@@ -1,0 +1,39 @@
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Environment & Secrets
+.env
+.env.local
+*.pem
+*.key
+
+# Go
+/services/control/bin/
+*.test
+coverage.out
+
+# Rust
+/target/
+**/target/
+
+# Flutter / Dart
+/apps/client/.dart_tool/
+/apps/client/.flutter-plugins
+/apps/client/.flutter-plugins-dependencies
+/apps/client/build/
+/apps/client/.packages
+
+# Python integration harnesses
+__pycache__/
+
+# Native / CMake
+build/
+cmake-build-*/
+
+# Runtime / Local data
+.data/
+*.log

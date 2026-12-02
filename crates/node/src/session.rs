@@ -1,0 +1,852 @@
+use super::*;
+use crate::office::Office;
+use rd_identity::{frame_hash, sdp_fingerprint_sha256};
+use rd_media::{
+    desktop::{self, Profile, SwitchCapture},
+    format, Kind, Track,
+};
+use rd_rtc::{RtcConfig, RtcEngine, CTRL, FILE, MOTION};
+use rd_session::{verify_three_way, GenerationGuard};
+use std::{collections::VecDeque, time::Instant};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use tokio::task::JoinSet;
+
+pub(super) struct Options {
+    pub sid: Uuid,
+    pub peer: Uuid,
+    pub public: String,
+    pub persistent_peer: bool,
+    pub version: u32,
+    pub login: Login,
+    pub host: bool,
+    pub os_input: bool,
+    pub grant_id: Option<Uuid>,
+    pub scopes: Vec<String>,
+    pub source: String,
+    pub remote_source: String,
+    pub root: PathBuf,
+    pub relay: bool,
+    pub local: bool,
+}
+pub(super) struct Peer {
+    opts: Options,
+    inbox: mpsc::Receiver<Value>,
+    backlog: VecDeque<Value>,
+    guard: GenerationGuard,
+}
+fn expiry(seconds: i64) -> Result<String> {
+    Ok(
+        (OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
+            .replace_nanosecond(0)?
+            .format(&Rfc3339)?,
+    )
+}
+pub(super) fn until(p: &Value, max: i64) -> Result<i64> {
+    let sec = OffsetDateTime::parse(val(p, "expires_at")?, &Rfc3339)?.unix_timestamp()
+        - OffsetDateTime::now_utc().unix_timestamp();
+    ensure!(sec > 0 && sec <= max, "expired authorization");
+    Ok(sec)
+}
+pub(super) async fn probe(p: &Value, host: bool, source: &str, guest: bool) -> Result<Value> {
+    let formats = if host && source == "synthetic" {
+        vec![format()]
+    } else {
+        desktop::formats_for(if host {
+            cfg!(target_os = "macos") && source == "screen"
+        } else {
+            rd_media::native_hevc()
+        })
+    };
+    if guest {
+        return Ok(
+            json!({"engines":[{"mode":"builtin.rtc","available":true,"features":["video","audio","input"],"formats":formats}],"selected":"builtin.rtc"}),
+        );
+    }
+    let bridge = rd_session::engine::BridgeGameStreamEngine::inspect_local().await;
+    Ok(
+        json!({"engines":[{"mode":"builtin.rtc","features":["video","audio","input","clipboard","file"],"available":true,"formats":formats},{"mode":"bridge.gamestream","features":[],"available":false,"reason":"CAPABILITY_UNAVAILABLE","formats":[]}],"gamestream_port_open":bridge.port_open,"gamestream_serverinfo":bridge.serverinfo,"authenticated_overlay":false,"selected":if p["preferred"]=="bridge.gamestream" && p["allow_fallback"]!=true {Value::Null}else{json!("builtin.rtc")}}),
+    )
+}
+fn preset_profile(preset: &str, codec: &str) -> Profile {
+    let (width, height, fps, bitrate) = match preset {
+        "smooth" => (1920, 1080, 30, 8_000_000),
+        "qhd" => (2560, 1440, 60, 28_000_000),
+        "uhd" => (3840, 2160, 60, 45_000_000),
+        _ => (1920, 1080, 60, 18_000_000),
+    };
+    Profile {
+        width,
+        height,
+        fps,
+        bitrate,
+        codec: codec.to_owned(),
+    }
+}
+async fn initial_capture(formats: &[Value], preferred: &str) -> Result<desktop::CaptureSettings> {
+    let mut last = anyhow!("CAPABILITY_UNAVAILABLE: no mutually supported screen format");
+    for codec in ["hevc", "h264"] {
+        let mut settings = desktop::CaptureSettings {
+            display: None,
+            profile: preset_profile(preferred, codec),
+        };
+        if formats.contains(&settings.profile.format()) && settings.fit().await.is_ok() {
+            return Ok(settings);
+        }
+    }
+    for codec in ["hevc", "h264"] {
+        for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160), (320, 180)] {
+            for fps in [60, 30] {
+                let profile = Profile {
+                    width,
+                    height,
+                    fps,
+                    bitrate: desktop::bitrate_for(width),
+                    codec: codec.into(),
+                };
+                if !formats.contains(&profile.format()) {
+                    continue;
+                }
+                let mut settings = desktop::CaptureSettings {
+                    display: None,
+                    profile,
+                };
+                match settings.fit().await {
+                    Ok(()) => return Ok(settings),
+                    Err(e) => last = e,
+                }
+            }
+        }
+    }
+    Err(last)
+}
+struct EngineLifetime(Uuid);
+impl Drop for EngineLifetime {
+    fn drop(&mut self) {
+        for (typ, payload) in [
+            ("stop", json!({"reason":"session ended"})),
+            ("stopped", json!({})),
+        ] {
+            event(
+                "engine",
+                json!({"v":1,"sid":self.0,"generation":1,"type":typ,"payload":payload}),
+            );
+        }
+    }
+}
+impl Peer {
+    pub(super) fn new(opts: Options, inbox: mpsc::Receiver<Value>) -> Self {
+        let guard = GenerationGuard::new(opts.sid);
+        Self {
+            opts,
+            inbox,
+            backlog: VecDeque::new(),
+            guard,
+        }
+    }
+    fn engine(&self, t: &str, p: Value) {
+        event(
+            "engine",
+            json!({"v":1,"sid":self.opts.sid,"generation":1,"type":t,"payload":p}),
+        )
+    }
+    async fn send(&self, t: &str, mut p: Value) -> Result<Value> {
+        let o = &self.opts;
+        if t == "session.invite" {
+            if let Some(grant) = o.grant_id {
+                p["grant_id"] = json!(grant);
+            }
+        }
+        let mut f = json!({"v":1,"id":Uuid::new_v4(),"sid":o.sid,"generation":1,"from":o.login.id,"to":o.peer,"key_version":o.login.key_version,"type":t,"payload":p});
+        o.login.key.sign_frame(&mut f)?;
+        #[cfg(feature = "interop-tests")]
+        if fault("tamper") && t == "rtc.offer" {
+            f["payload"]["sdp"] = json!(format!("{}a=x:modified\r\n", val(&f["payload"], "sdp")?));
+        }
+        o.login.wire.send(f.clone()).await?;
+        Ok(f)
+    }
+    async fn read(&mut self) -> Result<Value> {
+        let f = self.inbox.recv().await.context("signal closed")?;
+        if f["from"] == "server" {
+            if f["type"] == "error" {
+                bail!("control rejected signal: {}", f["payload"]["code"])
+            }
+            ensure!(
+                f["type"] == "relay.ticket"
+                    && f["sid"] == self.opts.sid.to_string()
+                    && f["generation"] == 1,
+                "unexpected server message"
+            );
+        } else {
+            ensure!(
+                id(&f, "from")? == self.opts.peer
+                    && id(&f, "to")? == self.opts.login.id
+                    && f["key_version"] == self.opts.version,
+                "wrong signaling identity"
+            );
+            verify_frame(&f, &self.opts.public)?;
+            self.guard.accept(&f)?;
+            ensure!(
+                f["type"] != "session.close" && f["type"] != "session.reject",
+                "peer closed or declined"
+            );
+        }
+        Ok(f)
+    }
+    async fn expect(&mut self, t: &str) -> Result<Value> {
+        if let Some(i) = self.backlog.iter().position(|f| f["type"] == t) {
+            return Ok(self.backlog.remove(i).unwrap());
+        }
+        loop {
+            let f = self.read().await?;
+            if f["type"] == t {
+                return Ok(f);
+            }
+            ensure!(self.backlog.len() < 72, "signal backlog");
+            self.backlog.push_back(f);
+        }
+    }
+    pub(super) async fn run(
+        mut self,
+        invite: Option<Value>,
+        commands: mpsc::Receiver<Request>,
+    ) -> Result<()> {
+        let _lifetime = EngineLifetime(self.opts.sid);
+        self.engine(
+            "probe",
+            json!({"modes":["builtin.rtc","bridge.gamestream"]}),
+        );
+        self.engine(
+            "capabilities",
+            json!({"engines":probe(&Value::Null,self.opts.host,&self.opts.source,self.opts.login.guest).await?["engines"]}),
+        );
+        let started = Instant::now();
+        let result = async {
+            let (pc, session, video, audio, deadline) =
+                tokio::time::timeout(Duration::from_secs(45), self.negotiate(invite))
+                    .await
+                    .context("negotiation deadline")??;
+            let result = tokio::time::timeout_at(
+                deadline.into(),
+                self.live(pc.clone(), session, video, audio, commands, started),
+            )
+            .await
+            .context("session authorization expired");
+            pc.close().await?;
+            result?
+        }
+        .await;
+        if result.is_err() {
+            self.engine("failed", json!({"code":"UNAVAILABLE"}));
+            let _ = self
+                .send("session.close", json!({"reason":"transport"}))
+                .await;
+        }
+
+        result
+    }
+    async fn negotiate(
+        &mut self,
+        invite: Option<Value>,
+    ) -> Result<(
+        Arc<RtcEngine>,
+        Office,
+        Option<Track>,
+        Option<Track>,
+        Instant,
+    )> {
+        let scopes = self.opts.scopes.clone();
+        let hevc = if self.opts.host {
+            cfg!(target_os = "macos") && self.opts.source == "screen"
+        } else {
+            rd_media::native_hevc()
+        };
+        let supported = desktop::formats_for(hevc);
+        let inv = if let Some(f) = invite {
+            self.guard.accept(&f)?;
+            until(&f["payload"], 60)?;
+            f
+        } else {
+            self.send("session.invite",json!({"mode":"builtin.rtc","formats":supported,"scopes":scopes,"expires_at":expiry(59)?})).await?
+        };
+        let b = &inv["payload"];
+        ensure!(
+            b["mode"] == "builtin.rtc",
+            "CAPABILITY_UNAVAILABLE: unsupported engine"
+        );
+        let signed_formats = b["formats"].as_array().context("missing formats")?;
+        let available: Vec<_> = supported
+            .into_iter()
+            .filter(|f| signed_formats.contains(f))
+            .collect();
+        let offered: Vec<String> = serde_json::from_value(b["scopes"].clone())?;
+        let ih = frame_hash(&inv)?;
+        let accept = if self.opts.host {
+            ensure!(
+                scopes.iter().all(|s| offered.contains(s)),
+                "approval exceeds invitation"
+            );
+            self.send("session.accept",json!({"invite_hash":ih,"mode":"builtin.rtc","granted":scopes,"expires_at":expiry(3590)?})).await?
+        } else {
+            self.expect("session.accept").await?
+        };
+        let b = &accept["payload"];
+        let deadline = Instant::now() + Duration::from_secs(until(b, 3600)? as u64);
+        ensure!(
+            b["invite_hash"] == ih && b["mode"] == "builtin.rtc",
+            "accept transcript mismatch"
+        );
+        let grants: Vec<String> = serde_json::from_value(b["granted"].clone())?;
+        ensure!(
+            grants.iter().any(|s| s == "view") && grants.iter().all(|s| scopes.contains(s)),
+            "invalid grants"
+        );
+        let has_audio = grants.iter().any(|s| s == "audio");
+        let mut cfg = if self.opts.local {
+            RtcConfig::local()
+        } else {
+            RtcConfig::default()
+        };
+        let credentials = if self.opts.relay {
+            let req = Uuid::new_v4();
+            self.opts.login.wire.send(json!({"v":1,"id":req,"from":self.opts.login.id,"to":"server","sid":self.opts.sid,"generation":1,"type":"relay.request","payload":{"reason":"test_force"}})).await?;
+            let ticket = self.expect("relay.ticket").await?;
+            let b = &ticket["payload"];
+            ensure!(b["request_id"] == req.to_string(), "incorrect relay ticket");
+            cfg.ice_servers = serde_json::from_value(b["urls"].clone())?;
+            Some((val(b, "username")?.into(), val(b, "credential")?.into()))
+        } else {
+            cfg.ice_servers.extend(self.opts.login.stun.iter().cloned());
+            None
+        };
+        let capture = if self.opts.host && self.opts.source == "screen" {
+            let config = if self.opts.login.guest {
+                None
+            } else {
+                tokio::time::timeout(
+                    Duration::from_millis(650),
+                    self.opts.login.control.get_config(),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+            };
+            let preferred = config
+                .as_ref()
+                .and_then(|c| c.preferences.extra.get("desktop_settings"))
+                .and_then(|p| p["quality"].as_str())
+                .unwrap_or("hd");
+            Some(initial_capture(&available, preferred).await?)
+        } else {
+            None
+        };
+        let host_hevc = capture.as_ref().is_some_and(|s| s.profile.codec == "hevc");
+        let codecs = if self.opts.host {
+            vec![host_hevc]
+        } else if hevc {
+            vec![true, false]
+        } else {
+            vec![false]
+        };
+        let pc = Arc::new(if self.opts.login.guest {
+            RtcEngine::with_base_channels(cfg, credentials, &codecs).await?
+        } else {
+            RtcEngine::with_codecs(cfg, credentials, &codecs).await?
+        });
+        let mut video = None;
+        let mut audio = None;
+        let ah = frame_hash(&accept)?;
+        let (remote, answer_hash, local_sdp) = if self.opts.host {
+            video = Some(Track::attach_codec(&pc, Kind::Video, host_hevc).await?);
+            if has_audio {
+                audio = Some(Track::attach(&pc, Kind::Audio).await?)
+            }
+            let offer = self.expect("rtc.offer").await?;
+            ensure!(
+                offer["payload"]["accept_hash"] == ah,
+                "offer transcript mismatch"
+            );
+            let s = check_sdp(&offer)?;
+            let local = pc.trickle_sdp(Some(s)).await?.replacen(
+                "\r\nm=",
+                &format!("\r\na=x-rd-source:{}\r\nm=", self.opts.source),
+                1,
+            );
+            let answer=self.send("rtc.answer",json!({"offer_hash":frame_hash(&offer)?,"sdp":local,"fingerprint_sha256":sdp_fingerprint_sha256(&local)?})).await?;
+            (offer, frame_hash(&answer)?, local)
+        } else {
+            pc.receive_media(has_audio).await?;
+            let local = pc.trickle_sdp(None).await?;
+            #[cfg(feature = "interop-tests")]
+            let local = if fault("fingerprint") {
+                local
+                    .lines()
+                    .map(|l| {
+                        if l.starts_with("a=fingerprint:sha-256 ") {
+                            format!("a=fingerprint:sha-256 {}", ["00"; 32].join(":"))
+                        } else {
+                            l.into()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\r\n")
+                    + "\r\n"
+            } else {
+                local
+            };
+            let offer=self.send("rtc.offer",json!({"accept_hash":ah,"sdp":local,"fingerprint_sha256":sdp_fingerprint_sha256(&local)?})).await?;
+            let _end = self.candidates(&pc, &local).await?;
+            let answer = self.expect("rtc.answer").await?;
+            ensure!(
+                answer["payload"]["offer_hash"] == frame_hash(&offer)?,
+                "answer transcript mismatch"
+            );
+            #[cfg(feature = "interop-tests")]
+            if fault("stale") {
+                let mut restart = offer.clone();
+                restart["id"] = json!(Uuid::new_v4());
+                restart["generation"] = json!(2);
+                self.opts.login.key.sign_frame(&mut restart)?;
+                self.opts.login.wire.send(restart).await?;
+                self.opts.login.wire.send(_end).await?;
+                self.expect("unreachable").await?;
+            }
+            let answer_sdp = check_sdp(&answer)?;
+            self.opts.remote_source = answer_sdp
+                .lines()
+                .find_map(|s| s.strip_prefix("a=x-rd-source:"))
+                .unwrap_or("screen")
+                .into();
+            ensure!(
+                matches!(self.opts.remote_source.as_str(), "synthetic" | "screen"),
+                "unknown signed source"
+            );
+            pc.accept_answer(answer_sdp).await?;
+            let hash = frame_hash(&answer)?;
+            (answer, hash, local)
+        };
+        if self.opts.host {
+            self.candidates(&pc, &local_sdp).await?;
+        }
+        let rem = check_sdp(&remote)?;
+        let (mid, uf) = ice_fields(rem)?;
+        loop {
+            let f = if let Some(f) = self.backlog.pop_front() {
+                f
+            } else {
+                self.read().await?
+            };
+            ensure!(
+                f["payload"]["mid"] == mid && f["payload"]["ufrag"] == uf,
+                "ICE binding mismatch"
+            );
+            if f["type"] == "ice.end" {
+                break;
+            }
+            ensure!(f["type"] == "ice.candidate", "unexpected ICE message");
+            pc.add_ice_candidate(val(&f["payload"], "candidate")?, mid)
+                .await?;
+        }
+        pc.wait_connected()
+            .await
+            .context("ICE/DTLS connection was not authenticated")?;
+        let proof = verify_three_way(
+            val(&remote["payload"], "fingerprint_sha256")?,
+            rem,
+            &pc.remote_certificates().await?,
+        )?;
+        event(
+            "dtls.verified",
+            json!({"sid":self.opts.sid,"signed":proof.signed_fingerprint,"sdp":proof.sdp_fingerprint,"der":proof.certificate_fingerprint}),
+        );
+        for label in [CTRL, MOTION, FILE] {
+            pc.wait_channel_open(label).await?;
+        }
+        let mut office = Office::new(
+            self.opts.sid,
+            self.opts.host,
+            self.opts.root.clone(),
+            grants,
+        );
+        let live_permissions = true;
+        #[cfg(feature = "interop-tests")]
+        let live_permissions = live_permissions && !fault("legacy-permissions");
+        let mut extensions = rd_session::extensions::advertised(&office.scopes);
+        if self.opts.login.guest {
+            extensions.retain(|label| *label == "media.telemetry");
+        }
+        if !cfg!(any(windows, target_os = "macos")) {
+            extensions.retain(|label| *label != "rd.seamless.v1");
+        }
+        let local_ready = json!({
+            "answer_hash": answer_hash,
+            "profile_requests": self.opts.host && self.opts.source == "screen",
+            "live_permissions": live_permissions,
+            "extensions": extensions,
+        });
+        office
+            .send(&pc, "session.ready", local_ready.clone())
+            .await?;
+        let ready = office.read(&pc, "session.ready").await?;
+        office.extensions = rd_session::extensions::negotiate(
+            &answer_hash,
+            &office.scopes,
+            &local_ready,
+            &ready["payload"],
+        )?;
+        // Only enroll the key after the peer's Ed25519 transcript, actual DTLS
+        // certificate and authenticated ready message agree, before media/input.
+        self.opts
+            .login
+            .pairings
+            .remember_verified(self.opts.peer, &self.opts.public)?;
+        office.remote_profiles = ready["payload"]["profile_requests"] == true;
+        office.live_permissions = live_permissions && ready["payload"]["live_permissions"] == true;
+
+        office.formats = available;
+        let initial_format;
+        if self.opts.host {
+            if self.opts.os_input && office.allowed("input") {
+                office.injection = Some(
+                    rd_input::native::NativeLease::start(
+                        &desktop::helper()?,
+                        &[if std::env::var_os("RD_DIAGNOSTIC_OWNER_PID").is_some() {
+                            "--input-diagnostic"
+                        } else {
+                            "--input"
+                        }],
+                    )
+                    .await?,
+                );
+            }
+            if self.opts.source == "screen" {
+                office.capture = capture.context("missing capture preflight")?;
+                initial_format = office.capture.profile.format();
+            } else {
+                initial_format = format();
+            }
+            ensure!(
+                office.formats.contains(&initial_format),
+                "no mutually supported video format"
+            );
+            let select = office
+                .send(&pc, "media.select", json!({"format":initial_format}))
+                .await?;
+            let confirmed = office.read(&pc, "media.confirm").await?;
+            ensure!(
+                confirmed["payload"]["select_id"] == select.to_string(),
+                "media.confirm mismatch"
+            );
+        } else {
+            let select = office.read(&pc, "media.select").await?;
+            initial_format = select["payload"]["format"].clone();
+            ensure!(
+                office.formats.contains(&initial_format),
+                "unoffered media format"
+            );
+            office
+                .send(&pc, "media.confirm", json!({"select_id":select["id"]}))
+                .await?;
+        }
+        office
+            .formats
+            .retain(|f| f["codec"] == initial_format["codec"]);
+        let d = self.opts.login.control.get_device(self.opts.peer).await?;
+        ensure!(
+            !d.revoked && d.public_key == self.opts.public && d.key_version == self.opts.version,
+            "peer revoked or rotated"
+        );
+        pc.confirm_ready_channels(self.opts.host, &office.extensions)
+            .await?;
+        self.engine("start",json!({"mode":"builtin.rtc","role":if self.opts.host{"host"}else{"viewer"},"scopes":office.scopes,"format":initial_format,"transcript_hash":answer_hash}));
+        self.engine("ready",json!({"input_owner":if office.allowed("input"){"builtin"}else{"none"},"actual_format":initial_format}));
+        let path = pc.path().await?;
+        ensure!(
+            !self.opts.relay || path["badge"] == "RELAY",
+            "relay-only policy failed"
+        );
+        if self.opts.host && self.opts.source == "screen" {
+            event(
+                "capture.changed",
+                json!({"sid":self.opts.sid,"generation":1,"settings":{"display_id":office.capture.display,"profile":office.capture.profile}}),
+            );
+        }
+        event(
+            "session.ready",
+            json!({"sid":self.opts.sid,"role":if self.opts.host{"host"}else{"viewer"},"scopes":office.scopes,"permissions":office.permission_snapshot(),"extensions":office.extensions,"path":path,"remote_profiles":office.remote_profiles,"input_target":office.injection.as_ref().and_then(|i|i.input_target.as_ref()),"source":if self.opts.host{&self.opts.source}else{&self.opts.remote_source},"capture":if self.opts.host&&self.opts.source=="screen"{json!({"display_id":office.capture.display,"profile":office.capture.profile})}else{Value::Null}}),
+        );
+        Ok((pc, office, video, audio, deadline))
+    }
+    async fn candidates(&self, pc: &RtcEngine, sdp: &str) -> Result<Value> {
+        let (mid, uf) = ice_fields(sdp)?;
+        while let Some(c) = pc.next_candidate().await? {
+            self.send("ice.candidate", json!({"mid":mid,"ufrag":uf,"candidate":c}))
+                .await?;
+        }
+        self.send("ice.end", json!({"mid":mid,"ufrag":uf})).await
+    }
+    async fn configure_capture(
+        &self,
+        office: &mut Office,
+        pc: &RtcEngine,
+        switch: &mpsc::Sender<SwitchCapture>,
+        method: &str,
+        p: &Value,
+    ) -> Result<Value> {
+        ensure!(self.opts.host, "FORBIDDEN: local Host only");
+        ensure!(
+            self.opts.source == "screen",
+            "CAPABILITY_UNAVAILABLE: screen source required"
+        );
+        ensure!(
+            office.can_switch(),
+            "CONFLICT: finish pending switch or disable privacy"
+        );
+        let mut next = office.capture.clone();
+        if method == "display.select" {
+            next.display = Some(val(p, "display_id")?.into());
+        } else {
+            next.profile = serde_json::from_value(p.clone())?;
+        }
+        next.fit().await?;
+        let fmt = next.profile.format();
+        ensure!(
+            office.formats.contains(&fmt),
+            "CAPABILITY_UNAVAILABLE: format outside signed invitation"
+        );
+        let previous = office.capture.profile.format();
+        if fmt != previous {
+            office.confirm_format(pc, fmt).await?;
+        }
+        let (reply, done) = oneshot::channel();
+        switch
+            .send(SwitchCapture {
+                settings: next.clone(),
+                reply,
+            })
+            .await
+            .context("capture pipeline closed")?;
+        if let Err(e) = done.await.context("capture pipeline stopped")? {
+            if next.profile.format() != previous {
+                office.confirm_format(pc, previous).await?;
+            }
+            return Err(e);
+        }
+        office.capture = next;
+        let result = json!({"display_id":office.capture.display,"profile":office.capture.profile});
+        event(
+            "capture.changed",
+            json!({"sid":self.opts.sid,"generation":1,"settings":result}),
+        );
+        Ok(result)
+    }
+    async fn live(
+        &mut self,
+        pc: Arc<RtcEngine>,
+        mut office: Office,
+        video: Option<Track>,
+        audio: Option<Track>,
+        mut commands: mpsc::Receiver<Request>,
+        started: Instant,
+    ) -> Result<()> {
+        let (tx, mut media) = mpsc::channel(32);
+        let mut tasks = JoinSet::new();
+        let (switch, changes) = mpsc::channel(1);
+        if let Some(track) = video {
+            let settings = office.capture.clone();
+            let source = self.opts.source.clone();
+            let tx = tx.clone();
+            tasks.spawn(async move {
+                rd_media::send_video(track, &source, settings, changes, tx).await
+            });
+        }
+        if let Some(track) = audio {
+            tasks.spawn(rd_media::send_audio(
+                track,
+                self.opts.source == "screen",
+                tx.clone(),
+            ));
+        }
+        if !self.opts.host {
+            tasks.spawn(rd_media::receive(
+                pc.clone(),
+                tx.clone(),
+                self.opts.remote_source == "synthetic",
+                office.allowed("audio"),
+                started,
+                office.formats.iter().all(|f| f["codec"] == "hevc"),
+                office
+                    .formats
+                    .iter()
+                    .filter_map(|f| {
+                        Some((f["width"].as_u64()? as u32, f["height"].as_u64()? as u32))
+                    })
+                    .collect(),
+            ));
+        }
+        let features = crate::features::Features::launch(
+            pc.clone(),
+            &self.opts,
+            &office.extensions,
+            &office.feature_grants,
+        );
+        let mut stats = json!({"sid":self.opts.sid,"generation":1});
+        let mut report = tokio::time::interval(Duration::from_secs(1));
+        let mut last_profile_change = None;
+        let (path_tx, mut paths) = tokio::sync::watch::channel(String::new());
+        if !self.opts.host {
+            let control = self.opts.login.control.clone();
+            let (sid, device) = (self.opts.sid, self.opts.login.id);
+            tasks.spawn(async move {
+                let mut last = String::new();
+                loop {
+                    paths.changed().await.context("path reporter closed")?;
+                    let target = paths.borrow_and_update().clone();
+                    if target == last {
+                        continue;
+                    }
+                    loop {
+                        let result = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            control.report_path(sid, device, &target),
+                        )
+                        .await;
+                        match result {
+                            Ok(Ok(_)) => {
+                                last.clone_from(&target);
+                                break;
+                            }
+                            Ok(Err(rd_session::control::ControlError::Status {
+                                status: 404,
+                                ..
+                            })) => {
+                                last.clone_from(&target);
+                                break;
+                            }
+                            _ => {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                if paths.has_changed().unwrap_or(true) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let mut previews = VecDeque::<u64>::with_capacity(16);
+        loop {
+            tokio::select! {biased;
+                signal=self.read() => bail!("unexpected in-session signal {}",signal?["type"]),
+                Some(done)=tasks.join_next() => {done??;bail!("media stream ended")}
+                Some(req)=commands.recv() => {
+                    if crate::features::family(&req.method).is_some() { features.dispatch(req); continue; }
+                    let result=match req.method.as_str() {
+                        "display.select"|"media.profile.set"=>self.configure_capture(&mut office,&pc,&switch,&req.method,&req.params).await,
+                        "stats" => {
+                            stats["path"]=pc.path().await.unwrap_or(Value::Null);
+                            stats["hud"]=office.telemetry.hud(&stats["path"],Instant::now());
+                            Ok(stats.clone())
+                        }
+                        "preview.presented" => {
+                            if let Some(i)=previews.iter().position(|v|Some(*v)==req.params["frame_id"].as_u64()) {
+                                previews.drain(..=i);
+                                self.engine("presented",json!({"frame_id":req.params["frame_id"]}));
+                                Ok(json!({}))
+                            } else {Err(anyhow!("unknown preview frame"))}
+                        }
+                        _ => office.command(&pc,&req.method,&req.params).await
+                    };
+                    let _=req.reply.send(result);
+                }
+                raw=pc.recv_text(CTRL,Duration::from_secs(3600)) => {
+                    office.control(&pc,&raw?,CTRL).await?;
+                    if let Some(preset)=office.requested_profile.take() {
+                        let can_change=last_profile_change.is_none_or(|at:Instant|at.elapsed()>=Duration::from_secs(2));
+                        let mut applied = false;
+                        if self.opts.source == "screen" && can_change {
+                            last_profile_change=Some(Instant::now());
+                            let profile=serde_json::to_value(preset_profile(&preset,&office.capture.profile.codec))?;
+                            applied=self.configure_capture(&mut office,&pc,&switch,"media.profile.set",&profile).await.is_ok();
+                        }
+                        office.send(&pc,"media.profile.result",json!({"preset":preset,"applied":applied})).await?;
+                    }
+                }
+                raw=pc.recv_text(MOTION,Duration::from_secs(3600)) => office.motion(&raw?).await?,
+                msg=pc.file_message() => {
+                    let (text,raw)=msg?;
+                    if text {office.control(&pc,std::str::from_utf8(&raw)?,FILE).await?;}
+                    else {office.chunk(&pc,&raw).await?;}
+                }
+                _=report.tick() => {
+                    stats["path"]=pc.path().await.unwrap_or(Value::Null);
+                    let now = Instant::now();
+                    stats["hud"] = office.telemetry.hud(&stats["path"],now);
+                    if self.opts.host && office.telemetry_enabled() {
+                        let ts = (OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000) as i64;
+                        let frame = office.telemetry.host_frame(self.opts.sid,now,ts);
+                        pc.send_text(CTRL,&frame.to_string()).await?;
+                    }
+                    if !self.opts.host {
+                        if let Some(path) = stats["path"]["badge"].as_str() {
+                            path_tx.send_if_modified(|old| {if old == path {false} else {*old=path.to_owned();true}});
+                        }
+                    }
+                    let mut hud = stats["hud"].clone();
+                    hud["sid"]=json!(self.opts.sid);
+                    hud["generation"]=json!(1);
+                    event("media.stats",hud);
+                    event("session.stats",stats.clone());
+                    // Start the next interval after sending. A delayed tick cannot cause a burst.
+                    report.reset();
+                }
+                Some(mut m)=media.recv() => {
+                    m["sid"]=json!(self.opts.sid);
+                    m["generation"]=json!(1);
+                    let k=val(&m,"event")?.to_owned();
+                    match k.as_str() {
+                        "sent.video" => if let Some(s)=crate::telemetry::VideoSample::read(&m) {
+                            office.telemetry.source(s,Instant::now());
+                        },
+                        "video" => office.telemetry.decoded(&m,Instant::now()),
+                        "source_lost" => office.telemetry.clear_source(),
+                        _ => {}
+                    }
+                    if k=="native_presented" { self.engine("presented", json!({"frame_id":m["frame_id"]})); continue; }
+                    if k=="preview" {
+                        if previews.len()==16 {previews.pop_front();}
+                        if let Some(id)=m["frame_id"].as_u64(){previews.push_back(id);}
+                    }
+                    else if k!="pcm" {stats[&k]=m.clone();}
+                    if !k.starts_with("sent.") {event(&format!("media.{k}"),m);}
+                }
+            }
+        }
+    }
+}
+fn check_sdp(f: &Value) -> Result<&str> {
+    let b = &f["payload"];
+    let s = val(b, "sdp")?;
+    let fp = sdp_fingerprint_sha256(s)?;
+    ensure!(
+        b["fingerprint_sha256"] == fp,
+        "signed SDP fingerprint mismatch"
+    );
+    Ok(s)
+}
+fn ice_fields(s: &str) -> Result<(&str, &str)> {
+    let mid = s
+        .lines()
+        .find_map(|l| l.strip_prefix("a=mid:"))
+        .context("SDP mid")?;
+    let uf = s
+        .lines()
+        .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
+        .context("SDP ufrag")?;
+    Ok((mid, uf))
+}
+
+#[cfg(feature = "interop-tests")]
+fn fault(case: &str) -> bool {
+    std::env::var("RD_INTEROP_FAULT").ok().as_deref() == Some(case)
+}

@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#FBF7F2" />
+    <meta
+      name="description"
+      content="筝序 Kiteclef 全平台双向远程桌面。下载 macOS、Windows、Android 客户端，或在 iPhone Safari 打开网页版远控。"
+    />
+    <title>筝序 · Kiteclef — 远程桌面与客户端下载</title>
+    <link rel="icon" href="/assets/icon-192.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/assets/site.css" />
+    <script type="module" src="/assets/site.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">跳至主要内容</a>
+    <header class="site-header">
+      <div class="wrap header-inner">
+        <a class="brand" href="/" aria-label="筝序 · Kiteclef 首页"
+          ><img src="/assets/mark.png" width="38" height="38" alt="" /><b
+            >筝序</b
+          ><span class="brand-dot">·</span><i>Kiteclef</i></a
+        >
+        <button
+          id="nav-toggle"
+          type="button"
+          aria-controls="site-nav"
+          aria-expanded="false"
+          hidden
+        >
+          <span aria-hidden="true" class="menu-icon"></span>菜单
+        </button>
+        <nav id="site-nav" aria-label="主导航">
+          <a href="#downloads">客户端下载</a>
+          <a href="/app/"
+            >网页版远控<span class="nav-detail">（iOS / 浏览器）</span></a
+          >
+          <a
+            class="release-link"
+            href="https://github.com/zmnsQ/kiteclef/releases/tag/v0.1.0"
+            >GitHub Release <span aria-hidden="true">↗</span></a
+          >
+        </nav>
+      </div>
+    </header>
+    <main id="main">
+      <section class="hero" aria-labelledby="headline">
+        <div class="wrap hero-inner">
+          <div class="hero-copy">
+            <p class="eyebrow">
+              <span class="filament" aria-hidden="true"></span
+              >全平台独立双向远程桌面
+            </p>
+            <h1 id="headline">
+              <span>手中牵线<span class="title-dot"> · </span></span><br /><em
+                >远端响应</em
+              >
+            </h1>
+            <p class="intro">
+              最高 4K60 串流，免密持久 PTY
+              终端。借助融合桌面，把远端窗口放到手边，与本地应用并排工作。
+            </p>
+            <div class="actions">
+              <a class="button primary" id="download-cta" href="#downloads"
+                ><span class="down-icon" aria-hidden="true">↓</span> 下载客户端
+                <span class="button-version">v0.1.0</span></a
+              >
+              <a class="button secondary" href="/app/"
+                >打开网页版远控<span class="pwa-suffix">（iOS PWA）</span
+                ><span aria-hidden="true">↗</span></a
+              >
+            </div>
+          </div>
+          <figure class="hero-art">
+            <img
+              src="/assets/login_hero.jpg"
+              alt="朱砂风筝线连接着两块远端屏幕"
+              width="800"
+              height="500"
+              fetchpriority="high"
+            />
+            <figcaption>
+              <span class="art-brand">Kiteclef</span><span>AGPL-3.0 开源</span>
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+      <section
+        class="wrap download-section"
+        id="downloads"
+        aria-labelledby="download-title"
+      >
+        <div class="section-heading">
+          <h2 id="download-title">客户端下载</h2>
+          <a
+            class="text-link"
+            href="https://github.com/zmnsQ/kiteclef/releases/tag/v0.1.0"
+            >全部发行版（含 MSIX）<span aria-hidden="true">↗</span></a
+          >
+        </div>
+        <div class="platforms">
+          <article id="download-macos" class="platform-card" tabindex="-1">
+            <div class="card-top">
+              <span class="device-icon desktop" aria-hidden="true"><i></i></span
+              ><span class="recommendation" hidden></span>
+            </div>
+            <h3>macOS</h3>
+            <p class="architecture">Apple Silicon</p>
+            <p class="package-desc">打开 DMG，将筝序拖入「应用程序」。</p>
+            <div class="packages">
+              <a
+                class="package"
+                href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/Kiteclef-0.1.0-macos-arm64.dmg"
+                aria-label="macOS Apple Silicon 下载 DMG"
+                ><span>下载 DMG</span><small>47.5 MB</small
+                ><span class="package-arrow" aria-hidden="true">↓</span></a
+              >
+            </div>
+          </article>
+          <article
+            id="download-windows-x64"
+            class="platform-card"
+            tabindex="-1"
+          >
+            <div class="card-top">
+              <span class="device-icon windows" aria-hidden="true"><i></i></span
+              ><span class="recommendation" hidden></span>
+            </div>
+            <h3>Windows</h3>
+            <p class="architecture">x64</p>
+            <p class="package-desc">适用于 Intel 或 AMD 的 64 位电脑。</p>
+            <div class="packages">
+              <a
+                class="package"
+                href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/Kiteclef-0.1.0.0-x64.exe"
+                aria-label="Windows x64 安装包 EXE"
+                ><span>安装包 EXE</span><small>27.7 MB</small
+                ><span class="package-arrow" aria-hidden="true">↓</span></a
+              >
+              <a
+                class="package"
+                href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/Kiteclef-0.1.0.0-x64.zip"
+                aria-label="Windows x64 便携 ZIP"
+                ><span>便携 ZIP</span><small>35.2 MB</small
+                ><span class="package-arrow" aria-hidden="true">↓</span></a
+              >
+            </div>
+          </article>
+          <article
+            id="download-windows-arm64"
+            class="platform-card"
+            tabindex="-1"
+          >
+            <div class="card-top">
+              <span class="device-icon windows" aria-hidden="true"><i></i></span
+              ><span class="recommendation" hidden></span>
+            </div>
+            <h3>Windows</h3>
+            <p class="architecture">ARM64</p>
+            <p class="package-desc">适用于搭载骁龙等 ARM 芯片的电脑。</p>
+            <div class="packages">
+              <a
+                class="package"
+                href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/Kiteclef-0.1.0.0-arm64.exe"
+                aria-label="Windows ARM64 安装包 EXE"
+                ><span>安装包 EXE</span><small>26.7 MB</small
+                ><span class="package-arrow" aria-hidden="true">↓</span></a
+              >
+              <a
+                class="package"
+                href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/Kiteclef-0.1.0.0-arm64.zip"
+                aria-label="Windows ARM64 便携 ZIP"
+                ><span>便携 ZIP</span><small>33.6 MB</small
+                ><span class="package-arrow" aria-hidden="true">↓</span></a
+              >
+            </div>
+          </article>
+          <article id="download-android" class="platform-card" tabindex="-1">
+            <div class="card-top">
+              <span class="device-icon android" aria-hidden="true"><i></i></span
+              ><span class="recommendation" hidden></span>
+            </div>
+            <h3>Android</h3>
+            <p class="architecture">APK</p>
+            <p class="package-desc">64 位 ARM 设备可选用较小的专版。</p>
+            <div class="packages">
+              <a
+                class="package"
+                href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/Kiteclef-android-arm64-v8a-release.apk"
+                aria-label="Android APK ARM64 推荐版"
+                ><span>ARM64 推荐版</span><small>25.2 MB</small
+                ><span class="package-arrow" aria-hidden="true">↓</span></a
+              >
+              <a
+                class="package"
+                href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/Kiteclef-android-universal-release.apk"
+                aria-label="Android APK 全架构通用版"
+                ><span>全架构通用版</span><small>61.0 MB</small
+                ><span class="package-arrow" aria-hidden="true">↓</span></a
+              >
+            </div>
+          </article>
+          <article id="download-ios" class="platform-card" tabindex="-1">
+            <div class="card-top">
+              <span class="device-icon phone" aria-hidden="true"><i></i></span
+              ><span class="recommendation" hidden></span>
+            </div>
+            <h3>iOS / Web</h3>
+            <p class="architecture">Safari PWA</p>
+            <p class="package-desc">
+              在 iPhone Safari 点分享，选「添加到主屏幕」即可独立全屏使用。
+            </p>
+            <div class="packages">
+              <a
+                class="package"
+                href="/app/"
+                aria-label="iOS Safari PWA 进入网页版"
+                ><span>进入网页版</span><small>PWA</small
+                ><span class="package-arrow" aria-hidden="true">↗</span></a
+              >
+            </div>
+          </article>
+        </div>
+        <div class="download-notes">
+          <p>
+            开源发布（AGPL-3.0）。下载后可对照 SHA256SUMS.txt 核验完整性。
+          </p>
+          <a
+            class="text-link"
+            href="https://github.com/zmnsQ/kiteclef/releases/download/v0.1.0/SHA256SUMS.txt"
+            >SHA256SUMS.txt 校验清单 <span aria-hidden="true">↗</span></a
+          >
+        </div>
+      </section>
+      <section class="features" aria-labelledby="features-title">
+        <div class="wrap">
+          <div class="section-heading">
+            <h2 id="features-title">远控能力</h2>
+          </div>
+          <dl class="feature-grid">
+            <div>
+              <dt>P2P 优先，零知识中转</dt>
+              <dd>
+                两端尽量直接相连。需要中转时，节点转发加密流量，媒体解密密钥保留在端点。
+              </dd>
+            </div>
+            <div>
+              <dt>六项实测状态 HUD</dt>
+              <dd>
+                随时查看连接方式、编码延迟、网络
+                RTT、解码延迟、帧率与画面分辨率。
+              </dd>
+            </div>
+            <div>
+              <dt>免密持久多标签终端</dt>
+              <dd>
+                经主机授权后打开独立 PTY
+                标签，离开时保留进程，重连后接续上次输出。
+              </dd>
+            </div>
+            <div>
+              <dt>融合桌面原生多窗</dt>
+              <dd>
+                将单个远端应用呈现在本地独立窗口，和桌面上的其他工具一起摆放。
+              </dd>
+            </div>
+            <div>
+              <dt>双栏文件与端口映射</dt>
+              <dd>
+                在已授权目录之间传输文件，也能把本地或远端的 TCP
+                端口映射到另一端。
+              </dd>
+            </div>
+            <div>
+              <dt>同一账号，双向协助</dt>
+              <dd>
+                同一台桌面设备既能发起连接，也能接受来访。跨账号用八位协助码，由接收方确认。
+              </dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap foot-inner">
+        <a class="brand compact" href="/"
+          ><img src="/assets/mark.png" width="28" height="28" alt="" /><b
+            >筝序</b
+          ><span class="brand-dot">·</span><i>Kiteclef</i></a
+        ><a href="https://github.com/zmnsQ/kiteclef/blob/v0.1.0/LICENSE"
+          >AGPL-3.0-only <span aria-hidden="true">↗</span></a
+        >
+      </div>
+    </footer>
+  </body>
+</html>

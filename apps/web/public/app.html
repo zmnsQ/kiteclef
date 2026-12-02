@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#B93F30" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" href="/assets/icon-192.png" />
+    <link rel="stylesheet" href="/assets/style.css" />
+    <title>网页版远控 · 筝序 Kiteclef</title>
+  </head>
+  <body>
+    <header class="mast">
+      <img src="/assets/mark.png" alt="" /><span
+        >筝序 <small>Kiteclef</small></span
+      ><a class="site-link" href="/#downloads">官网下载</a
+      ><button id="logout" hidden>退出账号</button>
+    </header>
+    <main>
+      <section id="auth">
+        <img class="hero" src="/assets/login_hero.jpg" alt="" />
+        <h1 id="authTitle">登录筝序</h1>
+        <form id="login">
+          <label
+            >邮箱<input
+              name="email"
+              type="email"
+              autocomplete="username"
+              required /></label
+          ><label
+            >密码<input
+              name="password"
+              type="password"
+              autocomplete="current-password"
+              required /></label
+          ><label id="inviteCode" hidden
+            >邀请码（按服务要求填写）<input
+              name="invite"
+              autocomplete="off" /></label
+          ><button class="primary" id="submit">登录</button>
+        </form>
+        <button id="switchAuth" class="link">注册新账号</button>
+        <details>
+          <summary>使用其他控制面</summary>
+          <form id="server">
+            <label
+              >服务地址<input
+                type="url"
+                name="url"
+                placeholder="https://" /></label
+            ><button>前往该服务</button>
+          </form>
+        </details>
+      </section>
+      <section id="home" hidden>
+        <div class="heading">
+          <h1>我的设备</h1>
+          <button id="refresh">刷新</button>
+        </div>
+        <div id="devices"></div>
+        <form id="assist" class="panel">
+          <h2>远程协助</h2>
+          <label
+            >对方的 8 位协助码<input
+              name="code"
+              inputmode="numeric"
+              autocomplete="off"
+              maxlength="8"
+              pattern="[0-9]{8}"
+              required
+              placeholder="0000 0000" /></label
+          ><button class="primary">发起协助</button>
+        </form>
+      </section>
+      <section id="remote" hidden>
+        <div class="heading">
+          <div>
+            <small>远程会话</small>
+            <h1 id="peer"></h1>
+          </div>
+          <button id="disconnect">断开</button>
+        </div>
+        <p id="verification" hidden></p>
+        <div class="screen">
+          <video
+            tabindex="0"
+            aria-label="远程画面与触控区"
+            id="video"
+            playsinline
+            autoplay
+            muted
+          ></video
+          ><span id="stage">等待授权</span>
+        </div>
+        <div class="tools">
+          <button id="sound">开启声音</button><button id="keyboard">键盘</button
+          ><button id="fullscreen">全屏</button>
+        </div>
+        <textarea
+          id="typing"
+          aria-label="远程键盘"
+          autocapitalize="off"
+          spellcheck="false"
+          autocomplete="off"
+          hidden
+        ></textarea>
+        <section class="panel metrics">
+          <h2>连接状态</h2>
+          <dl id="hud"></dl>
+        </section>
+      </section>
+      <aside id="install" hidden>
+        <button id="dismiss" aria-label="关闭安装引导">×</button
+        ><strong>添加到主屏幕</strong>
+        <p>轻点 Safari 底部的分享按钮，再选「添加到主屏幕」，即可全屏远控。</p>
+      </aside>
+      <p id="notice" role="status" aria-live="polite"></p>
+    </main>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

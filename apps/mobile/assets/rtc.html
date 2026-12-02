@@ -1,0 +1,212 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src blob: mediastream:">
+<style>*{margin:0;box-sizing:border-box}body{background:#161c23}video{width:100vw;height:100vh;object-fit:contain;display:block;visibility:hidden}</style></head>
+<body><video autoplay playsinline></video><script>/* MOBILE_AUDIO_LIBRARY */</script><script>
+'use strict';
+const post = (type, data = {}) => MobileRTC.postMessage(JSON.stringify({type, ...data}));
+const termLabel = 'rd.term.v1';
+const labels = ['rd.ctrl.v1','rd.motion.v1','rd.file.v1'];
+const channels = new Map(), video = document.querySelector('video');
+let oInput=false,roleHost=false, allowAudio=false, allowFiles=false, remoteFs=false, remotePad=false, remoteRestart=false;
+let iceGeneration=1, terminalScope=false;
+let pc, receiver, canvas, screenTrack, media, previousStats, timer, verified = false;
+const bytes64 = raw => btoa(Array.from(new Uint8Array(raw), n => String.fromCharCode(n)).join(''));
+const from64 = raw => Uint8Array.from(atob(raw), c => c.charCodeAt(0));
+function attach(dc, localTerminal=false) {
+  const terminal = dc.label===termLabel && localTerminal && !roleHost && terminalScope && verified &&
+    dc.ordered===true && dc.maxRetransmits==null && dc.maxPacketLifeTime==null && dc.protocol==='';
+  const optional = terminal || (dc.label==='rd.fs.v1' && allowFiles && remoteFs) || (dc.label==='rd.gamepad.v1' && !roleHost && remotePad);
+  if ((!labels.includes(dc.label) && !optional) || channels.has(dc.label)) { dc.close(); return; }
+  channels.set(dc.label, dc); dc.binaryType = 'arraybuffer';
+  dc.onopen = () => {
+    if(terminal){
+      post('extension',{label:dc.label,open:true,ordered:dc.ordered,
+        reliable:dc.maxRetransmits==null && dc.maxPacketLifeTime==null});return;
+    }
+    if(optional){post('extension',{label:dc.label,open:true});return;}
+    if (labels.every(k => channels.get(k)?.readyState === 'open')) post('channels');
+  };
+  dc.onclose = () => optional ? post('extension',{label:dc.label,open:false}) : post('disconnected');
+  dc.onmessage = e => {
+    if(optional) {
+      if (!verified) return;
+      if(terminal){
+        if(typeof e.data!=='string' || e.data.length>131072 || new TextEncoder().encode(e.data).length>131072) {dc.close();return;}
+        post('terminal',{wire:e.data});return;
+      }
+      if(dc.label==='rd.fs.v1' && typeof e.data==='string' && e.data.length<=64000) {
+        try {post('fs',{frame:JSON.parse(e.data)});} catch(_) {dc.close();}
+      } else if(dc.label==='rd.gamepad.v1' && e.data.byteLength===16) post('rumble',{data:bytes64(e.data)});
+      return;
+    }
+    if (typeof e.data === 'string') {
+      if (e.data.length <= 16384) post('message', {label:dc.label, frame:JSON.parse(e.data)});
+    } else if (dc.label === labels[2] && e.data.byteLength <= 65581) {
+      post('chunk', {data:bytes64(e.data)});
+    }
+  };
+}
+function bindH264(tx, sending=false) {
+  const endpoint=sending?window.RTCRtpSender:window.RTCRtpReceiver;
+  const list = endpoint?.getCapabilities?.('video')?.codecs || [];
+  const supported = list.filter(c => c.mimeType.toLowerCase() === 'video/h264');
+  if (!supported.length) throw Error(sending?'系统浏览器组件不支持 H.264 编码':'系统浏览器组件不支持 H.264 解码');
+  if (tx.setCodecPreferences) tx.setCodecPreferences(supported);
+}
+const measured = n => Number.isFinite(n) && n >= 0;
+function frameTimeMs(stream, duration, count) {
+  return stream && measured(stream[duration]) && Number.isSafeInteger(stream[count]) && stream[count]>0 ?
+    1000*stream[duration]/stream[count] : null;
+}
+function pathBadge(local, remote) {
+  const types=[local?.candidateType, remote?.candidateType];
+  if(types.includes('relay'))return 'relay';
+  if(!types.every(type=>['host','srflx','prflx'].includes(type)))return null;
+  return types.every(type=>type==='host')?'lan':'p2p';
+}
+function sampleStats(report, prior) {
+  const all=[...report.values()];
+  const video=all.find(s=>s.type==='inbound-rtp' && (s.kind || s.mediaType)==='video');
+  const sender=all.find(s=>s.type==='outbound-rtp' && (s.kind || s.mediaType)==='video');
+  const trans=report.get((video || sender)?.transportId) ||
+    all.find(s=>s.type==='transport' && s.selectedCandidatePairId);
+  const nominated=all.filter(s=>s.type==='candidate-pair' && s.nominated && s.state==='succeeded' &&
+    (!trans || !s.transportId || s.transportId===trans.id));
+  const pair=report.get(trans?.selectedCandidatePairId) || (nominated.length===1?nominated[0]:null);
+  const rtt=pair && measured(pair.currentRoundTripTime) && pair.responsesReceived!==0 ?
+    pair.currentRoundTripTime*1000 : null;
+  const delta=video && prior && video.id===prior.id && video.timestamp>prior.timestamp ?
+    video.timestamp-prior.timestamp : null;
+  const difference=key=>delta && measured(prior[key]) && measured(video[key]) && video[key]>=prior[key] ?
+    video[key]-prior[key] : null;
+  const bytes=difference('bytesReceived'), frames=difference('framesDecoded');
+  const fps=video && measured(video.framesPerSecond) && (video.framesPerSecond>0 || video.framesDecoded>0) ?
+    video.framesPerSecond : frames!==null && video.framesDecoded>0 ? frames*1000/delta : null;
+  return {video, values:{
+    path:pathBadge(report.get(pair?.localCandidateId), report.get(pair?.remoteCandidateId)),
+    network_ms:rtt, rttMs:rtt===null?null:Math.round(rtt),
+    decode_ms:frameTimeMs(video,'totalDecodeTime','framesDecoded'),
+    sender:{encode_ms:frameTimeMs(sender,'totalEncodeTime','framesEncoded'),
+      fps:sender && measured(sender.framesPerSecond) && sender.framesEncoded>0?sender.framesPerSecond:null,
+      width:sender?.frameWidth>0?sender.frameWidth:null,height:sender?.frameHeight>0?sender.frameHeight:null},
+    fps, bitrateMbps:bytes===null?null:bytes*0.008/delta,
+    width:video?.frameWidth>0?video.frameWidth:null,height:video?.frameHeight>0?video.frameHeight:null
+  }};
+}
+async function stats() {
+  const conn=pc, generation=iceGeneration;
+  const sample=sampleStats(await conn.getStats(), previousStats);
+  if(!verified || conn!==pc || generation!==iceGeneration)return;
+  previousStats=sample.video;
+  post('stats',{generation,...sample.values});
+}
+const commands = {
+ async init(o) {
+   if(typeof RTCPeerConnection!=='function' || typeof MediaStream!=='function' ||
+      typeof window.RTCRtpReceiver?.getCapabilities!=='function' || !window.crypto?.subtle)
+     throw Error('系统浏览器组件不支持安全 WebRTC，请更新后重试');
+   media = new MediaStream();
+   oInput=!!o.input;roleHost=!!o.host;terminalScope=!roleHost && o.terminal===true;allowAudio=!!o.audio;allowFiles=!!o.files;
+   pc = new RTCPeerConnection({iceServers:o.iceServers, bundlePolicy:'max-bundle', iceTransportPolicy:o.relay?'relay':'all'});
+   pc.onicecandidate=e=>{
+     if (!e.candidate && pc.iceGatheringState!=='complete') return;
+     const ufrag=(/^a=ice-ufrag:([^\r\n]+)/m.exec(pc.localDescription?.sdp || '')||[])[1];
+     post('ice',{generation:iceGeneration,ufrag,candidate:e.candidate?.toJSON() ?? null});
+   };
+   pc.onconnectionstatechange=()=>{ if(pc.connectionState==='failed') post('iceFailed'); else if(pc.connectionState==='closed') post('disconnected'); };
+   pc.ondatachannel=e=>attach(e.channel);
+   pc.ontrack=e=>{ media.addTrack(e.track); if(verified && (!window.mobileAudio || mobileAudio.playable(pc,e.track))) video.srcObject=new MediaStream(media.getTracks().filter(t=>!window.mobileAudio || mobileAudio.playable(pc,t))); };
+   if (!o.host) {
+     receiver=pc.addTransceiver('video',{direction:'recvonly'}); bindH264(receiver);
+     if (o.audio) pc.addTransceiver('audio',{direction:'recvonly'});
+     labels.forEach((name,i)=>attach(pc.createDataChannel(name,i===1?{ordered:false,maxRetransmits:0}:{})));
+   } else {
+     canvas=document.createElement('canvas'); canvas.width=o.width;canvas.height=o.height;
+     if (!canvas.captureStream) throw Error('系统未开放应用画面串流');
+     screenTrack=canvas.captureStream(8).getVideoTracks()[0];
+     screenTrack.enabled=false;
+   }
+   window.mobileAudio?.prepare(pc,roleHost,allowAudio);
+ },
+ async local(o) {
+   if (o.host) {
+     const tx = pc.getTransceivers().find(t=>t.receiver.track.kind==='video');
+     if (!tx || !screenTrack) throw Error('对方未请求视频');
+     await tx.sender.replaceTrack(screenTrack);tx.direction='sendonly';bindH264(tx,true);
+   }
+   window.mobileAudio?.prepare(pc,roleHost,allowAudio);
+   const desc=o.host?await pc.createAnswer():await pc.createOffer({iceRestart:!!o.restart});
+   if(o.host && /^m=video 0 .*\r?$/m.test(desc.sdp))throw Error('双方未协商可用的 H.264 编码格式');
+   if(iceGeneration!==(o.generation || 1)) previousStats=null;
+   iceGeneration=o.generation || 1;
+   await pc.setLocalDescription(desc);
+   let signed=window.mobileAudio?.signLocal(pc,desc.sdp) || desc.sdp;
+   if(!roleHost || remoteRestart) signed=signed.replace(/^m=/m,'a=x-rd-ice-restart:1\r\nm=');
+   if(allowFiles && (!roleHost || remoteFs)) signed=signed.replace(/^m=/m,'a=x-rd-fs:1\r\nm=');
+   if(!roleHost && o.input) signed=signed.replace(/^m=/m,'a=x-rd-gamepad:1\r\nm=');
+   return signed;
+ },
+ async remote(o) {
+   window.mobileAudio?.bindRemote(pc,o.sdp);
+   const header=o.sdp.split(/^m=/m)[0].split(/\r?\n/);
+   remoteRestart=header.includes('a=x-rd-ice-restart:1');
+   remoteFs=header.includes('a=x-rd-fs:1');remotePad=header.includes('a=x-rd-gamepad:1');
+   await pc.setRemoteDescription({type:o.type,sdp:o.sdp}); },
+ async add(o) { await pc.addIceCandidate(o.candidate?{candidate:o.candidate,sdpMid:o.mid,usernameFragment:o.ufrag}:null); },
+ async verify(o) {
+   const dtls=pc.sctp?.transport || pc.getTransceivers()[0]?.receiver.transport;
+   const der=dtls?.getRemoteCertificates?.()[0];
+   let bytes=der;
+   if (!bytes) {
+     const report=await pc.getStats();
+     const t=Array.from(report.values()).find(s=>s.type==='transport' && s.remoteCertificateId);
+     const cert=report.get(t?.remoteCertificateId); if(cert?.base64Certificate) bytes=from64(cert.base64Certificate);
+   }
+   if (!bytes) throw Error('系统未提供对端 DTLS 证书');
+   const digest=await crypto.subtle.digest('SHA-256',bytes);
+   const hex=Array.from(new Uint8Array(digest), n=>n.toString(16).padStart(2,'0')).join('');
+   if(hex!==o.fingerprint) throw Error('对端媒体证书不匹配');
+ },
+ async play() {
+   verified=true;video.style.visibility='visible';
+   window.mobileAudio?.activate(pc);
+   if(!roleHost && allowFiles && remoteFs && !channels.has('rd.fs.v1')) attach(pc.createDataChannel('rd.fs.v1'));
+   if(!roleHost && oInput && remotePad && !channels.has('rd.gamepad.v1')) attach(pc.createDataChannel('rd.gamepad.v1'));
+   if(screenTrack) screenTrack.enabled=true;
+   const allowedTracks=media.getTracks().filter(t=>!window.mobileAudio||mobileAudio.playable(pc,t));
+   if(allowedTracks.length) {video.srcObject=new MediaStream(allowedTracks); video.play().catch(()=>post('playbackBlocked'));}
+   timer=setInterval(()=>stats().catch(()=>{}),1000);return {microphone:window.mobileAudio?.available(pc)===true};
+ },
+ async draw(o) {
+   if(!verified || !canvas) return;
+   const img=new Image();img.src='data:image/jpeg;base64,'+o.data;await img.decode();
+   const ctx=canvas.getContext('2d'), scale=Math.min(canvas.width/img.width,canvas.height/img.height);
+   const w=img.width*scale,h=img.height*scale;ctx.fillStyle='#14181c';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,(canvas.width-w)/2,(canvas.height-h)/2,w,h);
+ },
+ async send(o) {
+   if(o.label===termLabel) throw Error('终端仅可通过已授权接口操作');
+   const dc=channels.get(o.label);if(!dc||dc.readyState!=='open') throw Error('数据通道已离线');
+   dc.send(o.bytes?from64(o.bytes):JSON.stringify(o.frame));
+ },
+ async terminalOpen(){
+   if(!verified || roleHost || !terminalScope || channels.has(termLabel))throw Error('终端通道不可用');
+   attach(pc.createDataChannel(termLabel,{ordered:true}),true);
+ },
+ async terminalSend(o){
+   const dc=channels.get(termLabel);
+   if(!verified || roleHost || !terminalScope || !dc || dc.readyState!=='open')throw Error('终端通道已断开');
+   if(typeof o.wire!=='string' || new TextEncoder().encode(o.wire).length>24576)throw Error('终端请求过大');
+   if(dc.bufferedAmount>262144)throw Error('终端通道繁忙');
+   dc.send(o.wire);
+ },
+ async terminalClose(){channels.get(termLabel)?.close();},
+ async microphone(o){return await window.mobileAudio.set(pc,o.enabled);},
+ async close(){window.mobileAudio?.close();clearInterval(timer);screenTrack?.stop();media?.getTracks().forEach(t=>t.stop());pc?.close();video.srcObject=null;}
+};
+window.runCommand=async(id,method,args)=>{
+ try{post('reply',{id,result:await commands[method](args) ?? null});}
+ catch(e){post('reply',{id,error:String(e.message || e)});}
+};
+window.addEventListener('rd-microphone-off',()=>post('microphoneOff'));
+post('loaded');
+</script></body></html>

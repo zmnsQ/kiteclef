@@ -1,0 +1,227 @@
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{path::PathBuf, time::Duration};
+use tokio::{process::Command, sync::oneshot};
+
+pub fn helper() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("RD_SCREEN_HELPER") {
+        return Ok(path.into());
+    }
+    if cfg!(windows) {
+        return Ok(std::env::current_exe()?.with_file_name("rd-platform.exe"));
+    }
+    bail!("CAPABILITY_UNAVAILABLE: screen helper unavailable")
+}
+pub async fn query(args: &[&str]) -> Result<Value> {
+    let timeout = match args.first().copied() {
+        Some("--probe") => 150,
+        Some("--virtual-create" | "--virtual-remove") => 40,
+        _ => 18,
+    };
+    let output = tokio::time::timeout(
+        Duration::from_secs(timeout),
+        Command::new(helper()?)
+            .args(args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("platform query timed out")??;
+    ensure!(
+        output.status.success(),
+        "CAPABILITY_UNAVAILABLE: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+pub const MODES: [(u32, u32); 4] = [(320, 180), (1920, 1080), (2560, 1440), (3840, 2160)];
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Profile {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    pub codec: String,
+}
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 18_000_000,
+            codec: "h264".into(),
+        }
+    }
+}
+impl Profile {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            MODES.contains(&(self.width, self.height))
+                && matches!(self.fps, 30 | 60)
+                && matches!(self.codec.as_str(), "h264" | "hevc")
+                && (100_000..=100_000_000).contains(&self.bitrate),
+            "CAPABILITY_UNAVAILABLE: unsupported RTC profile"
+        );
+        Ok(())
+    }
+    pub fn format(&self) -> Value {
+        json!({"width":self.width,"height":self.height,"fps":self.fps,"codec":self.codec,"depth":8,"chroma":"420","hdr":false})
+    }
+}
+pub fn formats() -> Vec<Value> {
+    formats_for(false)
+}
+pub fn bitrate_for(width: u32) -> u32 {
+    match width {
+        3840 => 45_000_000,
+        2560 => 28_000_000,
+        1920 => 18_000_000,
+        _ => 800_000,
+    }
+}
+pub fn formats_for(hevc: bool) -> Vec<Value> {
+    let mut formats: Vec<Value> = MODES
+        .into_iter()
+        .flat_map(|(width, height)| {
+            [60, 30].map(|fps| {
+                Profile {
+                    width,
+                    height,
+                    fps,
+                    ..Profile::default()
+                }
+                .format()
+            })
+        })
+        .collect();
+    if hevc {
+        let hevc = formats
+            .iter()
+            .cloned()
+            .map(|mut f| {
+                f["codec"] = json!("hevc");
+                f
+            })
+            .collect::<Vec<_>>();
+        formats.extend(hevc);
+    }
+    formats
+}
+#[derive(Clone, Default, Debug)]
+pub struct CaptureSettings {
+    pub display: Option<String>,
+    pub profile: Profile,
+}
+impl CaptureSettings {
+    pub async fn fit(&mut self) -> Result<()> {
+        self.profile.validate()?;
+        let all = query(&["--displays"]).await?;
+        let id = self.choose_display(&all)?;
+        let probe = query(&[
+            "--preflight",
+            "--display",
+            &id,
+            "--width",
+            &self.profile.width.to_string(),
+            "--height",
+            &self.profile.height.to_string(),
+            "--codec",
+            &self.profile.codec,
+            "--fps",
+            &self.profile.fps.to_string(),
+        ])
+        .await?;
+        ensure!(
+            probe["screen"] == true
+                && probe["supported"] == true
+                && (self.profile.codec == "h264" || probe["codec"] == self.profile.codec),
+            "CAPABILITY_UNAVAILABLE: hardware encoder rejected the requested profile"
+        );
+        self.display = Some(id);
+        Ok(())
+    }
+    fn choose_display(&self, all: &Value) -> Result<String> {
+        let d = all["displays"]
+            .as_array()
+            .context("missing displays")?
+            .iter()
+            .find(|v| match &self.display {
+                Some(id) => v["display_id"] == id.as_str(),
+                None => v["primary"] == true,
+            })
+            .context("CAPABILITY_UNAVAILABLE: display disconnected")?;
+        ensure!(
+            d["width"].as_u64().unwrap_or(0) >= self.profile.width as u64
+                && d["height"].as_u64().unwrap_or(0) >= self.profile.height as u64,
+            "CAPABILITY_UNAVAILABLE: profile exceeds display pixels"
+        );
+        if let Some(hz) = d["refresh_hz"].as_f64().filter(|n| *n > 0.0) {
+            ensure!(
+                hz + 0.1 >= f64::from(self.profile.fps),
+                "CAPABILITY_UNAVAILABLE: requested frame rate exceeds display refresh"
+            );
+        }
+        Ok(d["display_id"]
+            .as_str()
+            .context("missing display id")?
+            .to_owned())
+    }
+}
+pub struct SwitchCapture {
+    pub settings: CaptureSettings,
+    pub reply: oneshot::Sender<Result<()>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_surface_never_falls_back_to_another_monitor() {
+        let listed = json!({"displays":[{"display_id":"laptop","width":1920,"height":1080,"refresh_hz":59.94,"primary":true},{"display_id":"tv","width":3840,"height":2160,"refresh_hz":30.0}]});
+        let mut config = CaptureSettings::default();
+        assert_eq!(config.choose_display(&listed).unwrap(), "laptop");
+        config.display = Some("tv".into());
+        assert!(config.choose_display(&listed).is_err());
+        config.display = Some("removed".into());
+        assert!(config.choose_display(&listed).is_err());
+        config.display = None;
+        config.profile.width = 3840;
+        config.profile.height = 2160;
+        assert!(config.choose_display(&listed).is_err());
+    }
+    #[test]
+    fn rtc_profiles_match_negotiable_formats() {
+        assert_eq!(formats().len(), 8);
+        assert_eq!(formats_for(true).len(), 16);
+        assert_eq!(
+            formats_for(true)
+                .iter()
+                .filter(|f| f["codec"] == "hevc")
+                .count(),
+            8
+        );
+        assert_eq!(
+            [1920, 2560, 3840].map(bitrate_for),
+            [18_000_000, 28_000_000, 45_000_000]
+        );
+        assert_eq!(formats()[0], super::super::format());
+        for f in formats() {
+            assert_eq!(f["codec"], "h264");
+            assert!(f["fps"] == 60 || f["fps"] == 30);
+        }
+        assert!(Profile {
+            bitrate: 101_000_000,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(Profile {
+            codec: "av1".into(),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+    }
+}

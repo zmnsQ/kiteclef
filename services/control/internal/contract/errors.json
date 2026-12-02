@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "codes": {
+    "INVALID_MESSAGE": {
+      "http_status": 400,
+      "retry": "never",
+      "meaning": "字段、编码或消息格式错误"
+    },
+    "VERSION_UNSUPPORTED": {
+      "http_status": 400,
+      "retry": "never",
+      "meaning": "版本不受支持"
+    },
+    "UNAUTHENTICATED": {
+      "http_status": 401,
+      "retry": "refresh",
+      "meaning": "令牌、登录凭据或设备证明无效"
+    },
+    "FORBIDDEN": {
+      "http_status": 403,
+      "retry": "never",
+      "meaning": "所有权、权限、设备配对或授权校验失败"
+    },
+    "NOT_FOUND": {
+      "http_status": 404,
+      "retry": "never",
+      "meaning": "资源不存在或对调用者不可见"
+    },
+    "CONFLICT": {
+      "http_status": 409,
+      "retry": "resync",
+      "meaning": "幂等键内容冲突、版本或状态冲突"
+    },
+    "STALE_GENERATION": {
+      "http_status": 409,
+      "retry": "resync",
+      "meaning": "会话代际过期或跳号"
+    },
+    "EXPIRED": {
+      "http_status": 410,
+      "retry": "renew",
+      "meaning": "票据、挑战、会话或临时授权失效"
+    },
+    "CAPABILITY_UNAVAILABLE": {
+      "http_status": 422,
+      "retry": "renegotiate",
+      "meaning": "能力、媒体模式或路径不可用"
+    },
+    "DEVICE_OFFLINE": {
+      "http_status": 409,
+      "retry": "later",
+      "meaning": "目标设备或授权唤醒代理离线"
+    },
+    "RATE_LIMITED": {
+      "http_status": 429,
+      "retry": "backoff",
+      "meaning": "频率、配额或并发超过限制"
+    },
+    "RELAY_UNAVAILABLE": {
+      "http_status": 503,
+      "retry": "later",
+      "meaning": "没有可用中转资源"
+    },
+    "UNAVAILABLE": {
+      "http_status": 503,
+      "retry": "later",
+      "meaning": "服务暂不可用"
+    }
+  }
+}

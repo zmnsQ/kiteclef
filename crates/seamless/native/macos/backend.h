@@ -1,0 +1,14 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+// status 0 = ok, 1 = not found, 2 = permission denied, 3 = unsupported, 4 = failed.
+typedef struct {
+    int32_t status;
+    uint32_t width, height, stride;
+    void *bytes;
+    size_t length;
+} RdMacResult;
+
+RdMacResult rd_mac_window(int32_t op, uint32_t window, int32_t pid, int64_t a, int64_t b,
+                          const char *bundle);
+void rd_mac_free(void *bytes);

@@ -1,0 +1,879 @@
+{
+  "hardware": "Apple Silicon, macOS 27.2.1, 5120x2880 at 60 Hz",
+  "fixture": "moving 320x180 AppKit window, ScreenCaptureKit hardware-scaled to the negotiated native size",
+  "release_runs": [
+    {
+      "source": "synthetic",
+      "connect_to_first_copy_ms": 716.5,
+      "build_mode": "release",
+      "window_visible": true,
+      "audio_dropped": 0,
+      "render_fps": 43.98075213843023,
+      "height": 180,
+      "audio_running": true,
+      "width": 320,
+      "audio_pending": 4,
+      "video_connected": true,
+      "codec": "h264",
+      "audio_queued_ms": 80.0,
+      "decoded_frames": 110,
+      "app_active": true,
+      "decode_errors": 0,
+      "muted": true,
+      "first_copy_ms": 67.24658334860578,
+      "presented_frames": 78,
+      "hardware_decode": true,
+      "audio_error": "",
+      "audio_played": 88
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "bitrate": 18000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 29.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 28.7,
+          "texture_fps": 28.7,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 30.6,
+          "texture_fps": 29.7,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 29.9,
+          "texture_fps": 29.9,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 28.8,
+          "capture_epoch": 1
+        }
+      ],
+      "steady_texture_fps": 29.5,
+      "steady_host_fps": 30.1,
+      "decode_fps": 29.3,
+      "texture_fps": 29.3,
+      "switch_verified_ms": 796,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.03,
+      "presented_frames": 158
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrate": 18000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 60.2,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 60.3,
+          "texture_fps": 59.3,
+          "capture_epoch": 2
+        },
+        {
+          "host_fps": 59.5,
+          "texture_fps": 58.5,
+          "capture_epoch": 2
+        },
+        {
+          "host_fps": 60.5,
+          "texture_fps": 58.6,
+          "capture_epoch": 2
+        },
+        {
+          "host_fps": 60.3,
+          "texture_fps": 59.3,
+          "capture_epoch": 2
+        }
+      ],
+      "steady_texture_fps": 58.8,
+      "steady_host_fps": 60.1,
+      "decode_fps": 58.7,
+      "texture_fps": 58.9,
+      "switch_verified_ms": 906,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.04,
+      "presented_frames": 414
+    },
+    {
+      "width": 2560,
+      "height": 1440,
+      "fps": 30,
+      "bitrate": 28000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 29.7,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 29.8,
+          "texture_fps": 27.8,
+          "capture_epoch": 3
+        },
+        {
+          "host_fps": 29.7,
+          "texture_fps": 29.7,
+          "capture_epoch": 3
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 29.8,
+          "capture_epoch": 3
+        },
+        {
+          "host_fps": 29.7,
+          "texture_fps": 32.6,
+          "capture_epoch": 3
+        }
+      ],
+      "steady_texture_fps": 30.7,
+      "steady_host_fps": 29.7,
+      "decode_fps": 30.0,
+      "texture_fps": 30.0,
+      "switch_verified_ms": 942,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.04,
+      "presented_frames": 559
+    },
+    {
+      "width": 2560,
+      "height": 1440,
+      "fps": 60,
+      "bitrate": 28000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 60.0,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 60.4,
+          "texture_fps": 59.4,
+          "capture_epoch": 4
+        },
+        {
+          "host_fps": 59.6,
+          "texture_fps": 58.6,
+          "capture_epoch": 4
+        },
+        {
+          "host_fps": 60.4,
+          "texture_fps": 58.5,
+          "capture_epoch": 4
+        },
+        {
+          "host_fps": 59.4,
+          "texture_fps": 58.4,
+          "capture_epoch": 4
+        }
+      ],
+      "steady_texture_fps": 58.5,
+      "steady_host_fps": 59.8,
+      "decode_fps": 58.7,
+      "texture_fps": 58.7,
+      "switch_verified_ms": 879,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.04,
+      "presented_frames": 810
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "fps": 30,
+      "bitrate": 45000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 29.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 28.8,
+          "texture_fps": 27.8,
+          "capture_epoch": 5
+        },
+        {
+          "host_fps": 29.7,
+          "texture_fps": 29.7,
+          "capture_epoch": 5
+        },
+        {
+          "host_fps": 29.7,
+          "texture_fps": 29.7,
+          "capture_epoch": 5
+        },
+        {
+          "host_fps": 30.8,
+          "texture_fps": 32.8,
+          "capture_epoch": 5
+        }
+      ],
+      "steady_texture_fps": 30.7,
+      "steady_host_fps": 30.1,
+      "decode_fps": 30.0,
+      "texture_fps": 30.0,
+      "switch_verified_ms": 809,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.03,
+      "presented_frames": 954
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "fps": 60,
+      "bitrate": 45000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 59.9,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 59.7,
+          "texture_fps": 58.7,
+          "capture_epoch": 6
+        },
+        {
+          "host_fps": 59.3,
+          "texture_fps": 55.3,
+          "capture_epoch": 6
+        },
+        {
+          "host_fps": 60.5,
+          "texture_fps": 57.5,
+          "capture_epoch": 6
+        },
+        {
+          "host_fps": 59.9,
+          "texture_fps": 58.9,
+          "capture_epoch": 6
+        }
+      ],
+      "steady_texture_fps": 57.2,
+      "steady_host_fps": 59.9,
+      "decode_fps": 58.9,
+      "texture_fps": 57.6,
+      "switch_verified_ms": 1103,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.03,
+      "presented_frames": 1199
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "bitrate": 18000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 29.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 28.7,
+          "texture_fps": 28.7,
+          "capture_epoch": 7
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 29.8,
+          "capture_epoch": 7
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 28.8,
+          "capture_epoch": 7
+        },
+        {
+          "host_fps": 31.0,
+          "texture_fps": 33.9,
+          "capture_epoch": 7
+        }
+      ],
+      "steady_texture_fps": 30.8,
+      "steady_host_fps": 30.2,
+      "decode_fps": 30.1,
+      "texture_fps": 30.3,
+      "switch_verified_ms": 963,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.03,
+      "presented_frames": 1345
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrate": 18000000,
+      "codec": "h264",
+      "build_mode": "release",
+      "host_fps": 59.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 59.7,
+          "texture_fps": 55.7,
+          "capture_epoch": 8
+        },
+        {
+          "host_fps": 59.9,
+          "texture_fps": 58.9,
+          "capture_epoch": 8
+        },
+        {
+          "host_fps": 59.8,
+          "texture_fps": 58.8,
+          "capture_epoch": 8
+        },
+        {
+          "host_fps": 59.8,
+          "texture_fps": 58.8,
+          "capture_epoch": 8
+        }
+      ],
+      "steady_texture_fps": 58.8,
+      "steady_host_fps": 59.8,
+      "decode_fps": 58.6,
+      "texture_fps": 58.1,
+      "switch_verified_ms": 872,
+      "connect_to_first_copy_ms": 1342.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 12,
+      "sample_seconds": 4.01,
+      "presented_frames": 1590
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "bitrate": 18000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 29.9,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 29.9,
+          "texture_fps": 28.9,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 29.9,
+          "texture_fps": 28.9,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 29.8,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 29.9,
+          "texture_fps": 32.9,
+          "capture_epoch": 1
+        }
+      ],
+      "steady_texture_fps": 30.5,
+      "steady_host_fps": 29.9,
+      "decode_fps": 30.1,
+      "texture_fps": 30.1,
+      "switch_verified_ms": 1099,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.02,
+      "presented_frames": 150
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrate": 18000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 59.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 58.7,
+          "texture_fps": 53.7,
+          "capture_epoch": 2
+        },
+        {
+          "host_fps": 60.6,
+          "texture_fps": 39.8,
+          "capture_epoch": 2
+        },
+        {
+          "host_fps": 59.8,
+          "texture_fps": 34.9,
+          "capture_epoch": 2
+        },
+        {
+          "host_fps": 59.9,
+          "texture_fps": 36.0,
+          "capture_epoch": 2
+        }
+      ],
+      "steady_texture_fps": 36.9,
+      "steady_host_fps": 60.1,
+      "decode_fps": 58.5,
+      "texture_fps": 41.1,
+      "switch_verified_ms": 856,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.02,
+      "presented_frames": 327
+    },
+    {
+      "width": 2560,
+      "height": 1440,
+      "fps": 30,
+      "bitrate": 28000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 29.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 28.9,
+          "texture_fps": 28.9,
+          "capture_epoch": 3
+        },
+        {
+          "host_fps": 30.8,
+          "texture_fps": 28.8,
+          "capture_epoch": 3
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 28.8,
+          "capture_epoch": 3
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 29.8,
+          "capture_epoch": 3
+        }
+      ],
+      "steady_texture_fps": 29.1,
+      "steady_host_fps": 30.1,
+      "decode_fps": 29.1,
+      "texture_fps": 29.1,
+      "switch_verified_ms": 815,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.02,
+      "presented_frames": 461
+    },
+    {
+      "width": 2560,
+      "height": 1440,
+      "fps": 60,
+      "bitrate": 28000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 59.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 58.7,
+          "texture_fps": 53.7,
+          "capture_epoch": 4
+        },
+        {
+          "host_fps": 60.7,
+          "texture_fps": 55.7,
+          "capture_epoch": 4
+        },
+        {
+          "host_fps": 59.8,
+          "texture_fps": 54.8,
+          "capture_epoch": 4
+        },
+        {
+          "host_fps": 59.9,
+          "texture_fps": 56.9,
+          "capture_epoch": 4
+        }
+      ],
+      "steady_texture_fps": 55.8,
+      "steady_host_fps": 60.1,
+      "decode_fps": 58.5,
+      "texture_fps": 55.3,
+      "switch_verified_ms": 781,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.02,
+      "presented_frames": 698
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "fps": 30,
+      "bitrate": 45000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 30.1,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 29.8,
+          "texture_fps": 27.8,
+          "capture_epoch": 5
+        },
+        {
+          "host_fps": 29.8,
+          "texture_fps": 29.8,
+          "capture_epoch": 5
+        },
+        {
+          "host_fps": 29.9,
+          "texture_fps": 28.9,
+          "capture_epoch": 5
+        },
+        {
+          "host_fps": 30.8,
+          "texture_fps": 29.8,
+          "capture_epoch": 5
+        }
+      ],
+      "steady_texture_fps": 29.5,
+      "steady_host_fps": 30.2,
+      "decode_fps": 29.1,
+      "texture_fps": 29.1,
+      "switch_verified_ms": 891,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.02,
+      "presented_frames": 837
+    },
+    {
+      "width": 3840,
+      "height": 2160,
+      "fps": 60,
+      "bitrate": 45000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 58.5,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 58.7,
+          "texture_fps": 51.8,
+          "capture_epoch": 6
+        },
+        {
+          "host_fps": 58.7,
+          "texture_fps": 54.7,
+          "capture_epoch": 6
+        },
+        {
+          "host_fps": 58.9,
+          "texture_fps": 57.9,
+          "capture_epoch": 6
+        },
+        {
+          "host_fps": 57.7,
+          "texture_fps": 56.7,
+          "capture_epoch": 6
+        }
+      ],
+      "steady_texture_fps": 56.4,
+      "steady_host_fps": 58.4,
+      "decode_fps": 57.2,
+      "texture_fps": 55.3,
+      "switch_verified_ms": 884,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.02,
+      "presented_frames": 1075
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 30,
+      "bitrate": 18000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 29.1,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 28.9,
+          "texture_fps": 28.9,
+          "capture_epoch": 7
+        },
+        {
+          "host_fps": 29.9,
+          "texture_fps": 28.9,
+          "capture_epoch": 7
+        },
+        {
+          "host_fps": 28.9,
+          "texture_fps": 28.9,
+          "capture_epoch": 7
+        },
+        {
+          "host_fps": 28.8,
+          "texture_fps": 28.8,
+          "capture_epoch": 7
+        }
+      ],
+      "steady_texture_fps": 28.9,
+      "steady_host_fps": 29.2,
+      "decode_fps": 28.6,
+      "texture_fps": 28.9,
+      "switch_verified_ms": 814,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.02,
+      "presented_frames": 1214
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrate": 18000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 58.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 56.5,
+          "texture_fps": 53.5,
+          "capture_epoch": 8
+        },
+        {
+          "host_fps": 58.7,
+          "texture_fps": 57.7,
+          "capture_epoch": 8
+        },
+        {
+          "host_fps": 59.2,
+          "texture_fps": 56.3,
+          "capture_epoch": 8
+        },
+        {
+          "host_fps": 60.6,
+          "texture_fps": 58.6,
+          "capture_epoch": 8
+        }
+      ],
+      "steady_texture_fps": 57.5,
+      "steady_host_fps": 59.5,
+      "decode_fps": 57.3,
+      "texture_fps": 56.5,
+      "switch_verified_ms": 1009,
+      "connect_to_first_copy_ms": 1179.4,
+      "window_visible": true,
+      "app_active": false,
+      "native_start_ms": 21,
+      "sample_seconds": 4.03,
+      "presented_frames": 1460
+    }
+  ],
+  "hevc_1080_same_window_before_after": [
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrate": 18000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 57.8,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 58.7,
+          "texture_fps": 53.7,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 56.7,
+          "texture_fps": 55.7,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 57.9,
+          "texture_fps": 55.9,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 57.7,
+          "texture_fps": 55.7,
+          "capture_epoch": 1
+        }
+      ],
+      "steady_texture_fps": 55.8,
+      "steady_host_fps": 57.4,
+      "decode_fps": 56.5,
+      "texture_fps": 55.3,
+      "switch_verified_ms": 656,
+      "connect_to_first_copy_ms": 1400.9,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 80,
+      "sample_seconds": 4.02,
+      "presented_frames": 256
+    },
+    {
+      "width": 1920,
+      "height": 1080,
+      "fps": 60,
+      "bitrate": 18000000,
+      "codec": "hevc",
+      "build_mode": "release",
+      "host_fps": 59.7,
+      "packet_gaps": 0,
+      "queue_drops": 0,
+      "recovery_drops": 0,
+      "per_second": [
+        {
+          "host_fps": 58.6,
+          "texture_fps": 55.6,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 60.6,
+          "texture_fps": 58.6,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 59.8,
+          "texture_fps": 58.8,
+          "capture_epoch": 1
+        },
+        {
+          "host_fps": 59.6,
+          "texture_fps": 58.6,
+          "capture_epoch": 1
+        }
+      ],
+      "steady_texture_fps": 58.7,
+      "steady_host_fps": 60.0,
+      "decode_fps": 58.4,
+      "texture_fps": 57.9,
+      "switch_verified_ms": 765,
+      "connect_to_first_copy_ms": 1297.8,
+      "window_visible": true,
+      "app_active": true,
+      "native_start_ms": 12,
+      "sample_seconds": 4.02,
+      "presented_frames": 270
+    }
+  ],
+  "desk_app_synthetic": {
+    "ok": true,
+    "mode": "DeskApp",
+    "source": "synthetic",
+    "path": {
+      "badge": "LAN",
+      "local_type": "host",
+      "remote_type": "host",
+      "rtt_ms": 1.0060419999999999
+    },
+    "dtls_verified": true,
+    "texture_in_session_widget": true,
+    "scope": [
+      "view",
+      "audio"
+    ],
+    "observation_ms": 1591,
+    "video_connected": true,
+    "presented_frames": 47,
+    "width": 320,
+    "hardware_decode": true,
+    "first_copy_ms": 62.22654163138941,
+    "audio_played": 40,
+    "height": 180,
+    "muted": true,
+    "decoded_frames": 52,
+    "audio_pending": 4,
+    "decode_errors": 0,
+    "app_active": false,
+    "audio_running": true,
+    "render_fps": 57.66670784293698,
+    "codec": "h264",
+    "audio_error": "",
+    "audio_queued_ms": 80.0,
+    "audio_dropped": 0,
+    "window_visible": true
+  }
+}

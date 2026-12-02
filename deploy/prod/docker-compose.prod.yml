@@ -1,0 +1,89 @@
+name: remotedesktop-prod
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: control
+      POSTGRES_DB: control
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "control", "-d", "control"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  control:
+    build:
+      context: ../../services/control
+      dockerfile: ../../deploy/control/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    extra_hosts:
+      - "relay-host:host-gateway"
+    environment:
+      CONTROL_ADDR: 127.0.0.1:8080
+      TRUSTED_PROXY_IP: 127.0.0.1
+      DATABASE_URL: "postgres://control:${PG_PASSWORD:?}@postgres:5432/control?sslmode=disable"
+      CONTROL_KEY: ${CONTROL_KEY:?}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?}
+      REGISTRATION_MODE: ${REGISTRATION_MODE:-invite}
+      SEED_EMAIL: ${SEED_EMAIL:-}
+      SEED_PASSWORD: ${SEED_PASSWORD:-}
+      REGISTRATION_INVITE_CODES: ${REGISTRATION_INVITE_CODES:-}
+      STUN_URLS: ${STUN_URLS:?}
+      RELAY_NODES_JSON: ${RELAY_NODES_JSON:?}
+      RELAY_MONTHLY_QUOTA: ${RELAY_MONTHLY_QUOTA:-1000}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    network_mode: service:control
+    depends_on:
+      control:
+        condition: service_healthy
+        restart: true
+    environment:
+      DOMAIN: ${DOMAIN:?}
+      ACME_EMAIL: ${ACME_EMAIL:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+  coturn:
+    image: coturn/coturn:4.7.0
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp
+      - /var/lib/coturn
+    environment:
+      TURN_SECRET: ${TURN_SECRET:?}
+      PUBLIC_IP: ${PUBLIC_IP:?}
+      TURN_BIND_IP: ${TURN_BIND_IP:?}
+      DOMAIN: ${DOMAIN:?}
+    volumes:
+      - ./start-turn.sh:/opt/rd/start-turn.sh:ro
+      - ./turnserver.conf:/opt/rd/turnserver.conf:ro
+    entrypoint: ["/bin/sh","/opt/rd/start-turn.sh"]
+volumes:
+  pgdata: {}
+  caddydata: {}
+  caddyconfig: {}

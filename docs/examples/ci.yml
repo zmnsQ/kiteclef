@@ -1,0 +1,197 @@
+name: Kiteclef CI
+on:
+  workflow_dispatch:
+    inputs:
+      windows_arm_runner:
+        description: Runner for the Windows ARM64 Release
+        type: choice
+        default: windows-latest
+        options:
+          - windows-latest
+          - windows-11-arm
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macos
+          - os: windows-latest
+            label: windows-x64
+            arch: x64
+            target: x86_64-pc-windows-msvc
+          - os: ${{ inputs.windows_arm_runner }}
+            label: windows-arm64
+            arch: arm64
+            target: aarch64-pc-windows-msvc
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/control/go.mod
+          cache-dependency-path: services/control/go.sum
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: subosito/flutter-action@v2
+        if: runner.os != 'Windows' || runner.arch != 'ARM64'
+        with:
+          channel: stable
+          flutter-version: '3.50.1'
+          cache: true
+      - name: Bootstrap native Flutter on Windows ARM64
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          # The 3.50.1 Windows release manifest lists only an x64 SDK ZIP.
+          $sdk = Join-Path $env:RUNNER_TEMP 'flutter-arm64'
+          git clone --depth 1 --branch 3.50.1 https://github.com/flutter/flutter.git $sdk
+          if ($LASTEXITCODE -ne 0 -or (git -C $sdk rev-parse HEAD) -ne 'ae9b586f34a8443573f82ef57c3bf914a908cbf7') { throw 'Unexpected Flutter revision' }
+          $env:FLUTTER_HOST_ARCH = 'arm64'
+          & "$sdk/bin/flutter.bat" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Flutter ARM64 bootstrap failed' }
+          "$sdk/bin" >> $env:GITHUB_PATH
+          "FLUTTER_ROOT=$sdk" >> $env:GITHUB_ENV
+      - name: Prepare Windows native codec toolchain
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio Desktop C++ workload is required' }
+          if ('${{ matrix.arch }}' -eq 'arm64') {
+            $component = 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+            $installed = & $vswhere -products '*' -requires $component -property installationPath
+            if ($vs -notin $installed) {
+              $setup = Join-Path (Split-Path $vswhere) 'setup.exe'
+              $process = Start-Process $setup -ArgumentList "modify --installPath `"$vs`" --add $component --quiet --norestart" -PassThru -Wait
+              if ($process.ExitCode -notin 0,3010) { throw "Visual Studio Installer exited $($process.ExitCode)" }
+              if ($vs -notin (& $vswhere -products '*' -requires $component -property installationPath)) { throw 'ARM64 toolset missing after installation' }
+            }
+          }
+          $vsVersion = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          $cmake = (Get-Command cmake.exe -CommandType Application | Select-Object -First 1).Source.Replace('\','/')
+          & $cmake --version
+          "CMAKE=$cmake" >> $env:GITHUB_ENV
+          "CMAKE_VS_MAJOR=$(([version]$vsVersion).Major)" >> $env:GITHUB_ENV
+          if ($env:RUNNER_ARCH -eq 'ARM64') { exit 0 }
+          $asm = (Get-Command nasm.exe -ErrorAction SilentlyContinue).Source
+          if (!$asm) {
+            choco install nasm -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
+            $asm = @((Get-Command nasm.exe -ErrorAction SilentlyContinue).Source, "$env:ProgramFiles\NASM\nasm.exe", "${env:ProgramFiles(x86)}\NASM\nasm.exe", "$env:LOCALAPPDATA\bin\NASM\nasm.exe") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (!$asm) { throw 'NASM was not located after installation' }
+          (Split-Path $asm) >> $env:GITHUB_PATH
+          & $asm -v
+      - name: Go control on Windows x64
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $candidates = @((Get-Command gcc.exe -ErrorAction SilentlyContinue).Source, 'C:\mingw64\bin\gcc.exe', 'C:\msys64\ucrt64\bin\gcc.exe', 'C:\msys64\mingw64\bin\gcc.exe')
+          $gcc = $candidates | Where-Object {
+            $_ -and (Test-Path $_) -and ((& $_ -dumpmachine) -eq 'x86_64-w64-mingw32') -and (Test-Path (& $_ --print-file-name=libsynchronization.a))
+          } | Select-Object -First 1
+          if (!$gcc) { throw 'Go race tests require x64 MinGW-w64 with libsynchronization.a' }
+          $env:CC = 'gcc'
+          $env:CGO_ENABLED = '1'
+          $env:Path = "$(Split-Path $gcc);$env:Path"
+          Set-Location services/control
+          go test -race -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go vet ./...
+      - name: Go control on native Windows ARM64
+        if: matrix.arch == 'arm64' && runner.arch == 'ARM64'
+        working-directory: services/control
+        run: |
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go vet ./...
+      - name: Go control on macOS
+        if: runner.os == 'macOS'
+        working-directory: services/control
+        run: |
+          go test -race -count=1 ./...
+          go vet ./...
+      - name: Build native nodes and exercise Rust tests
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "$CMAKE" --help | grep -F "Visual Studio $CMAKE_VS_MAJOR "
+          fi
+          cargo build --locked -p rd-host -p rd-viewer -p rd-platform -p rd-seamless
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace -- -D warnings
+        shell: bash
+      - name: Compile and lint ARM64 Rust tests on the x64 cross-builder
+        if: matrix.arch == 'arm64' && runner.arch == 'X64'
+        shell: bash
+        run: |
+          cargo test --locked --workspace --target aarch64-pc-windows-msvc --no-run
+          cargo clippy --locked --workspace --target aarch64-pc-windows-msvc -- -D warnings
+      - name: Analyze and exercise Flutter, Go and Rust together
+        working-directory: apps/client
+        shell: bash
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test --reporter expanded
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        working-directory: apps/client
+        run: |
+          flutter build macos --release
+          codesign --verify --deep --strict build/macos/Build/Products/Release/remote_desktop.app
+      - name: Locate Inno Setup 6
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --version=6.7.4 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+      - name: Build and package the Windows Release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\deploy\windows\package.ps1 -Arch ${{ matrix.arch }} -Format All -Version 0.1.0.1 -OutputDir "$env:RUNNER_TEMP/kiteclef-output"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: Kiteclef-${{ matrix.label }}
+          path: ${{ runner.temp }}/kiteclef-output/Kiteclef-0.1.0.1-${{ matrix.arch }}.*
+          if-no-files-found: error
+          compression-level: 0
+
+  mobile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/control/go.mod
+          cache-dependency-path: services/control/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test --reporter expanded

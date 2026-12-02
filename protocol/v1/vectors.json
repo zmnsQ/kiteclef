@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "purpose": "Static interoperability vectors; fixture timestamps do not grant authority.",
+  "device_keys": {
+    "00000000-0000-4000-8000-000000000001": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+    "00000000-0000-4000-8000-000000000002": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+  },
+  "register": {
+    "challenge": {
+      "purpose": "register",
+      "account_id": "00000000-0000-4000-8000-000000000004",
+      "device_id": "00000000-0000-4000-8000-000000000001",
+      "challenge_id": "00000000-0000-4000-8000-000000000005",
+      "nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+      "expires_at": "2030-01-01T00:01:00Z"
+    },
+    "signed_body": {
+      "challenge": {
+        "purpose": "register",
+        "account_id": "00000000-0000-4000-8000-000000000004",
+        "device_id": "00000000-0000-4000-8000-000000000001",
+        "challenge_id": "00000000-0000-4000-8000-000000000005",
+        "nonce": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+        "expires_at": "2030-01-01T00:01:00Z"
+      },
+      "public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+    },
+    "request": {
+      "device_id": "00000000-0000-4000-8000-000000000001",
+      "display_name": "本地查看端",
+      "platform": "macos",
+      "public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+      "challenge_id": "00000000-0000-4000-8000-000000000005",
+      "proof": "FF4SETD6re7KTlOMLfJSL7IMirMg1YyL6PbfQHpc1SntLvzi7BvxPTg7FGA5pJU39GBzRRfDEkvM4LbbQWWQBw"
+    }
+  },
+  "dtls_cert_der": {
+    "00000000-0000-4000-8000-000000000001": "MIIBFjCBvaADAgECAgEBMAoGCCqGSM49BAMCMBUxEzARBgNVBAMMCnYxLWZpeHR1cmUwHhcNMjkwMTAxMDAwMDAwWhcNMzEwMTAxMDAwMDAwWjAVMRMwEQYDVQQDDAp2MS1maXh0dXJlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEz8dGWJ5KFAeFs7-Uxyaa0bF60ln75xfCdq4LDnSYM6-e4l0CC1vpeb5Pk2ficTIs6KEAau8OQfYR57sZMJeO-DAKBggqhkjOPQQDAgNIADBFAiEAjmhogBELh459S2KvBgAmWJBTRO2TZS0Ja63Z99o0lYsCIBSv41vnn-LTNSKeIubt9Y7q1MmgUMBKwXuFAVnlj8Cd",
+    "00000000-0000-4000-8000-000000000002": "MIIBFzCBvaADAgECAgECMAoGCCqGSM49BAMCMBUxEzARBgNVBAMMCnYxLWZpeHR1cmUwHhcNMjkwMTAxMDAwMDAwWhcNMzEwMTAxMDAwMDAwWjAVMRMwEQYDVQQDDAp2MS1maXh0dXJlMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4LtOETJy9--FtvvGeej9Hx4I161k0nky76LEKfAUS56yYMkfgJq7xc8Bt9bOemtdbhX1Ge-wckaq5BcDhpec0zAKBggqhkjOPQQDAgNJADBGAiEA8729ykOutLWjLAXp4lTm6hs67959JTtuueyfbTRLLyUCIQCVWHKCDFUSDu9pva-PV-Dg8wbFJMVOH0gW0EHPx2Vimw"
+  },
+  "signaling": [
+    {
+      "v": 1,
+      "type": "session.invite",
+      "id": "00000000-0000-4000-8000-00000000000b",
+      "from": "00000000-0000-4000-8000-000000000001",
+      "to": "00000000-0000-4000-8000-000000000002",
+      "sid": "00000000-0000-4000-8000-000000000003",
+      "generation": 1,
+      "key_version": 1,
+      "payload": {
+        "mode": "builtin.rtc",
+        "scopes": [
+          "view",
+          "audio",
+          "input"
+        ],
+        "formats": [
+          {
+            "width": 1920,
+            "height": 1080,
+            "fps": 60,
+            "chroma": "420",
+            "codec": "h264",
+            "depth": 8,
+            "hdr": false
+          }
+        ],
+        "expires_at": "2030-01-01T00:01:00Z"
+      },
+      "sig": "9bB6tBzz-L2BtDpN05ithPt1UKd-3ko8unhQqmxQxRqG6pmcxW4qAOOy6013Aa5Z8IfwWCp7rE10U2NE1fHKBQ"
+    },
+    {
+      "v": 1,
+      "type": "session.accept",
+      "id": "00000000-0000-4000-8000-00000000000c",
+      "from": "00000000-0000-4000-8000-000000000002",
+      "to": "00000000-0000-4000-8000-000000000001",
+      "sid": "00000000-0000-4000-8000-000000000003",
+      "generation": 1,
+      "key_version": 1,
+      "payload": {
+        "mode": "builtin.rtc",
+        "granted": [
+          "view",
+          "audio",
+          "input"
+        ],
+        "invite_hash": "a8b5b382f7401faa46075210179a74c26e796e39f065a6e5c6dacab7ffcd640c",
+        "expires_at": "2030-01-01T01:00:00Z"
+      },
+      "sig": "PCE-IqUOjsmEBm1mNtW1SlGhj2qEGoyyEL9wpJPJY0PVjcgK2wqYPxFmfY8o4eYivASdC_GcLOM4zt8W26hyBg"
+    },
+    {
+      "v": 1,
+      "type": "rtc.offer",
+      "id": "00000000-0000-4000-8000-00000000000d",
+      "from": "00000000-0000-4000-8000-000000000001",
+      "to": "00000000-0000-4000-8000-000000000002",
+      "sid": "00000000-0000-4000-8000-000000000003",
+      "generation": 1,
+      "key_version": 1,
+      "payload": {
+        "accept_hash": "29cc9824af5105ea8eea71b54d99a3ea60bf13e39ee699c5242c5ac8ddc864c7",
+        "sdp": "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE v a d\r\na=ice-options:trickle\r\na=ice-ufrag:testview\r\na=ice-pwd:VVVVVVVVVVVVVVVVVVVVVVVV\r\na=fingerprint:sha-256 49:84:D9:DD:75:57:1D:55:B1:FE:95:BE:80:CF:74:CB:79:E2:C6:E1:FF:61:C2:27:8F:F4:71:84:B6:17:D7:0D\r\na=setup:actpass\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:v\r\na=rtcp-mux\r\na=recvonly\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=42e02a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:a\r\na=rtcp-mux\r\na=recvonly\r\na=rtpmap:111 opus/48000/2\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:d\r\na=sctp-port:5000\r\n",
+        "fingerprint_sha256": "4984d9dd75571d55b1fe95be80cf74cb79e2c6e1ff61c2278ff47184b617d70d"
+      },
+      "sig": "ySiAxaGTPj1cdDQMmYXUoL9LphzhJjCXF2A5gbTBuuGPyJb0okltVI9KEuS2dxhzFFDG1dOHaYxm77QSYDyOAg"
+    },
+    {
+      "v": 1,
+      "type": "rtc.answer",
+      "id": "00000000-0000-4000-8000-00000000000e",
+      "from": "00000000-0000-4000-8000-000000000002",
+      "to": "00000000-0000-4000-8000-000000000001",
+      "sid": "00000000-0000-4000-8000-000000000003",
+      "generation": 1,
+      "key_version": 1,
+      "payload": {
+        "offer_hash": "b1cd5e11df62a3530231c539f85b453b58e27458e2ec7ebfc0da5e13104d3bc3",
+        "sdp": "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE v a d\r\na=ice-options:trickle\r\na=ice-ufrag:testhost\r\na=ice-pwd:HHHHHHHHHHHHHHHHHHHHHHHH\r\na=fingerprint:sha-256 80:1B:F9:9E:02:4E:C4:A9:E7:00:71:8B:93:80:85:02:17:49:59:1C:22:D0:06:C8:43:40:15:77:51:73:67:DD\r\na=setup:active\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:v\r\na=rtcp-mux\r\na=sendonly\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1;profile-level-id=42e02a\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:a\r\na=rtcp-mux\r\na=sendonly\r\na=rtpmap:111 opus/48000/2\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=mid:d\r\na=sctp-port:5000\r\n",
+        "fingerprint_sha256": "801bf99e024ec4a9e700718b938085021749591c22d006c843401577517367dd"
+      },
+      "sig": "hN9qnCi4NDCBHQ4Bf4hLZjsbgsDg5iTK0-i7Vc77cDK9yaGFt-0em8h8uoOsxpwbrTvB8PGjNzIU9MYdsLKYBA"
+    }
+  ],
+  "frame_hashes": [
+    "a8b5b382f7401faa46075210179a74c26e796e39f065a6e5c6dacab7ffcd640c",
+    "29cc9824af5105ea8eea71b54d99a3ea60bf13e39ee699c5242c5ac8ddc864c7",
+    "b1cd5e11df62a3530231c539f85b453b58e27458e2ec7ebfc0da5e13104d3bc3",
+    "96dd71e769f019a7eda7a8e235c39c615a84bd35dbf8df532a0555a8f03bb83c"
+  ],
+  "channel_ready": {
+    "v": 1,
+    "type": "session.ready",
+    "sid": "00000000-0000-4000-8000-000000000003",
+    "generation": 1,
+    "id": "00000000-0000-4000-8000-00000000002c",
+    "seq": 1,
+    "payload": {
+      "answer_hash": "96dd71e769f019a7eda7a8e235c39c615a84bd35dbf8df532a0555a8f03bb83c"
+    }
+  },
+  "file_chunk": {
+    "sid": "00000000-0000-4000-8000-000000000003",
+    "generation": 1,
+    "file_id": "00000000-0000-4000-8000-000000000014",
+    "offset": 0,
+    "content_hex": "616263",
+    "wire_hex": "010000000000004000800000000000000300000001000000000000400080000000000000140000000000000000616263"
+  }
+}

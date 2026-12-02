@@ -1,0 +1,611 @@
+import 'dart:async';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'core/native/native_bridge.dart';
+import 'core/protocol/mobile_client.dart' show Json;
+import 'management/management.dart';
+import 'session/rtc_session.dart';
+import 'shell/account.dart';
+import 'shell/design.dart';
+import 'shell/devices.dart';
+import 'shell/login.dart';
+import 'shell/session_permissions.dart';
+import 'terminal/terminal_workspace.dart';
+import 'workbench/workbench.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const RemoteMobile());
+}
+
+class RemoteMobile extends StatelessWidget {
+  const RemoteMobile({super.key, this.account});
+  final Account? account;
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    debugShowCheckedModeBanner: false,
+    title: '筝序 · Kiteclef',
+    theme: theme,
+    locale: const Locale('zh', 'CN'),
+    supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
+    home: MobileHome(account: account),
+  );
+}
+
+class MobileHome extends StatefulWidget {
+  const MobileHome({super.key, this.account});
+  final Account? account;
+  @override
+  State<MobileHome> createState() => _HomeState();
+}
+
+class _HomeState extends State<MobileHome> {
+  late final account = widget.account ?? Account();
+  bool loading = true, inWorkbench = false, inTerminal = false;
+  String? _terminalPeer;
+  int tab = 0;
+  String? initialError;
+  ManagementController? manager;
+  static const titles = ['设备', '协助', '传输', '外设', '我的'];
+  static const navAssets = [
+    'nav_devices',
+    'nav_assist',
+    'nav_transfer',
+    'nav_peripherals',
+    'nav_settings',
+  ];
+  @override
+  void initState() {
+    super.initState();
+    account.addListener(_changed);
+    account.approve = (name, scopes, withdrawn) async {
+      if (!mounted) return false;
+      final navigator = Navigator.of(context, rootNavigator: true);
+      final prompt = DialogRoute<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          icon: const BrandArtwork('badge_security', size: 42),
+          title: Text('$name 请求协助'),
+          content: Text(
+            '本次允许：${scopes.map((s) => scopeNames[s]).join('、')}。你可以随时结束共享。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => navigator.pop(false),
+              child: const Text('拒绝'),
+            ),
+            FilledButton(
+              onPressed: () => navigator.pop(true),
+              child: const Text('允许此次协助'),
+            ),
+          ],
+        ),
+      );
+      final choice = navigator.push(prompt);
+      unawaited(
+        withdrawn.then((_) {
+          if (prompt.isActive && navigator.mounted) {
+            navigator.removeRoute(prompt);
+          }
+        }),
+      );
+      return await choice ?? false;
+    };
+    account.opened = (room) {
+      if (room.host) return;
+      if (room.peer == _terminalPeer) {
+        unawaited(_showTerminal(room, dedicated: true));
+      } else {
+        unawaited(_work(room: room));
+      }
+    };
+    _boot();
+  }
+
+  Future<void> _boot() async {
+    try {
+      if (account.identity == null) await account.restore();
+    } catch (e) {
+      initialError = friendly(e);
+    }
+    if (mounted) {
+      _changed();
+      setState(() => loading = false);
+    }
+  }
+
+  void _changed() {
+    if (!mounted) return;
+    if (account.identity != null) {
+      manager ??= ManagementController(account.namespace)
+        ..addListener(_managementChanged);
+      manager!.attach(account.session);
+    } else if (manager != null) {
+      manager!.removeListener(_managementChanged);
+      manager!.dispose();
+      manager = null;
+      tab = 0;
+    }
+    setState(() {});
+  }
+
+  void _managementChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _openTerminal(Json device) async {
+    final room = account.session;
+    if (room != null && !room.ended) {
+      if (room.host || room.peer != device['device_id']) {
+        throw StateError('请先结束当前设备会话');
+      }
+      if (!room.terminalAvailable) {
+        throw StateError('当前会话未开通终端。请断开后从设备卡重新申请终端授权。');
+      }
+      await _showTerminal(room, dedicated: false);
+      return;
+    }
+    if (_terminalPeer != null) return;
+    _terminalPeer = device['device_id'];
+    try {
+      await account.inviteTerminal(device);
+    } finally {
+      _terminalPeer = null;
+    }
+  }
+
+  Future<void> _showTerminal(RtcSession room, {required bool dedicated}) async {
+    if (!mounted || inTerminal) return;
+    inTerminal = true;
+    bool wasReady = room.ready;
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => ListenableBuilder(
+            listenable: room,
+            builder: (context, _) {
+              if (room.ready) wasReady = true;
+              final Widget panel;
+              if (!wasReady) {
+                panel = Scaffold(
+                  appBar: AppBar(title: Text(room.peerName)),
+                  body: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (room.ended)
+                            const BrandArtwork('nav_terminal', size: 48)
+                          else
+                            const CircularProgressIndicator(),
+                          const SizedBox(height: 20),
+                          Text(room.status, textAlign: TextAlign.center),
+                          if (room.ended) ...[
+                            const SizedBox(height: 16),
+                            FilledButton(
+                              onPressed: () => Navigator.pop(context),
+                              child: const Text('返回设备'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              } else {
+                panel = TerminalWorkspacePage(
+                  deviceName: room.peerName,
+                  transport: room.terminal,
+                );
+              }
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  // Keep the native RTC owner attached while a dedicated
+                  // terminal uses its data channel without displaying video.
+                  if (room.browser != null && !room.ended)
+                    Positioned(
+                      left: 0,
+                      top: 0,
+                      width: 1,
+                      height: 1,
+                      child: ExcludeFocus(
+                        child: ExcludeSemantics(
+                          child: IgnorePointer(
+                            child: WebViewWidget(controller: room.browser!),
+                          ),
+                        ),
+                      ),
+                    ),
+                  KeyedSubtree(
+                    key: const ValueKey('terminal-panel'),
+                    child: panel,
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+    } finally {
+      inTerminal = false;
+      if (dedicated && !room.ended) await room.finish('已离开终端');
+    }
+  }
+
+  @override
+  void dispose() {
+    account.removeListener(_changed);
+    manager?.dispose();
+    account.approve = null;
+    account.opened = null;
+    super.dispose();
+  }
+
+  Future<void> _work({RtcSession? room}) async {
+    if (!mounted || inWorkbench) return;
+    inWorkbench = true;
+    final vault = account.scoped('layout'), api = account.api!;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (ctx) => ListenableBuilder(
+          listenable: account,
+          builder: (ctx, _) {
+            final live = room?.ready == true && room?.host == false;
+            final m = live ? room!.metrics : const <String, dynamic>{};
+            final caps = <String>{
+              if (live && room!.grants.contains('input')) 'input',
+              if (live && room!.quality) 'quality',
+              if (live && room!.micNegotiated) 'microphone',
+              if (live && room!.gamepadAvailable) 'gamepad',
+              if (live && room!.grants.contains('clipboard.write'))
+                'clipboard.write',
+            };
+            return StreamWorkbench(
+              deviceName: room?.peerName ?? '本地操控练习',
+              practice: room == null,
+              session: WorkbenchSession(
+                sessionKey: room == null
+                    ? ''
+                    : '${room.sid}:${room.generation}',
+                ready: live,
+                status: room?.status ?? '本地练习',
+                width: m['width'],
+                height: m['height'],
+                path: m['path'],
+                encodeMs: m['encode_ms'],
+                rttMs: m['network_ms'] ?? m['rttMs'],
+                decodeMs: m['decode_ms'],
+                fps: m['fps'],
+                bitrateMbps: m['bitrateMbps'],
+                capabilities: caps,
+                quality: room?.qualityPreset,
+                targetFps: room?.targetFps,
+                microphone: room?.microphoneGate.enabled ?? false,
+              ),
+              video: room?.browser == null
+                  ? null
+                  : IgnorePointer(
+                      child: WebViewWidget(controller: room!.browser!),
+                    ),
+              onInput: room?.send,
+              onGamepad: room?.sendGamepad,
+              gamepadFeedback: room?.gamepadFeedback,
+              onControl: room?.control,
+              loadConfig: api.getConfig,
+              saveConfig: (revision, prefs) async {
+                await api.replaceConfig(revision, prefs);
+              },
+              loadLocalLayout: () => NativeBridge.readSecret(vault),
+              saveLocalLayout: (v) => NativeBridge.writeSecret(vault, v),
+              onExit: () => Navigator.of(ctx).pop(),
+            );
+          },
+        ),
+      ),
+    );
+    inWorkbench = false;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _logout() async {
+    await account.logout();
+    if (mounted) {
+      setState(() {
+        initialError = null;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final a = account;
+    if (loading) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (a.identity == null) {
+      return LoginPage(
+        account: a,
+        initialError: a.notice.isEmpty ? initialError : a.notice,
+      );
+    }
+    final room = a.session;
+    final pages = [
+      DevicesPage(
+        account: a,
+        assist: () => setState(() => tab = 1),
+        openTerminal: _openTerminal,
+      ),
+      AssistancePage(account: a),
+      if (manager != null)
+        TransferPage(controller: manager!)
+      else
+        const SizedBox(),
+      if (manager != null)
+        PeripheralsPage(controller: manager!)
+      else
+        const SizedBox(),
+      _profile(),
+    ];
+    return Scaffold(
+      body: SafeArea(
+        bottom: false,
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(22, 16, 16, 12),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              '筝序 · Kiteclef',
+                              style: TextStyle(
+                                fontSize: 12,
+                                letterSpacing: .4,
+                                color: muted,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              titles[tab],
+                              style: const TextStyle(
+                                fontSize: 32,
+                                letterSpacing: -1,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (tab == 0)
+                        IconButton.filledTonal(
+                          tooltip: '刷新设备',
+                          icon: const Icon(Icons.refresh_rounded),
+                          onPressed: () async {
+                            try {
+                              await a.reconnect();
+                              await a.refresh();
+                            } catch (e) {
+                              a.setNotice(friendly(e));
+                            }
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+                if (a.notice.isNotEmpty)
+                  MaterialBanner(
+                    content: Text(a.notice),
+                    actions: [
+                      TextButton(
+                        onPressed: () => a.setNotice(''),
+                        child: const Text('收起'),
+                      ),
+                    ],
+                  ),
+                if (room != null && !room.ended)
+                  Container(
+                    margin: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xfff7e7e2),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: ListTile(
+                        dense: true,
+                        leading: Icon(
+                          room.host
+                              ? Icons.screen_share_outlined
+                              : Icons.cast_connected_rounded,
+                          color: accent,
+                        ),
+                        title: Text(room.peerName),
+                        subtitle: Text(room.status),
+                        onTap: room.host ? null : () => _work(room: room),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (!room.host && room.terminalAvailable)
+                              IconButton(
+                                tooltip: '打开远程终端',
+                                icon: const BrandArtwork(
+                                  'nav_terminal',
+                                  size: 24,
+                                ),
+                                onPressed: () =>
+                                    _showTerminal(room, dedicated: false),
+                              ),
+                            if (room.host && room.ready)
+                              IconButton(
+                                tooltip: '管理共享权限',
+                                icon: const BrandArtwork(
+                                  'badge_security',
+                                  size: 26,
+                                ),
+                                onPressed: () => showModalBottomSheet<void>(
+                                  context: context,
+                                  showDragHandle: true,
+                                  builder: (_) => SessionPermissionSheet(room),
+                                ),
+                              ),
+                            TextButton(
+                              onPressed: () => room.finish('已结束会话'),
+                              child: const Text('断开'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                if (room != null && room.ended && tab == 0)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      room.status,
+                      style: const TextStyle(color: muted),
+                    ),
+                  ),
+                if (room?.host == true && room!.browser != null && !room.ended)
+                  SizedBox(
+                    width: 1,
+                    height: 1,
+                    child: ExcludeSemantics(
+                      child: WebViewWidget(controller: room.browser!),
+                    ),
+                  ),
+                if (room?.clipboard != null)
+                  ListTile(
+                    dense: true,
+                    title: const Text('对端发来剪贴板文本'),
+                    trailing: TextButton(
+                      onPressed: () async {
+                        await Clipboard.setData(
+                          ClipboardData(text: room!.clipboard!),
+                        );
+                        room.clearClipboard();
+                      },
+                      child: const Text('复制到本机'),
+                    ),
+                  ),
+                Expanded(child: pages[tab]),
+              ],
+            ),
+          ),
+        ),
+      ),
+      bottomNavigationBar: DecoratedBox(
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          boxShadow: [
+            BoxShadow(
+              color: Color(0x10485344),
+              blurRadius: 18,
+              offset: Offset(0, -3),
+            ),
+          ],
+        ),
+        child: NavigationBar(
+          height: 69,
+          elevation: 0,
+          backgroundColor: Colors.white,
+          indicatorColor: const Color(0xfff4e0dc),
+          selectedIndex: tab,
+          onDestinationSelected: (i) => setState(() => tab = i),
+          destinations: [
+            for (var i = 0; i < titles.length; i++)
+              NavigationDestination(
+                icon: Badge(
+                  isLabelVisible: i == 2 && (manager?.pendingOffers ?? 0) > 0,
+                  label: Text('${manager?.pendingOffers ?? 0}'),
+                  child: Image.asset(
+                    'assets/${navAssets[i]}.png',
+                    width: 36,
+                    height: 28,
+                    cacheWidth: 110,
+                    fit: BoxFit.contain,
+                    excludeFromSemantics: true,
+                  ),
+                ),
+                label: titles[i],
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _profile() => ListView(
+    padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+    children: [
+      DeviceCover(
+        art: 'profile',
+        height: 135,
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              const BrandArtwork('nav_settings', size: 30),
+              const SizedBox(height: 6),
+              Text(
+                account.email,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: ink,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+      section('本机与服务'),
+      Panel(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        Column(
+          children: [
+            ListTile(
+              leading: const Glyph(Icons.phone_iphone_rounded),
+              title: Text(account.name),
+              subtitle: const Text('本机名称'),
+            ),
+            ListTile(
+              leading: const Glyph(
+                Icons.dns_outlined,
+                color: Color(0xff5e729d),
+              ),
+              title: Text(account.server),
+              subtitle: const Text('控制服务地址'),
+            ),
+          ],
+        ),
+      ),
+      section('游戏操控'),
+      Panel(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        ListTile(
+          leading: const BrandArtwork('nav_gaming', size: 38),
+          title: const Text('操控练习与键位编辑'),
+          subtitle: const Text('触控、手柄与自定义布局'),
+          trailing: const Icon(Icons.chevron_right_rounded),
+          onTap: () => _work(),
+        ),
+      ),
+      const SizedBox(height: 24),
+      OutlinedButton(onPressed: _logout, child: const Text('退出账号')),
+    ],
+  );
+}

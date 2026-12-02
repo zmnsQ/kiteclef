@@ -1,0 +1,38 @@
+[package]
+name = "rd-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rd-terminal = { path = "../terminal" }
+rd-seamless = { path = "../seamless" }
+rd-fs-browser = { path = "../fs_browser" }
+rd-tunnel = { path = "../tunnel" }
+rd-mic = { path = "../mic" }
+rd-gamepad = { path = "../gamepad" }
+rd-usbip = { path = "../usbip" }
+sha2.workspace = true
+hex.workspace = true
+fs2 = "0.4.3"
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+rand.workspace = true
+time = { version = "0.3", features = ["formatting","parsing"] }
+rd-identity = {path="../identity"}
+rd-rtc = {path="../rtc"}
+rd-media = {path="../media"}
+rd-session = {path="../session"}
+rd-input = {path="../input"}
+rd-transfer = {path="../transfer"}
+tempfile.workspace = true
+reqwest.workspace = true
+
+[features]
+interop-tests = []

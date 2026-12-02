@@ -1,0 +1,517 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "v1 local engine commands and events",
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "Mode": {
+      "type": "string",
+      "enum": [
+        "builtin.rtc",
+        "bridge.gamestream"
+      ]
+    },
+    "Scopes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "view",
+          "audio",
+          "input",
+          "clipboard.read",
+          "clipboard.write",
+          "file.read",
+          "file.write",
+          "terminal",
+          "seamless"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 9,
+      "uniqueItems": true,
+      "contains": {
+        "const": "view"
+      }
+    },
+    "Hash": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "Format": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 16384
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 16384
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 240
+        },
+        "codec": {
+          "type": "string",
+          "enum": [
+            "h264",
+            "hevc",
+            "av1"
+          ]
+        },
+        "chroma": {
+          "type": "string",
+          "enum": [
+            "420",
+            "444"
+          ]
+        },
+        "depth": {
+          "enum": [
+            8,
+            10
+          ]
+        },
+        "hdr": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "width",
+        "height",
+        "fps",
+        "codec",
+        "chroma",
+        "depth",
+        "hdr"
+      ]
+    },
+    "Cap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "builtin.rtc",
+            "bridge.gamestream"
+          ]
+        },
+        "formats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Format"
+          },
+          "minItems": 0,
+          "maxItems": 128
+        },
+        "features": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "video",
+              "audio",
+              "input",
+              "virtual_display",
+              "gamepad",
+              "clipboard",
+              "file"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 7,
+          "uniqueItems": true
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "INVALID_MESSAGE",
+            "VERSION_UNSUPPORTED",
+            "UNAUTHENTICATED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "CONFLICT",
+            "STALE_GENERATION",
+            "EXPIRED",
+            "CAPABILITY_UNAVAILABLE",
+            "DEVICE_OFFLINE",
+            "RATE_LIMITED",
+            "RELAY_UNAVAILABLE",
+            "UNAVAILABLE"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "formats",
+        "features",
+        "available"
+      ]
+    },
+    "Bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "transport": {
+          "const": "pinned_overlay"
+        },
+        "host_overlay_ip": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "ipv4"
+            },
+            {
+              "type": "string",
+              "format": "ipv6"
+            }
+          ]
+        },
+        "host_overlay_public_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "viewer_overlay_public_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "gamestream_cert_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "app_id": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        }
+      },
+      "required": [
+        "transport",
+        "host_overlay_ip",
+        "host_overlay_public_key",
+        "viewer_overlay_public_key",
+        "gamestream_cert_sha256",
+        "app_id"
+      ]
+    },
+    "Start": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "builtin.rtc",
+            "bridge.gamestream"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "host",
+            "viewer"
+          ]
+        },
+        "scopes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "view",
+              "audio",
+              "input",
+              "clipboard.read",
+              "clipboard.write",
+              "file.read",
+              "file.write",
+              "terminal",
+              "seamless"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 9,
+          "uniqueItems": true,
+          "contains": {
+            "const": "view"
+          }
+        },
+        "format": {
+          "$ref": "#/$defs/Format"
+        },
+        "transcript_hash": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "bridge": {
+          "$ref": "#/$defs/Bridge"
+        }
+      },
+      "required": [
+        "mode",
+        "role",
+        "scopes",
+        "format",
+        "transcript_hash"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "bridge.gamestream"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "bridge"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "bridge"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "modes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "builtin.rtc",
+              "bridge.gamestream"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "modes"
+      ]
+    },
+    "Failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "INVALID_MESSAGE",
+            "VERSION_UNSUPPORTED",
+            "UNAUTHENTICATED",
+            "FORBIDDEN",
+            "NOT_FOUND",
+            "CONFLICT",
+            "STALE_GENERATION",
+            "EXPIRED",
+            "CAPABILITY_UNAVAILABLE",
+            "DEVICE_OFFLINE",
+            "RATE_LIMITED",
+            "RELAY_UNAVAILABLE",
+            "UNAVAILABLE"
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "sid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "generation": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "probe",
+        "capabilities",
+        "start",
+        "ready",
+        "presented",
+        "stop",
+        "stopped",
+        "failed"
+      ]
+    },
+    "payload": {}
+  },
+  "required": [
+    "v",
+    "sid",
+    "generation",
+    "type",
+    "payload"
+  ],
+  "oneOf": [
+    {
+      "properties": {
+        "type": {
+          "const": "probe"
+        },
+        "payload": {
+          "$ref": "#/$defs/Request"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "capabilities"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engines": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Cap"
+              },
+              "minItems": 1,
+              "maxItems": 2
+            }
+          },
+          "required": [
+            "engines"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "start"
+        },
+        "payload": {
+          "$ref": "#/$defs/Start"
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "ready"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "input_owner": {
+              "type": "string",
+              "enum": [
+                "builtin",
+                "gamestream",
+                "none"
+              ]
+            },
+            "actual_format": {
+              "$ref": "#/$defs/Format"
+            }
+          },
+          "required": [
+            "input_owner",
+            "actual_format"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "presented"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "frame_id": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "frame_id"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "stop"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "reason"
+          ]
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "stopped"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {}
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "failed"
+        },
+        "payload": {
+          "$ref": "#/$defs/Failure"
+        }
+      }
+    }
+  ]
+}

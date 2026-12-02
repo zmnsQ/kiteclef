@@ -1,0 +1,11 @@
+[package]
+name = "rd-mic"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+
+[dependencies]
+opus = "0.3"
+cpal = "0.15.3"
+thiserror = "2"
