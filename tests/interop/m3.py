@@ -634,15 +634,18 @@ def exercise(env, login, w, relay=False, fault="", screen=False, validator=None)
             return {"negative": fault, "blocked_before_media_and_input": True}
         sid = start_session(h, v, hi, vi)
         if fault:
-            reason = v.event("session.closed", timeout=55)["reason"]
+            closed = v.event("session.closed", timeout=55)
+            reason = f"{closed.get('reason', '')}: {closed.get('detail', '')}".strip(": ")
             if fault == "tamper":
-                assert "UNAUTHENTICATED" in reason, reason
+                assert "UNAUTHENTICATED" in reason, closed
             if fault == "fingerprint":
-                reasons = [reason, h.event("session.closed", timeout=55)["reason"]]
+                hclosed = h.event("session.closed", timeout=55)
+                hreason = f"{hclosed.get('reason', '')}: {hclosed.get('detail', '')}".strip(": ")
+                reasons = [reason, hreason]
                 assert any("DTLS" in r or "fingerprint" in r for r in reasons), reasons
                 reason = " | ".join(reasons)
             if fault == "stale":
-                assert "STALE_GENERATION" in reason, reason
+                assert "STALE_GENERATION" in reason, closed
             assert not any(
                 e == "session.ready" or e.startswith("media.") or e == "input.state"
                 for e, _ in h.history + v.history

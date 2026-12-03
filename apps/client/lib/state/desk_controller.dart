@@ -31,6 +31,69 @@ const scopeNames = {
   'file.write': '向被控端发送文件',
 };
 
+const _disconnectMessages = {
+  'host_screen_permission': '被控端未开启屏幕录制权限，请在被控端授权后重试',
+  'host_input_permission': '被控端未开启辅助功能权限，请在被控端授权后重试',
+  'ice_failed': '无法建立点对点连接，请检查网络环境或稍后重试',
+  'media_capture_failed': '被控端屏幕采集启动失败，请检查显示器或重试',
+  'format_mismatch': '两端未协商出兼容的视频格式',
+  'unsupported': '被控端缺少必要权限或采集条件，请检查被控端屏幕录制与显示器设置',
+  'user': '远程连接已结束',
+  'peer offline': '对方设备已离线',
+  'peer closed or declined': '对方已结束或拒绝连接',
+  'incoming disabled': '本机已关闭被控访问',
+  'expired': '访问请求已过期',
+  'transport': '网络连接已中断',
+  'signaling closed': '网络连接已中断',
+};
+
+// A node may include internal diagnostics alongside a user-readable sentence.
+final _singleLineProse = RegExp(
+  r'^[\p{L}\p{N} ，。！？、；,.!?（）()’\x27-]+$',
+  unicode: true,
+);
+final _internalDetail = RegExp(
+  r'[\p{L}\d-]+\.[\p{L}\d-]+|[a-zA-Z0-9-]{24,}|\d{4,}|'
+  r'token|secret|credential|authorization|bearer|cookie|password|passphrase|'
+  r'private key|api key|令牌|密钥|密码|凭据|验证码',
+  caseSensitive: false,
+  unicode: true,
+);
+
+String _disconnectMessage(Obj event) {
+  final reason = event['reason'];
+  final message = reason is String
+      ? _disconnectMessages[reason.trim().toLowerCase()]
+      : null;
+  if (message != null) return message;
+  final detail = event['detail'];
+  final diagnostic = [
+    if (reason is String) reason,
+    if (detail is String) detail,
+  ].join(' ').toLowerCase();
+  if (diagnostic.contains('screen capture') ||
+      diagnostic.contains('screen permission') ||
+      diagnostic.contains('screen recording permission')) {
+    return _disconnectMessages['host_screen_permission']!;
+  }
+  if (diagnostic.contains('accessibility permission')) {
+    return _disconnectMessages['host_input_permission']!;
+  }
+  if (diagnostic.contains('ice/dtls')) {
+    return _disconnectMessages['ice_failed']!;
+  }
+
+  if (detail is String && detail.length <= 160) {
+    final text = detail.trim();
+    if ((text.contains(' ') || RegExp(r'[\u3400-\u9fff]').hasMatch(text)) &&
+        _singleLineProse.hasMatch(text) &&
+        !_internalDetail.hasMatch(text)) {
+      return '远程连接已结束：$text';
+    }
+  }
+  return '远程连接已结束';
+}
+
 class Preview {
   const Preview(this.sid, this.id, this.bytes, [this.width, this.height]);
   final int? width, height;
@@ -247,6 +310,18 @@ class DeskController extends ChangeNotifier {
   final _hostCapabilities = <String, dynamic>{};
   bool permissionControlsReady = false, changingPermissions = false;
   int _permissionRevision = 0;
+  String? inputDegradedReason;
+  bool _inputNoticeDismissed = false;
+  bool get showInputDegradedNotice =>
+      ready &&
+      !isSessionHost &&
+      inputDegradedReason != null &&
+      !_inputNoticeDismissed;
+
+  void dismissInputDegradedNotice() {
+    _inputNoticeDismissed = true;
+    changed();
+  }
 
   String get visitorName {
     final display =
@@ -527,6 +602,8 @@ class DeskController extends ChangeNotifier {
   }
 
   void _resetSession() {
+    inputDegradedReason = null;
+    _inputNoticeDismissed = false;
     openToolOnConnect = null;
     openFilesOnConnect = false;
     sessionRole = null;
@@ -1070,6 +1147,7 @@ class DeskController extends ChangeNotifier {
     connecting = true;
     peer = device;
     scopes = {...grants};
+    approvedScopes.addAll(grants);
     proof = {};
     _displayCapabilities({});
     appliedRemoteProfile = null;
@@ -1306,6 +1384,7 @@ class DeskController extends ChangeNotifier {
           peerDisplayName = p['peer_name'] as String?;
           inboundStarted = DateTime.now();
           scopes = Set<String>.from(granted);
+          approvedScopes.addAll(scopes);
           connecting = true;
           invite = null;
         } else {
@@ -1338,15 +1417,7 @@ class DeskController extends ChangeNotifier {
       case 'session.closed':
         _rememberClosed(id);
         _resetSession();
-        final message = switch (p['reason']) {
-          'peer offline' => '对方设备已离线',
-          'peer closed or declined' => '对方已结束或拒绝连接',
-          'incoming disabled' => '本机已关闭被控访问',
-          'expired' => '访问请求已过期',
-          'transport' || 'signaling closed' => '网络连接已中断',
-          _ => '远程连接已结束',
-        };
-        alert(message);
+        alert(_disconnectMessage(p));
         break;
       case 'dtls.verified':
         proof = {...p};
@@ -1360,12 +1431,23 @@ class DeskController extends ChangeNotifier {
           return;
         }
         break;
+      case 'session.input_degraded':
       case 'session.permissions.changed':
-        if (!ready) return;
-        try {
-          _effective(p);
-        } on RpcFailure {
-          return;
+        if (p['role'] != null && p['role'] != sessionRole) return;
+        final degraded =
+            !isSessionHost && p['reason'] == 'host_input_permission';
+        if (degraded) inputDegradedReason = 'host_input_permission';
+        if (e.method == 'session.permissions.changed' && ready) {
+          try {
+            _effective(p);
+            if (!degraded && scopes.contains('input')) {
+              inputDegradedReason = null;
+              _inputNoticeDismissed = false;
+            }
+          } on RpcFailure {
+            // Older peers may send the degradation reason without a grant snapshot.
+            if (!degraded) return;
+          }
         }
         break;
       case 'capture.changed':
@@ -1448,17 +1530,29 @@ class DeskController extends ChangeNotifier {
               (canSend('clipboard') || canReceive('clipboard'));
         }
         if (!ready) {
-          approvedScopes.addAll(scopes);
+          // T068 reports effective grants in engine.start and session.ready.
+          // The validated snapshot retains the original grant for later recovery.
+          final snapshot = p['permissions'];
+          final effective = snapshot is Obj
+              ? snapshot['effective_scopes']
+              : null;
+          if (snapshot is Obj &&
+              effective is List &&
+              setEquals(scopes, effective.whereType<String>().toSet())) {
+            try {
+              _effective(snapshot);
+              approvedScopes.retainAll(snapshot['approved_scopes'] as List);
+            } on RpcFailure {
+              permissionControlsReady = false;
+            }
+          }
+          if (!permissionControlsReady) {
+            approvedScopes
+              ..clear()
+              ..addAll(scopes);
+          }
           if (isSessionHost) {
             inboundStarted = DateTime.now();
-            final snapshot = p['permissions'];
-            if (snapshot is Obj) {
-              try {
-                _effective(snapshot);
-              } on RpcFailure {
-                permissionControlsReady = false;
-              }
-            }
             unawaited(_readHostState(id, readGrants: !permissionControlsReady));
           }
         }

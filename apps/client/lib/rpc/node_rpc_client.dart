@@ -94,6 +94,46 @@ class NodeConfig {
       Platform.environment['RD_SCREEN_HELPER'] ??
       bundledHelper;
 
+  /// The real app binary answers `--permission-status` in a short-lived child
+  /// process (see AppDelegate.swift). A fresh process is needed because
+  /// `CGPreflightScreenCaptureAccess()` caches its first answer for the life
+  /// of the running app, so a grant made in System Settings would otherwise
+  /// never show. Null under `flutter test` and other non-bundle runtimes.
+  String? get permissionStatusExecutable {
+    final override =
+        environment['RD_PERMISSION_STATUS_BIN'] ??
+        Platform.environment['RD_PERMISSION_STATUS_BIN'];
+    if (override != null) return override.isEmpty ? null : override;
+    final exe = Platform.resolvedExecutable;
+    return Platform.isMacOS &&
+            exe.contains('.app/Contents/MacOS/') &&
+            !exe.contains('flutter_tester')
+        ? exe
+        : null;
+  }
+
+  /// Current Runner TCC state, preferring an uncached child-process read.
+  Future<Obj> runnerPermissions() async {
+    final exe = permissionStatusExecutable;
+    if (exe != null) {
+      try {
+        final r = await Process.run(exe, [
+          '--permission-status',
+        ]).timeout(const Duration(seconds: 3));
+        if (r.exitCode == 0) {
+          final value = jsonDecode((r.stdout as String).trim());
+          if (value is Map) return Map<String, dynamic>.from(value);
+        }
+      } catch (_) {
+        // Fall back to the in-process preflight below.
+      }
+    }
+    return await permissionChannel.invokeMapMethod<String, dynamic>(
+          'status',
+        ) ??
+        {};
+  }
+
   Future<Obj> permissions({String? request}) async {
     if (request != null &&
         ((!host && !bidirectional) || !{'screen', 'input'}.contains(request))) {
@@ -112,29 +152,45 @@ class NodeConfig {
       );
     }
 
-    var runner =
-        await permissionChannel.invokeMapMethod<String, dynamic>('status') ??
-        {};
-    var io = await helper(false);
+    // A missing or failing helper must never block the Runner's own native
+    // request, nor hide a grant the Runner can already see.
+    Future<Obj?> tryHelper(bool ask) async {
+      try {
+        return await helper(ask);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    var runner = await runnerPermissions();
+    var io = await tryHelper(false);
     if (request != null) {
       if (runner[request] != true) {
-        runner =
+        final asked =
             await permissionChannel.invokeMapMethod<String, dynamic>(
               request == 'input' ? 'requestInput' : 'requestScreen',
               {'role': 'host'},
             ) ??
             {};
-        io = await helper(false);
-      } else if (io[request] != true) {
-        io = await helper(true);
+        runner = permissionStatusExecutable == null
+            ? asked
+            : await runnerPermissions();
+        io = await tryHelper(false);
+      } else if (io != null && io[request] != true) {
+        io = await tryHelper(true) ?? io;
       }
     }
+    final fresh = runner, helperState = io;
+    bool granted(String kind) =>
+        fresh[kind] == true &&
+        (helperState == null || helperState[kind] == true);
     return {
-      'runner': runner,
-      'helper': io,
+      'runner': fresh,
+      'helper': helperState ?? <String, dynamic>{},
+      'helper_available': helperState != null,
       'path': helperPath,
-      'screen': runner['screen'] == true && io['screen'] == true,
-      'input': runner['input'] == true && io['input'] == true,
+      'screen': granted('screen'),
+      'input': granted('input'),
     };
   }
 

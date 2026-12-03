@@ -1,5 +1,6 @@
 //! Private JSON-RPC 2.0 transport inherited from the parent desktop application.
 mod auth;
+mod close_reason;
 mod connection;
 mod device;
 mod diagnostics;
@@ -10,6 +11,7 @@ mod office;
 mod pairings;
 mod permissions;
 mod profiles;
+mod relay;
 mod session;
 mod telemetry;
 mod virtual_display;
@@ -124,6 +126,7 @@ struct Active {
     public: String,
     version: u32,
     signal: mpsc::Sender<Value>,
+    relay_reply: relay::Reply,
     cmd: mpsc::Sender<Request>,
     task: JoinHandle<()>,
 }
@@ -537,6 +540,8 @@ impl Node {
         let (wire, inbox) = mpsc::channel(128);
         let (cmd, commands) = mpsc::channel(32);
         let tx = self.tx.clone();
+        let (relay_request, relay_reply) = relay::channel();
+        self.remember_local_signal(relay_reply.id);
         let ctx = session::Peer::new(
             session::Options {
                 sid,
@@ -556,6 +561,7 @@ impl Node {
                 local: self.local,
             },
             inbox,
+            relay_request,
         );
         let task = tokio::spawn(async move {
             let result = ctx.run(invite, commands).await;
@@ -568,19 +574,23 @@ impl Node {
             public,
             version: device.key_version,
             signal: wire,
+            relay_reply,
             cmd,
             task,
         });
         Ok(json!({"sid":sid,"role":role.name()}))
     }
     async fn end(&mut self, reason: &str) {
+        self.end_with_detail(reason, reason).await;
+    }
+    async fn end_with_detail(&mut self, reason: &str, detail: &str) {
         if let Some(mut a) = self.active.take() {
             let sid = a.sid;
             a.task.abort();
             let _ = (&mut a.task).await;
             event(
                 "session.closed",
-                json!({"sid":sid,"role":a.role.name(),"reason":reason,"keys":[],"buttons":[]}),
+                json!({"sid":sid,"generation":1,"role":a.role.name(),"reason":reason,"detail":detail,"keys":[],"buttons":[]}),
             );
         }
     }
@@ -604,11 +614,14 @@ impl Node {
         login.wire.send(frame).await?;
         // A late error for an automatic rejection or an old close belongs to
         // that administrative frame, never to the active media session.
+        self.remember_local_signal(request);
+        Ok(())
+    }
+    fn remember_local_signal(&mut self, request: Uuid) {
         if self.local_signals.len() >= 128 {
             self.local_signals.pop_front();
         }
         self.local_signals.push_back(request);
-        Ok(())
     }
 
     async fn reject(&mut self, login: &Login, invite: &Value) -> Result<()> {
@@ -731,7 +744,7 @@ impl Node {
                 );
             }
             Incoming::Closed(_, e) => {
-                self.end(&e).await;
+                self.end_with_detail("signaling closed", &e).await;
                 self.login = None;
                 self.clear_pending("signaling closed");
                 self.local_signals.clear();
@@ -740,16 +753,24 @@ impl Node {
             }
             Incoming::Finished(sid, r) => {
                 if self.active.as_ref().is_some_and(|a| a.sid == sid) {
-                    self.end(
-                        &r.err()
-                            .map(|e| format!("{e:#}"))
-                            .unwrap_or_else(|| "user".into()),
-                    )
-                    .await;
+                    if let Err(error) = r {
+                        let cause = close_reason::Failure::classify(&error);
+                        self.end_with_detail(cause.code(), &format!("{error:#}"))
+                            .await;
+                    } else {
+                        self.end("user").await;
+                    }
                 }
             }
             Incoming::Frame(_, f) => {
                 let typ = val(&f, "type")?;
+                if self
+                    .active
+                    .as_mut()
+                    .is_some_and(|a| a.relay_reply.deliver(a.sid, &f))
+                {
+                    return Ok(());
+                }
                 if matches!(typ, "ack" | "error") {
                     if let Ok(request) = id(&f["payload"], "request_id") {
                         if let Some(at) = self.local_signals.iter().position(|v| *v == request) {
@@ -776,7 +797,7 @@ impl Node {
                             self.end("peer offline").await;
                         }
                     }
-                    "ack" => {}
+                    "ack" | "relay.ticket" => {}
                     "session.invite" => {
                         if let Err(e) = self.receive_invite(f).await {
                             eprintln!("ignored invalid invitation: {e}");
@@ -810,7 +831,13 @@ impl Node {
                                     "invalid close"
                                 );
                                 verify_frame(&f, &a.public)?;
-                                self.end("peer closed or declined").await;
+                                let reason =
+                                    close_reason::peer_reason(typ, f["payload"]["reason"].as_str());
+                                self.end_with_detail(
+                                    reason,
+                                    &format!("peer sent {typ} ({reason})"),
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1117,7 +1144,7 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
                 }
             }
             Some(msg) = rx.recv() => {
-                if let Err(e)=node.incoming(msg).await {node.end(&e.to_string()).await;}
+                if let Err(e)=node.incoming(msg).await {node.end_with_detail("transport", &format!("{e:#}")).await;}
             }
             Some(_) = inventory.join_next() => {},
             input = lines.next_line() => {

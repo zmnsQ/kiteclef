@@ -101,11 +101,20 @@ class SettingsPage extends StatefulWidget {
     this.tray,
     this.checkUpdates,
     this.version = desktopVersion,
+    this.permissionPoll = const Duration(seconds: 1),
+    this.permissionReader,
   });
   final TrayBridge? tray;
   final Future<void> Function()? checkUpdates;
   final String version;
   final DeskController d;
+
+  /// Live refresh of the "安全与权限" rows while something is still off;
+  /// `null` disables it.
+  final Duration? permissionPoll;
+
+  /// Overrides how the permission map is read (tests).
+  final Future<Obj?> Function()? permissionReader;
   @override
   State<SettingsPage> createState() => _SettingsState();
 }
@@ -114,16 +123,28 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   DeskController get d => widget.d;
   Obj? permission, startup, network;
   String? permissionError, networkError;
-  bool testing = false, saving = false, checking = false;
+  bool testing = false, saving = false, checking = false, polling = false;
+  Timer? permissionTimer;
+  StreamSubscription<void>? permissionSignal;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     unawaited(inspect());
+    final poll = widget.permissionPoll;
+    // TCC switches flip in System Settings while this page stays open.
+    if (poll != null && (widget.permissionReader != null || Platform.isMacOS)) {
+      permissionTimer = Timer.periodic(poll, (_) => pollPermissions());
+    }
+    permissionSignal = PermissionSignals.changes.listen(
+      (_) => pollPermissions(),
+    );
   }
 
   @override
   void dispose() {
+    permissionTimer?.cancel();
+    unawaited(permissionSignal?.cancel());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -133,6 +154,30 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     if (s == AppLifecycleState.resumed) unawaited(inspect());
   }
 
+  Future<Obj?> readPermission() async {
+    final reader = widget.permissionReader;
+    if (reader != null) return reader();
+    if (Platform.isMacOS) return d.config.permissions();
+    if (Platform.isWindows) return d.call('platform.permissions');
+    return null;
+  }
+
+  /// Quiet background refresh: no spinner, only while something is missing.
+  Future<void> pollPermissions() async {
+    final current = permission;
+    if (!mounted || checking || polling || current == null) return;
+    if (current['screen'] == true && current['input'] == true) return;
+    polling = true;
+    try {
+      final next = await readPermission();
+      if (mounted && next != null) setState(() => permission = next);
+    } catch (_) {
+      // Keep the last reading; the next tick retries.
+    } finally {
+      polling = false;
+    }
+  }
+
   Future<void> inspect({String? request}) async {
     if (checking) return;
     setState(() {
@@ -140,23 +185,30 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
       permissionError = null;
     });
     try {
-      if (Platform.isMacOS) {
-        permission = await d.config.permissions(request: request);
+      if (request != null && Platform.isMacOS) {
+        // Ask the OS through the app itself first (never blocked by the
+        // helper); the poll then turns the row green once granted.
+        await SystemPermissionProbe(
+          d,
+          platform: 'macos',
+        ).request(PermissionKind.values.byName(request));
       }
-      if (Platform.isWindows) {
-        permission = await d.call('platform.permissions');
-      }
+      permission = await readPermission() ?? permission;
     } catch (e) {
       permissionError = e.toString();
+    } finally {
+      if (mounted) setState(() => checking = false);
     }
     try {
-      startup = await _native.invokeMapMethod<String, dynamic>('startupStatus');
+      final nextStartup = await _native.invokeMapMethod<String, dynamic>(
+        'startupStatus',
+      );
+      if (mounted) setState(() => startup = nextStartup);
     } on MissingPluginException {
       startup = null;
     } on PlatformException {
       startup = null;
     }
-    if (mounted) setState(() => checking = false);
   }
 
   Future<void> save(String key, Object value) async {

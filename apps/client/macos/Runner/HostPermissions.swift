@@ -2,6 +2,10 @@ import AVFoundation
 import ApplicationServices
 import CoreGraphics
 import FlutterMacOS
+#if canImport(ScreenCaptureKit)
+// Weak so the Runner still launches on macOS 12.0–12.2 (deployment target).
+@_weakLinked import ScreenCaptureKit
+#endif
 
 enum HostPermissions {
   /// These preflight calls inspect this process's TCC identity without prompting.
@@ -9,6 +13,7 @@ enum HostPermissions {
     [
       "screen": CGPreflightScreenCaptureAccess(),
       "input": AXIsProcessTrusted(),
+      "post_event": CGPreflightPostEventAccess(),
       // Read-only: authorizationStatus never shows a prompt.
       "microphone": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
     ]
@@ -44,15 +49,33 @@ enum HostPermissions {
       if call.method == "requestScreen" {
         if !CGPreflightScreenCaptureAccess() {
           _ = CGRequestScreenCaptureAccess()
+          requestScreenCaptureKit()
         }
-      } else if !AXIsProcessTrusted() {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+      } else {
+        if !AXIsProcessTrusted() {
+          let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+          _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        }
+        // The input helper also checks CGPreflightPostEventAccess().
+        if !CGPreflightPostEventAccess() {
+          _ = CGRequestPostEventAccess()
+        }
       }
       // The user may still be in System Settings. Return the current decision.
       reply(status())
     default:
       reply(FlutterMethodNotImplemented)
     }
+  }
+
+  /// Modern macOS only shows the "Screen & System Audio Recording" prompt and
+  /// lists the app in System Settings once ScreenCaptureKit is asked for
+  /// content. Only called from an explicit request, never from status().
+  private static func requestScreenCaptureKit() {
+    #if canImport(ScreenCaptureKit)
+    if #available(macOS 12.3, *) {
+      SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { _, _ in }
+    }
+    #endif
   }
 }

@@ -2,8 +2,11 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:remote_desktop/rpc/node_rpc_client.dart';
+import 'package:remote_desktop/state/desk_controller.dart';
 import 'package:remote_desktop/ui/design.dart';
 import 'package:remote_desktop/ui/permission_onboarding.dart';
+import 'package:remote_desktop/ui/settings.dart';
 
 class _FakeProbe implements PermissionProbe {
   _FakeProbe(this.platform, this.state);
@@ -132,6 +135,7 @@ void main() {
     _FakeProbe probe, {
     OnboardingStore? store,
     List<bool>? results,
+    Duration? poll,
   }) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = const Size(1000, 820);
@@ -148,7 +152,7 @@ void main() {
                   context,
                   probe: probe,
                   store: store,
-                  poll: null,
+                  poll: poll,
                 );
                 results?.add(ok);
               },
@@ -194,14 +198,25 @@ void main() {
     );
     expect(find.text('已完成 1 / 3'), findsOneWidget);
 
-    // A denied request: the second press deep-links to System Settings.
+    // A request the OS does not grant right away: the app still asks itself,
+    // then opens the exact System Settings pane and says so.
     probe.grantOnRequest = false;
-    await t.tap(find.byKey(const Key('permission-enable-input')));
-    await t.pumpAndSettle();
     await t.tap(find.byKey(const Key('permission-enable-input')));
     await t.pumpAndSettle();
     expect(probe.requests, [PermissionKind.screen, PermissionKind.input]);
     expect(probe.opened, [PermissionKind.input]);
+    expect(
+      find.byKey(const Key('permission-feedback-input')),
+      findsOneWidget,
+    );
+    // Every press asks the OS again instead of only jumping to Settings.
+    await t.tap(find.byKey(const Key('permission-enable-input')));
+    await t.pumpAndSettle();
+    expect(probe.requests, [
+      PermissionKind.screen,
+      PermissionKind.input,
+      PermissionKind.input,
+    ]);
 
     // The user flips the switch in Settings and comes back to the app.
     probe.state[PermissionKind.input] = true;
@@ -309,5 +324,129 @@ void main() {
     await t.pumpAndSettle();
     expect(await shown, isTrue);
     expect(store.flag, isTrue);
+  });
+
+  testWidgets('dialog polls every second and turns green on its own', (
+    t,
+  ) async {
+    final probe = _FakeProbe('macos', {
+      PermissionKind.screen: false,
+      PermissionKind.input: true,
+      PermissionKind.microphone: true,
+    });
+    final results = <bool>[];
+    await open(
+      t,
+      probe,
+      store: _MemoryStore(),
+      results: results,
+      poll: const Duration(seconds: 1),
+    );
+    expect(find.text('自动检测中 · 在系统设置开启后自动更新'), findsOneWidget);
+    Finder screenOn() => find.descendant(
+      of: find.byKey(const Key('permission-step-screen')),
+      matching: find.text('已开启 ✓'),
+    );
+    expect(screenOn(), findsNothing);
+
+    // Granted in System Settings while the app stays in the background.
+    probe.state[PermissionKind.screen] = true;
+    final before = probe.reads;
+    await t.pump(const Duration(seconds: 1));
+    await t.pump();
+    expect(probe.reads, greaterThan(before));
+    expect(screenOn(), findsOneWidget);
+    expect(find.text('必需权限已全部就绪 ✓'), findsOneWidget);
+
+    // Nothing left to wait for: the poll goes quiet.
+    final settled = probe.reads;
+    await t.pump(const Duration(seconds: 3));
+    expect(probe.reads, settled);
+
+    await t.tap(find.byKey(const Key('permission-onboarding-done')));
+    await t.pumpAndSettle();
+    expect(results, [true]);
+  });
+
+  testWidgets('native "changed" signal refreshes the guide immediately', (
+    t,
+  ) async {
+    final probe = _FakeProbe('macos', {
+      PermissionKind.screen: true,
+      PermissionKind.input: false,
+    });
+    await open(t, probe, store: _MemoryStore());
+    expect(find.text('切回筝序时自动检测权限状态'), findsOneWidget);
+    probe.state[PermissionKind.input] = true;
+    PermissionSignals.emit();
+    await t.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('permission-step-input')),
+        matching: find.text('已开启 ✓'),
+      ),
+      findsOneWidget,
+    );
+    await t.tap(find.byKey(const Key('permission-onboarding-done')));
+    await t.pumpAndSettle();
+  });
+
+  testWidgets('settings page polls missing permissions and stops on dispose', (
+    t,
+  ) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(1100, 2400);
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final d = DeskController(initial: NodeConfig(name: '工作室'));
+    var reads = 0;
+    Obj state = {'screen': false, 'input': false};
+    Widget page() => MaterialApp(
+      theme: deskTheme(),
+      home: Scaffold(
+        body: SettingsPage(
+          d,
+          permissionPoll: const Duration(seconds: 1),
+          permissionReader: () async {
+            reads++;
+            return Map.of(state);
+          },
+        ),
+      ),
+    );
+    await t.pumpWidget(page());
+    await t.pumpAndSettle();
+    expect(find.text('待授权'), findsNWidgets(2));
+
+    // Granted in System Settings: the rows flip within one interval.
+    state = {'screen': true, 'input': true};
+    var before = reads;
+    await t.pump(const Duration(seconds: 1));
+    await t.pump();
+    expect(reads, greaterThan(before));
+    expect(find.text('已允许'), findsNWidgets(2));
+    expect(find.text('待授权'), findsNothing);
+
+    // Everything granted: no more background reads while the page is open.
+    before = reads;
+    await t.pump(const Duration(seconds: 3));
+    expect(reads, before);
+
+    // A page with something missing keeps polling until it is closed …
+    await t.pumpWidget(const SizedBox());
+    state = {'screen': true, 'input': false};
+    await t.pumpWidget(page());
+    await t.pumpAndSettle();
+    before = reads;
+    await t.pump(const Duration(seconds: 2));
+    expect(reads, greaterThan(before));
+
+    // … and releases its timer and signal subscription on dispose.
+    await t.pumpWidget(const SizedBox());
+    final closed = reads;
+    await t.pump(const Duration(seconds: 5));
+    PermissionSignals.emit();
+    await t.pump();
+    expect(reads, closed, reason: 'no pending poll after dispose');
   });
 }

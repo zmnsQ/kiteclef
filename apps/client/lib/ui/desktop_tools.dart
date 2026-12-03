@@ -91,7 +91,7 @@ Future<void> openDesktopTool(
       key: ValueKey(sid),
       sid: sid,
       host: d.isSessionHost,
-      mayControl: d.scopes.contains('input'),
+      mayControl: d.scopes.contains('input') && d.inputDegradedReason == null,
       events: d.toolEvents.stream,
       rpc: rpc,
       requestPermission: (kind) async {

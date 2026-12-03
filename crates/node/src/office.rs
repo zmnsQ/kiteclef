@@ -17,6 +17,8 @@ use std::{
     io::{Read, Seek, SeekFrom},
 };
 
+pub(super) const HOST_INPUT_PERMISSION: &str = "host_input_permission";
+
 struct Upload {
     offer: FileOffer,
     file: File,
@@ -107,12 +109,43 @@ impl Office {
         value["sid"] = json!(self.sid);
         value["generation"] = json!(1);
         value["approved_scopes"] = json!(self.scopes);
-        value["effective_scopes"] = json!(self
-            .scopes
+        value["effective_scopes"] = json!(self.effective_scopes());
+        value
+    }
+    pub(super) fn effective_scopes(&self) -> Vec<String> {
+        self.scopes
             .iter()
             .filter(|s| self.allowed(s))
-            .collect::<Vec<_>>());
-        value
+            .cloned()
+            .collect()
+    }
+    fn set_permissions(&mut self, next: Permissions) {
+        self.permissions = next;
+        self.feature_grants.update(
+            self.effective_scopes(),
+            next.epoch(Group::File),
+            next.epoch(Group::Input),
+        );
+    }
+    // During startup we have no pressed keys or input lease to release. Keep the
+    // signed approval in the snapshot, but enforce the narrower grants on every channel.
+    pub(super) fn degrade_input(&mut self) -> Result<Value> {
+        let next = self.permissions.patch(&json!({"input":false}))?;
+        self.set_permissions(next);
+        self.failed_input = true;
+        let mut snapshot = self.permission_snapshot();
+        snapshot["reason"] = json!(HOST_INPUT_PERMISSION);
+        event("session.permissions.changed", snapshot);
+        event(
+            "session.input_degraded",
+            json!({"sid":self.sid,"generation":1,"reason":HOST_INPUT_PERMISSION}),
+        );
+        let mut flags = self.permissions.flags();
+        flags["reason"] = json!(HOST_INPUT_PERMISSION);
+        Ok(flags)
+    }
+    pub(super) fn permission_flags(&self) -> Value {
+        self.permissions.flags()
     }
     fn blocked_frame(&self, group: Group, f: &Value) -> bool {
         !self.permissions.on(group)
@@ -155,16 +188,7 @@ impl Office {
             !self.failed_input || !next.on(Group::Input),
             "CAPABILITY_UNAVAILABLE: reconnect the input backend"
         );
-        self.permissions = next;
-        self.feature_grants.update(
-            self.scopes
-                .iter()
-                .filter(|s| self.allowed(s))
-                .cloned()
-                .collect(),
-            next.epoch(Group::File),
-            next.epoch(Group::Input),
-        );
+        self.set_permissions(next);
         let mut release_error = None;
         if previous.on(Group::Input) && !next.on(Group::Input) {
             self.rebase_motion = true;
@@ -272,7 +296,24 @@ impl Office {
         Ok(f)
     }
     pub(super) async fn read(&mut self, pc: &RtcEngine, t: &str) -> Result<Value> {
-        let f = self.parse(&pc.recv_text(CTRL, Duration::from_secs(10)).await?, CTRL)?;
+        let mut f = self.parse(&pc.recv_text(CTRL, Duration::from_secs(10)).await?, CTRL)?;
+        if t == "media.select"
+            && !self.host
+            && self.live_permissions
+            && f["type"] == "session.permissions"
+        {
+            let p = &f["payload"];
+            ensure!(
+                self.allowed("input")
+                    && p["reason"] == HOST_INPUT_PERMISSION
+                    && p["input"] == false
+                    && p["file"] == self.permissions.on(Group::File)
+                    && p["clipboard"] == self.permissions.on(Group::Clipboard),
+                "invalid startup permission change"
+            );
+            self.degrade_input()?;
+            f = self.parse(&pc.recv_text(CTRL, Duration::from_secs(10)).await?, CTRL)?;
+        }
         ensure!(f["type"] == t, "unexpected control message");
         Ok(f)
     }
@@ -856,5 +897,40 @@ mod telemetry_tests {
         assert_eq!(viewer.parse(&next, CTRL).unwrap()["seq"], 1);
         a.close().await.unwrap();
         b.close().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod input_degradation_tests {
+    use super::*;
+    #[test]
+    fn startup_restriction_drops_only_input_on_both_roles() {
+        let scopes: Vec<_> = [
+            "view",
+            "audio",
+            "input",
+            "file.write",
+            "clipboard.read",
+            "terminal",
+            "ports",
+        ]
+        .map(String::from)
+        .into();
+        for host in [true, false] {
+            let mut office = Office::new(Uuid::new_v4(), host, PathBuf::new(), scopes.clone());
+            let flags = office.degrade_input().unwrap();
+            assert_eq!(
+                flags,
+                json!({"input":false,"clipboard":true,"file":true,"reason":HOST_INPUT_PERMISSION})
+            );
+            assert!(office.injection.is_none() && !office.allowed("input") && office.failed_input);
+            assert!(office.blocked_frame(Group::Input, &json!({})));
+            assert!(office.effective_scopes().iter().all(|s| s != "input"));
+            assert_eq!(office.effective_scopes().len() + 1, scopes.len());
+            assert_eq!(
+                office.permission_snapshot()["approved_scopes"],
+                json!(scopes)
+            );
+        }
     }
 }

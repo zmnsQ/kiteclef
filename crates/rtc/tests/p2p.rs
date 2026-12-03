@@ -134,3 +134,54 @@ async fn guest_disallows_extra_sctp_channels_but_control_still_works() {
     viewer.close().await.unwrap();
     host.close().await.unwrap();
 }
+
+/// Supply an isolated TURN server allowing loopback peers to exercise real allocations.
+#[tokio::test]
+#[ignore = "requires a local TURN fixture with RD_TEST_TURN_URL/USER/PASSWORD"]
+async fn automatic_ice_prefers_direct_and_uses_turn_without_a_direct_route() -> anyhow::Result<()> {
+    let creds = (
+        std::env::var("RD_TEST_TURN_USER")?,
+        std::env::var("RD_TEST_TURN_PASSWORD")?,
+    );
+    let mut cfg = RtcConfig::local();
+    cfg.add_turn_urls(&[std::env::var("RD_TEST_TURN_URL")?])?;
+    assert!(!cfg.relay_only);
+    for have_direct in [true, false] {
+        // Keep the client in All for both calls. A relay-only peer simulates
+        // an endpoint that cannot expose a usable direct route. Merely removing
+        // host candidates from SDP would still permit a peer-reflexive direct path.
+        let a = RtcEngine::with_turn(cfg.clone(), Some(creds.clone())).await?;
+        let remote = RtcConfig {
+            relay_only: !have_direct,
+            ..cfg.clone()
+        };
+        let b = RtcEngine::with_turn(remote, Some(creds.clone())).await?;
+        let offer = a.create_offer().await?;
+        let answer = b.accept_offer(&offer).await?;
+        for sdp in [&offer, &answer] {
+            assert!(sdp
+                .lines()
+                .any(|line| line.starts_with("a=candidate:") && line.contains(" typ relay")));
+        }
+        a.accept_answer(&answer).await?;
+        a.wait_connected().await?;
+        b.wait_connected().await?;
+        a.wait_channel_open(CTRL).await?;
+        b.wait_channel_open(CTRL).await?;
+        a.send_text(CTRL, "check").await?;
+        assert_eq!(b.recv_text(CTRL, Duration::from_secs(3)).await?, "check");
+        for pc in [&a, &b] {
+            let path = pc.path().await?;
+            println!("peer offers a direct route={have_direct}: {path}");
+            if have_direct {
+                assert_eq!(path["local_type"], "host");
+                assert_eq!(path["remote_type"], "host");
+            } else {
+                assert_eq!(path["kind"], "relay");
+            }
+        }
+        a.close().await?;
+        b.close().await?;
+    }
+    Ok(())
+}

@@ -93,7 +93,10 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
   DeskController get d => widget.d;
   bool get viewerMuted => d.viewerMuted;
   bool get canInput =>
-      !d.isSessionHost && d.ready && d.scopes.contains('input');
+      !d.isSessionHost &&
+      d.ready &&
+      d.scopes.contains('input') &&
+      d.inputDegradedReason == null;
   @override
   void initState() {
     super.initState();
@@ -361,7 +364,51 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Column(
+    children: [
+      ListenableBuilder(
+        listenable: d,
+        builder: (context, _) => d.showInputDegradedNotice
+            ? Material(
+                color: panel,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  decoration: const BoxDecoration(
+                    border: Border(bottom: BorderSide(color: line)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.visibility_outlined,
+                        color: primaryInk,
+                        size: 18,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Semantics(
+                          liveRegion: true,
+                          child: const Text(
+                            '被控端未开启辅助功能权限，当前仅可观看；在被控端授权后即可控制键鼠',
+                            style: TextStyle(color: ink, fontSize: 13),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '关闭仅观看提示',
+                        onPressed: d.dismissInputDegradedNotice,
+                        icon: const Icon(Icons.close, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            : const SizedBox.shrink(),
+      ),
+      Expanded(child: _remoteSurface(context)),
+    ],
+  );
+
+  Widget _remoteSurface(BuildContext context) {
     final metrics = SessionMetrics.from(
       d.ready ? d.stats : {},
       d.ready ? d.path : {},

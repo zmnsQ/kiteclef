@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:material_ui/material_ui.dart';
 
 import '../rpc/node_rpc_client.dart';
@@ -139,12 +140,53 @@ bool? _flag(Object? value) => value is bool ? value : null;
 const _vddGuide =
     'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23';
 
-/// Real probe backed by the existing native channels:
-/// macOS `HostPermissions.swift` + screen helper, Windows node RPCs.
+/// Native "app became active" pings from MainFlutterWindow.swift, so the UI
+/// can re-read permissions the moment the user returns from System Settings.
+class PermissionSignals {
+  PermissionSignals._();
+  static final _changes = StreamController<void>.broadcast();
+  static bool _bound = false;
+
+  static Stream<void> get changes {
+    if (!_bound) {
+      _bound = true;
+      NodeConfig.permissionChannel.setMethodCallHandler((call) async {
+        if (call.method == 'changed') _changes.add(null);
+        return null;
+      });
+    }
+    return _changes.stream;
+  }
+
+  /// Simulates the native signal (tests).
+  static void emit() => _changes.add(null);
+}
+
+/// Opens a system settings URL / deep link.
+typedef SettingsLauncher = Future<void> Function(String target);
+
+Future<void> _launchSettings(String target) async {
+  if (Platform.isMacOS) {
+    await Process.run('/usr/bin/open', [target]);
+  } else if (Platform.isWindows) {
+    await Process.run('explorer.exe', [target]);
+  }
+}
+
+/// Real probe backed by the native channels: macOS `HostPermissions.swift`
+/// (+ the optional screen helper), Windows node RPCs.
 class SystemPermissionProbe implements PermissionProbe {
-  SystemPermissionProbe(this.d, {String? platform})
-    : platform = platform ?? currentPermissionPlatform();
+  SystemPermissionProbe(
+    this.d, {
+    String? platform,
+    SettingsLauncher? launcher,
+    MethodChannel? channel,
+  }) : platform = platform ?? currentPermissionPlatform(),
+       launcher = launcher ?? _launchSettings,
+       channel = channel ?? NodeConfig.permissionChannel;
   final DeskController d;
+  final SettingsLauncher launcher;
+  final MethodChannel channel;
   @override
   final String platform;
 
@@ -154,16 +196,14 @@ class SystemPermissionProbe implements PermissionProbe {
     if (platform == 'macos') {
       Map? runner;
       try {
+        // Fresh (uncached) Runner state merged with the helper when present.
         final p = await d.config.permissions();
         granted[PermissionKind.screen] = _flag(p['screen']);
         granted[PermissionKind.input] = _flag(p['input']);
         runner = p['runner'] as Map?;
       } catch (_) {
-        // The bundled helper may be absent in dev builds; fall back to the
-        // Runner's own TCC preflight so the guide still reflects reality.
         try {
-          runner = await NodeConfig.permissionChannel
-              .invokeMapMethod<String, dynamic>('status');
+          runner = await d.config.runnerPermissions();
         } catch (_) {
           runner = null;
         }
@@ -185,16 +225,32 @@ class SystemPermissionProbe implements PermissionProbe {
     return PermissionSnapshot(platform, granted);
   }
 
+  /// macOS: always ask the OS directly through the Runner first, so the app
+  /// itself raises the system prompt even when the screen helper is missing
+  /// or broken. The helper is synced afterwards on a best-effort basis.
   @override
   Future<void> request(PermissionKind kind) async {
     if (platform != 'macos') return openSettings(kind);
     switch (kind) {
       case PermissionKind.screen || PermissionKind.input:
-        await d.config.permissions(request: kind.name);
+        try {
+          await channel.invokeMapMethod<String, dynamic>(
+            kind == PermissionKind.screen ? 'requestScreen' : 'requestInput',
+            {'role': 'host'},
+          );
+        } catch (_) {}
+        try {
+          final p = await d.config.permissions();
+          final runner = p['runner'] as Map? ?? const {};
+          final helper = p['helper'] as Map? ?? const {};
+          if (runner[kind.name] == true &&
+              p['helper_available'] == true &&
+              helper[kind.name] != true) {
+            await d.config.permissions(request: kind.name);
+          }
+        } catch (_) {}
       case PermissionKind.microphone:
-        final ok = await NodeConfig.permissionChannel.invokeMethod<bool>(
-          'requestMicrophone',
-        );
+        final ok = await channel.invokeMethod<bool>('requestMicrophone');
         // A previous "Don't allow" can only be changed in System Settings.
         if (ok != true) await openSettings(kind);
       case PermissionKind.virtualDisplay:
@@ -210,17 +266,15 @@ class SystemPermissionProbe implements PermissionProbe {
         PermissionKind.input => 'Privacy_Accessibility',
         _ => 'Privacy_Microphone',
       };
-      await Process.run('/usr/bin/open', [
+      await launcher(
         'x-apple.systempreferences:com.apple.preference.security?$pane',
-      ]);
+      );
     } else if (platform == 'windows') {
-      await Process.run('explorer.exe', [
-        switch (kind) {
-          PermissionKind.screen => 'ms-settings:privacy-screenshotsandapps',
-          PermissionKind.virtualDisplay => _vddGuide,
-          _ => 'ms-settings:easeofaccess-keyboard',
-        },
-      ]);
+      await launcher(switch (kind) {
+        PermissionKind.screen => 'ms-settings:privacy-screenshotsandapps',
+        PermissionKind.virtualDisplay => _vddGuide,
+        _ => 'ms-settings:easeofaccess-keyboard',
+      });
     }
   }
 }
@@ -261,7 +315,7 @@ Future<bool> showPermissionOnboarding(
   required PermissionProbe probe,
   OnboardingStore? store,
   PermissionSnapshot? initial,
-  Duration? poll = const Duration(seconds: 3),
+  Duration? poll = const Duration(seconds: 1),
 }) async {
   final finished = await showDialog<bool>(
     context: context,
@@ -281,7 +335,7 @@ Future<bool> maybeShowPermissionOnboarding(
   BuildContext? Function() context, {
   required PermissionProbe probe,
   required OnboardingStore store,
-  Duration? poll = const Duration(seconds: 3),
+  Duration? poll = const Duration(seconds: 1),
 }) async {
   if (await store.done()) return false;
   final snapshot = await probe.read();
@@ -305,10 +359,14 @@ class PermissionOnboardingDialog extends StatefulWidget {
     super.key,
     required this.probe,
     this.initial,
-    this.poll = const Duration(seconds: 3),
+    this.poll = const Duration(seconds: 1),
+    this.settleDelay = const Duration(milliseconds: 600),
   });
   final PermissionProbe probe;
   final PermissionSnapshot? initial;
+
+  /// How long to wait for a native prompt before opening System Settings.
+  final Duration settleDelay;
 
   /// Background refresh interval; `null` disables polling (tests).
   final Duration? poll;
@@ -320,10 +378,15 @@ class _OnboardingState extends State<PermissionOnboardingDialog>
     with WidgetsBindingObserver {
   late PermissionSnapshot snapshot =
       widget.initial ?? PermissionSnapshot(widget.probe.platform, const {});
-  final requested = <PermissionKind>{};
+
+  /// Short per-step feedback so the user sees the app acting on their click.
+  final feedback = <PermissionKind, String>{};
   PermissionKind? working;
   bool reading = false;
   Timer? timer;
+  StreamSubscription<void>? signals;
+
+  bool get allGranted => snapshot.steps.every((s) => snapshot[s.kind] == true);
 
   @override
   void initState() {
@@ -332,17 +395,19 @@ class _OnboardingState extends State<PermissionOnboardingDialog>
     unawaited(refresh());
     final poll = widget.poll;
     if (poll != null) {
+      // Keep polling while anything is still off, so a switch flipped in
+      // System Settings turns green within one interval.
       timer = Timer.periodic(poll, (_) {
-        if (!snapshot.steps.every((s) => snapshot[s.kind] == true)) {
-          unawaited(refresh());
-        }
+        if (!allGranted) unawaited(refresh());
       });
     }
+    signals = PermissionSignals.changes.listen((_) => unawaited(refresh()));
   }
 
   @override
   void dispose() {
     timer?.cancel();
+    unawaited(signals?.cancel());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -358,7 +423,12 @@ class _OnboardingState extends State<PermissionOnboardingDialog>
     reading = true;
     try {
       final next = await widget.probe.read();
-      if (mounted) setState(() => snapshot = next);
+      if (mounted) {
+        setState(() {
+          snapshot = next;
+          feedback.removeWhere((kind, _) => next[kind] == true);
+        });
+      }
     } catch (_) {
       // Keep the last known state; the next tick or resume retries.
     } finally {
@@ -366,25 +436,46 @@ class _OnboardingState extends State<PermissionOnboardingDialog>
     }
   }
 
+  void say(PermissionKind kind, String text) {
+    if (mounted) setState(() => feedback[kind] = text);
+  }
+
   Future<void> enable(PermissionStep step) async {
     if (working != null) return;
-    setState(() => working = step.kind);
+    final kind = step.kind;
+    setState(() {
+      working = kind;
+      feedback[kind] = step.canRequest ? '已向系统发出授权请求…' : '正在打开系统设置…';
+    });
     try {
-      // First press asks the OS (its own prompt links to Settings). If that
-      // did not grant it, later presses go straight to the right pane.
-      if (step.canRequest && requested.add(step.kind)) {
-        await widget.probe.request(step.kind);
+      if (step.canRequest) {
+        // Every press asks the OS again through the app itself.
+        await widget.probe.request(kind);
       } else {
-        await widget.probe.openSettings(step.kind);
+        await widget.probe.openSettings(kind);
       }
-    } catch (_) {
-      try {
-        await widget.probe.openSettings(step.kind);
-      } catch (_) {}
-    } finally {
-      if (mounted) setState(() => working = null);
-    }
+    } catch (_) {}
     await refresh();
+    if (!mounted) return;
+    if (step.canRequest && snapshot[kind] != true) {
+      if (kind == PermissionKind.microphone) {
+        say(kind, '若未弹出授权窗口，请在系统设置 › 隐私与安全性 › 麦克风中开启筝序。');
+      } else {
+        // Give the system prompt a moment; if it did not grant (or was shown
+        // before and is now suppressed), open the exact Settings pane.
+        await Future<void>.delayed(widget.settleDelay);
+        await refresh();
+        if (mounted && snapshot[kind] != true) {
+          try {
+            await widget.probe.openSettings(kind);
+          } catch (_) {}
+          say(kind, '已发出系统授权请求，并为你打开了系统设置：请开启「筝序 · Kiteclef」，切回后自动更新。');
+        }
+      }
+    } else if (!step.canRequest && snapshot[kind] != true) {
+      say(kind, '已打开系统设置，完成后这里会自动更新。');
+    }
+    if (mounted) setState(() => working = null);
   }
 
   @override
@@ -462,7 +553,9 @@ class _OnboardingState extends State<PermissionOnboardingDialog>
                 minHeight: 4,
               ),
             ),
-            const SizedBox(height: 18),
+            const SizedBox(height: 10),
+            _LiveStatus(ready: ready, polling: widget.poll != null),
+            const SizedBox(height: 16),
             for (final (index, step) in steps.indexed) ...[
               if (index > 0) const SizedBox(height: 10),
               _StepCard(
@@ -473,6 +566,7 @@ class _OnboardingState extends State<PermissionOnboardingDialog>
                 checking: reading && snapshot[step.kind] == null,
                 onEnable: working == null ? () => enable(step) : null,
                 onSettings: () => widget.probe.openSettings(step.kind),
+                feedback: feedback[step.kind],
               ),
             ],
             const SizedBox(height: 22),
@@ -511,12 +605,14 @@ class _StepCard extends StatelessWidget {
     required this.checking,
     required this.onEnable,
     required this.onSettings,
+    this.feedback,
   });
   final int index;
   final PermissionStep step;
   final bool? granted;
   final bool working, checking;
   final VoidCallback? onEnable, onSettings;
+  final String? feedback;
 
   @override
   Widget build(BuildContext context) {
@@ -602,6 +698,19 @@ class _StepCard extends StatelessWidget {
                   style: const TextStyle(color: faint, fontSize: 11.5),
                 ),
               ],
+              if (feedback != null && !on) ...[
+                const SizedBox(height: 5),
+                Text(
+                  feedback!,
+                  key: Key('permission-feedback-$name'),
+                  style: const TextStyle(
+                    color: primaryInk,
+                    fontSize: 12,
+                    height: 1.4,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ],
             ],
           );
           final leading = Container(
@@ -649,6 +758,47 @@ class _StepCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Calm live indicator: tells the user the guide watches System Settings.
+class _LiveStatus extends StatelessWidget {
+  const _LiveStatus({required this.ready, required this.polling});
+  final bool ready, polling;
+  @override
+  Widget build(BuildContext context) => Row(
+    key: const Key('permission-onboarding-live'),
+    children: [
+      Container(
+        width: 7,
+        height: 7,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: ready ? onlineDot : sky,
+          boxShadow: [
+            BoxShadow(
+              color: (ready ? onlineDot : sky).withValues(alpha: .25),
+              spreadRadius: 3,
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(width: 9),
+      Expanded(
+        child: Text(
+          ready
+              ? '必需权限已全部就绪 ✓'
+              : polling
+              ? '自动检测中 · 在系统设置开启后自动更新'
+              : '切回筝序时自动检测权限状态',
+          style: TextStyle(
+            color: ready ? success : muted,
+            fontSize: 12.5,
+            fontWeight: ready ? FontWeight.w600 : FontWeight.w500,
+          ),
+        ),
+      ),
+    ],
+  );
 }
 
 class _Badge extends StatelessWidget {

@@ -24,9 +24,9 @@ use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
-    RTCSessionDescription,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfiguration,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
+    RTCPeerConnectionState, RTCSessionDescription,
 };
 use webrtc::peer_connection::{RTCPeerConnectionIceEvent, StatsSelector};
 use webrtc::rtp_transceiver::RtpSender;
@@ -60,6 +60,8 @@ pub struct RtcConfig {
     pub udp_addrs: Vec<String>,
     /// STUN/TURN URLs. Empty for pure host-candidate tests.
     pub ice_servers: Vec<String>,
+    /// Force TURN candidates only when the caller explicitly requests relay testing.
+    pub relay_only: bool,
     pub connect_timeout: Duration,
 }
 
@@ -68,6 +70,7 @@ impl Default for RtcConfig {
         Self {
             udp_addrs: vec!["0.0.0.0:0".to_string()],
             ice_servers: Vec::new(),
+            relay_only: false,
             connect_timeout: Duration::from_secs(15),
         }
     }
@@ -77,9 +80,48 @@ impl RtcConfig {
     pub fn local() -> Self {
         Self {
             udp_addrs: vec!["127.0.0.1:0".to_string()],
-            ice_servers: Vec::new(),
-            connect_timeout: Duration::from_secs(15),
+            ..Self::default()
         }
+    }
+
+    pub fn add_turn_urls(&mut self, urls: &[String]) -> Result<()> {
+        use rtc::ice::url::{SchemeType, Url};
+        anyhow::ensure!(!urls.is_empty(), "empty TURN ticket");
+        for url in urls {
+            anyhow::ensure!(
+                matches!(
+                    Url::parse_url(url)?.scheme,
+                    SchemeType::Turn | SchemeType::Turns
+                ),
+                "invalid TURN URL"
+            );
+        }
+        self.ice_servers.extend_from_slice(urls);
+        Ok(())
+    }
+
+    fn configuration(&self, credentials: Option<&(String, String)>) -> RTCConfiguration {
+        let servers = self
+            .ice_servers
+            .iter()
+            .map(|url| {
+                let auth =
+                    credentials.filter(|_| url.starts_with("turn:") || url.starts_with("turns:"));
+                RTCIceServer {
+                    urls: vec![url.clone()],
+                    username: auth.map(|c| c.0.clone()).unwrap_or_default(),
+                    credential: auth.map(|c| c.1.clone()).unwrap_or_default(),
+                }
+            })
+            .collect();
+        RTCConfigurationBuilder::new()
+            .with_ice_transport_policy(if self.relay_only {
+                RTCIceTransportPolicy::Relay
+            } else {
+                RTCIceTransportPolicy::All
+            })
+            .with_ice_servers(servers)
+            .build()
     }
 }
 
@@ -386,29 +428,7 @@ impl RtcEngine {
             incoming: channels.clone(),
         });
         let runtime = default_runtime().ok_or_else(|| anyhow!("webrtc runtime not available"))?;
-        let ice_servers = config
-            .ice_servers
-            .iter()
-            .map(|url| RTCIceServer {
-                urls: vec![url.clone()],
-                username: credentials
-                    .as_ref()
-                    .map(|c| c.0.clone())
-                    .unwrap_or_default(),
-                credential: credentials
-                    .as_ref()
-                    .map(|c| c.1.clone())
-                    .unwrap_or_default(),
-            })
-            .collect();
-        let rtc_config = RTCConfigurationBuilder::new()
-            .with_ice_transport_policy(if credentials.is_some() {
-                RTCIceTransportPolicy::Relay
-            } else {
-                RTCIceTransportPolicy::All
-            })
-            .with_ice_servers(ice_servers)
-            .build();
+        let rtc_config = config.configuration(credentials.as_ref());
         let mut media = MediaEngine::default();
         for &hevc in codecs {
             if video_levels != VideoLevels::High {
@@ -854,17 +874,14 @@ async fn wait_for(rx: &mut watch::Receiver<bool>, timeout: Duration) -> Result<(
     }
     tokio::time::timeout(timeout, async {
         loop {
-            if *rx.borrow() {
-                return;
+            if *rx.borrow_and_update() {
+                return Ok(());
             }
-            if rx.changed().await.is_err() {
-                return;
-            }
+            rx.changed().await.context("WebRTC state channel closed")?;
         }
     })
     .await
-    .map_err(|_| anyhow!("timeout waiting for WebRTC state"))?;
-    Ok(())
+    .map_err(|_| anyhow!("timeout waiting for WebRTC state"))?
 }
 
 impl Drop for RtcEngine {
@@ -914,5 +931,34 @@ mod video_level_tests {
             None
         );
         assert_eq!(encoder_payload_type(&high, &[legacy, remapped]), Some(120));
+    }
+}
+
+#[cfg(test)]
+mod ice_policy_tests {
+    use super::*;
+    #[test]
+    fn force_relay_is_explicit_and_stun_receives_no_turn_credentials() {
+        let mut cfg = RtcConfig {
+            ice_servers: vec!["stun:example.test:3478".into()],
+            ..Default::default()
+        };
+        assert!(cfg
+            .add_turn_urls(&["turn:example.test".into(), "http:invalid".into()])
+            .is_err());
+        assert_eq!(cfg.ice_servers.len(), 1);
+        cfg.add_turn_urls(&["turn:example.test:3478?transport=udp".into()])
+            .unwrap();
+        let creds = ("user".to_owned(), "secret".to_owned());
+        let all = cfg.configuration(Some(&creds));
+        assert_eq!(all.ice_transport_policy(), RTCIceTransportPolicy::All);
+        let servers = all.ice_servers();
+        assert!(servers[0].username.is_empty() && servers[0].credential.is_empty());
+        assert_eq!(servers[1].credential, "secret");
+        cfg.relay_only = true;
+        assert_eq!(
+            cfg.configuration(Some(&creds)).ice_transport_policy(),
+            RTCIceTransportPolicy::Relay
+        );
     }
 }

@@ -40,6 +40,7 @@ class MainFlutterWindow: NSWindow {
   private var settings: FlutterMethodChannel?
   private var wakeActivity: NSObjectProtocol?
   private var permissions: FlutterMethodChannel?
+  private var activeObserver: NSObjectProtocol?
   private var nativeMedia: NativeMediaPlugin?
   private let engine = AVAudioEngine()
   private let player = AVAudioPlayerNode()
@@ -95,6 +96,12 @@ class MainFlutterWindow: NSWindow {
     permissions = FlutterMethodChannel(
       name: "dev.remotedesktop/permissions", binaryMessenger: controller.engine.binaryMessenger)
     permissions?.setMethodCallHandler { call, reply in HostPermissions.handle(call, reply: reply) }
+    // Returning from System Settings: ask Flutter to re-read permissions now.
+    activeObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.permissions?.invokeMethod("changed", arguments: nil)
+    }
     settings = FlutterMethodChannel(name: "dev.remotedesktop/preferences", binaryMessenger: controller.engine.binaryMessenger)
     settings?.setMethodCallHandler { [weak self] call, reply in
       guard let self else { reply(FlutterMethodNotImplemented); return }

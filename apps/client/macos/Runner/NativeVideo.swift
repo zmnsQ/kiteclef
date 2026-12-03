@@ -166,6 +166,7 @@ final class NativeDecoder {
   private var session: VTDecompressionSession?
   private var format: CMVideoFormatDescription?
   private var needIDR = true
+  private var outputStatus: OSStatus = noErr
   private var lastRTP: UInt32?
   private var extendedPTS: Int64 = 0
 
@@ -184,7 +185,7 @@ final class NativeDecoder {
     format = nil
     needIDR = true
   }
-  private func configure(_ all: [Data]) throws {
+  private func configure(_ all: [Data]) throws -> Bool {
     // Invalidate old callbacks before draining the previous VT session.
     guard let next = texture.replaceDecoder(peer) else { throw MediaError("视频流已结束") }
     generation = next
@@ -206,7 +207,11 @@ final class NativeDecoder {
         parameterSetSizes: &lengths,
         nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
     }
-    guard status == noErr, let format else { throw MediaError("VideoToolbox 参数集 \(status)") }
+    // A later keyframe may carry a fresh set after a format switch.
+    guard status == noErr, let format else {
+      texture.failure(peer, generation: generation)
+      return false
+    }
     let dims = CMVideoFormatDescriptionGetDimensions(format)
     guard dims.width > 0, dims.height > 0, dims.width <= 8192, dims.height <= 8192 else {
       throw MediaError("解码尺寸超限")
@@ -222,9 +227,14 @@ final class NativeDecoder {
       allocator: nil, formatDescription: format,
       decoderSpecification: spec, imageBufferAttributes: image as CFDictionary,
       outputCallback: nil, decompressionSessionOut: &session)
+    if result == kVTVideoDecoderNotAvailableNowErr {
+      texture.failure(peer, generation: generation)
+      return false
+    }
     guard result == noErr, let session else { throw MediaError("硬件解码器创建失败 \(result)") }
     VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
     configured = all
+    return true
   }
 
   func decode(_ bytes: Data, _ pts: UInt32) throws {
@@ -268,7 +278,7 @@ final class NativeDecoder {
     guard sets.count == types.count else { return }
     if sets != configured || session == nil {
       guard sync else { return }
-      try configure(sets)
+      guard try configure(sets) else { return }
     }
     guard let session, let format, !needIDR || sync else { return }
     needIDR = false
@@ -301,21 +311,31 @@ final class NativeDecoder {
     // Keep one access unit in flight for bounded latency and memory. The driver
     // calls the handler synchronously when asynchronous decompression is omitted.
     let submitted = ProcessInfo.processInfo.systemUptime
+    outputStatus = noErr
     status = VTDecompressionSessionDecodeFrame(
       session, sampleBuffer: buffer, flags: [], infoFlagsOut: nil
     ) {
-      [texture, peer, generation] result, _, image, _, _ in
+      [self, generation] result, _, image, _, _ in
       let completed = ProcessInfo.processInfo.systemUptime
-      guard result == noErr, let image, CVPixelBufferGetIOSurface(image) != nil else {
+      guard result == noErr else {
+        outputStatus = result
+        return
+      }
+      guard let image, CVPixelBufferGetIOSurface(image) != nil else {
         texture.failure(peer, generation: generation)
         return
       }
       texture.frame(image, pts, peer, generation: generation, submitted: submitted,
                     completed: completed)
     }
-    if status != noErr {
+    let failure = status == noErr ? outputStatus : status
+    if failure != noErr {
       texture.failure(peer, generation: generation)
-      needIDR = true
+      if failure == kVTInvalidSessionErr || failure == kVTVideoDecoderMalfunctionErr {
+        reset()
+      } else {
+        needIDR = true
+      }
     }
   }
 }

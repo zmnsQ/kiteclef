@@ -89,6 +89,10 @@ void call(String id, String method, Map<String, dynamic> params) {
 
 OpenH264 和新版 macOS VideoToolbox 采集助手提供真实编码耗时。VideoToolbox 以帧提交到该帧编码回调的时间计量，并从输出的格式描述读取宽高。Windows FFmpeg 采集助手和旧版助手未提供的编码耗时显示「—」。观看端更新本机解码或呈现帧率；原生解码时，由渲染器另行提供纯解码耗时。Rust 的 `native_present_ms` 单独表示接收到访问单元至呈现回执的时间。音视频样本按会话隔离，HUD 的视频指标在三秒后仍无新样本即过期。
 
+已批准输入但 Host 的原生输入助手启动失败时，新版两端会收到 `session.input_degraded {sid,generation,reason:"host_input_permission"}` 和带该原因的 `session.permissions.changed`。通知可能早于 `session.ready`。本场的 `scopes` 与 `permissions.effective_scopes` 只移除 `input`，`approved_scopes` 保留原始授权。macOS 在发送首个视频样本后开始采集系统音频。音频助手失败时，Host 收到 `session.audio_degraded`，画面继续传输。
+
+`session.closed` 的 `reason` 用于界面判断，`detail` 用于诊断。本机可区分 `host_screen_permission`、`media_capture_failed`、`format_mismatch`、`ice_failed`。签名信令遵守现网枚举，前三种原因在对端显示为 `unsupported`，ICE 失败在对端显示为 `transport`。
+
 ## 原生影音传输
 
 macOS Viewer 的 Flutter 插件在当前用户私有目录创建 Unix socket。启动自己的 `rd-viewer` 时传入 `RD_NATIVE_MEDIA_SOCKET`、`RD_NATIVE_MEDIA_TOKEN` 和硬解能力 `RD_NATIVE_HEVC`。父进程负责注销纹理并移除 socket。视频和音频各用一条连接，在已验证且具有对应权限的会话中建立。Rust 校验目录与 socket 权限和对端 UID，接收端校验每次启动生成的 32 字节令牌。Windows Viewer 从 `RD_NATIVE_MEDIA_PIPE` 打开 Runner 创建的本机命名管道 `\\.\pipe\kiteclef-video-<随机标识>`，读取 `RD_NATIVE_MEDIA_TOKEN` 中的 64 个十六进制字符。两端沿用 RDM1 握手、视频访问单元和呈现回执；类型 1 对应 H.264，类型 2 对应 HEVC。Windows 的 PCM 通过 `media.pcm` 交给播放器。
@@ -123,7 +127,7 @@ RD_INBOX="$TMPDIR/rd-received" RD_SCREEN_HELPER=/tmp/rd-screen-helper target/deb
 
 `synthetic` 使用 OpenH264 编码 320×180 的动态测试图，目标 60 fps，图中携带帧号和毫秒时钟，音轨为 440 Hz。macOS `screen` 路径使用 ScreenCaptureKit、VideoToolbox H.264 硬编，授予 audio 后采集系统 PCM 并编码 Opus。采集助手 preflight 录屏权限，拒绝时退出。显示源包含会话开始时已运行的应用，后来启动的应用需重连后纳入。Windows 的 screen 源由同包 rd-platform.exe 提供。Viewer 优先使用已就绪的原生渲染器；H.264 支持 OpenH264 软件解码回退。
 
-可经 `RD_STUN_URL` 配置直连候选发现；`RD_FORCE_TURN=1` 让两端各自以本次已批准会话向控制面申请短期 TURN 凭据并强制 relay-only。`RD_LOOPBACK_ICE=1` 用于单机测试。M3 提供直连和强制中转对照，自动 ICE restart 与跨路径无缝切换尚未接入节点运行循环。
+非回环会话在批准后用 `relay.request {reason:"refresh"}` 申请 TURN 凭据，最多等待两秒。可用的 TURN 和 STUN 一起交给 ICE，直连失败时可提名中继。票据缺失时继续尝试直连。`RD_STUN_URL` 可配置 STUN 服务。`RD_FORCE_TURN=1` 让两端各自以本次已批准会话向控制面申请短期 TURN 凭据并强制 relay-only。`RD_LOOPBACK_ICE=1` 用于单机测试。M3 提供直连和强制中转对照，自动 ICE restart 与跨路径无缝切换尚未接入节点运行循环。
 
 同 LAN 的 WOL 代理在启动前通过 `RD_WOL_MAP` 指定本地 JSON 文件。例如 `{"<已登记目标设备 UUID>":{"mac":[2,0,0,0,0,1],"destination":"192.168.1.255:9"}}`。心跳上报设备 ID，代理仅向本地配置中的 MAC 和目的地址发送魔术包。Go 控制面负责账号和代理资格判断。联调入口和已验证范围见 [M3 验收](../../tests/interop/README.md)。
 
