@@ -57,7 +57,7 @@ void main() async {
       await d.login();
       if (!d.signedIn) throw StateError('Isolated node login failed');
     }
-    for (final seq in [1, 2]) {
+    for (var seq = 1; seq <= (peer == null ? 8 : 2); seq++) {
       if (peer == null) {
         d.sid = 'window-probe-$seq';
         d.sessionRole = 'viewer';
@@ -85,7 +85,27 @@ void main() async {
           )) {
         throw StateError('Primary workspace or independent canvas missing');
       }
-      final view = View.of(viewers.single).viewId;
+      final canvas = View.of(viewers.single);
+      final view = canvas.viewId;
+      if (peer == null) {
+        final width = seq.isOdd ? 3440 : 1080;
+        final height = seq.isOdd ? 1440 : 1920;
+        await channel.invokeMethod<void>('fit', {
+          'sid': sid,
+          'width': width,
+          'height': height,
+        });
+        final screen = canvas.display.size / canvas.display.devicePixelRatio;
+        await waitFor(() {
+          final size = canvas.physicalSize / canvas.devicePixelRatio;
+          return (size.aspectRatio - width / height).abs() < .02 &&
+              (size.width >= screen.width * .80 ||
+                  size.height >= screen.height * .80);
+        });
+        stdout.writeln(
+          'Session $seq fits ${canvas.physicalSize / canvas.devicePixelRatio} pt on $screen for ${width}x$height',
+        );
+      }
       await channel.invokeMethod<void>('workspace', {'sid': sid});
       final sidebar =
           elements().singleWhere((e) => e.widget is DeviceSidebar).widget

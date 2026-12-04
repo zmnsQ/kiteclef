@@ -48,8 +48,10 @@ class SessionPage extends StatefulWidget {
     super.key,
     this.onWorkspace,
     this.detached = false,
+    this.onDecodedSize,
   });
   final bool detached;
+  final void Function(String sid, int width, int height)? onDecodedSize;
   final VoidCallback? onWorkspace;
   final DeskController d;
   @override
@@ -286,6 +288,10 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
           nativeStatsSession = sid;
           nativeStats = stats;
         });
+        final width = stats['width'], height = stats['height'];
+        if (sid != null && usingTexture && width is int && height is int) {
+          widget.onDecodedSize?.call(sid, width, height);
+        }
       }
     } on PlatformException {
       if (mounted && nativeStats.isNotEmpty) setState(() => nativeStats = {});
@@ -337,7 +343,9 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
     if (width is! int || height is! int || width <= 0 || height <= 0) {
       return path;
     }
-    final raster = '$path · $width × $height';
+    final decoder = texture ? VideoCodec.fromWire(nativeStats['codec']) : null;
+    final raster =
+        '$path · $width × $height${decoder == null ? '' : ' · 解码 ${decoder.label}'}';
     final box = canvasKey.currentContext?.findRenderObject();
     if (box is! RenderBox || !box.hasSize || box.size.isEmpty) return raster;
     final painted = applyBoxFit(

@@ -151,6 +151,41 @@ pub fn formats_for(hevc: bool) -> Vec<Value> {
     formats
 }
 
+/// Only tuples for which the platform actually opened a hardware encoder.
+/// Windows groups the probes by adapter. Unknown/on-demand rows are not evidence.
+pub fn hardware_formats(probe: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let rowsets = std::iter::once(&probe["formats"]).chain(
+        probe["adapters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| &a["formats"]),
+    );
+    for row in rowsets.filter_map(Value::as_array).flatten() {
+        let fields = (
+            row["codec"].as_str(),
+            row["width"].as_u64(),
+            row["height"].as_u64(),
+            row["fps"].as_u64(),
+        );
+        let (Some(codec @ ("hevc" | "h264")), Some(w), Some(h), Some(f)) = fields else {
+            continue;
+        };
+        let (Ok(w), Ok(h), Ok(f)) = (u32::try_from(w), u32::try_from(h), u32::try_from(f)) else {
+            continue;
+        };
+        if row["hardware"] == true && native_rate(w, h, f) {
+            let format = desktop_format(w, h, f, codec);
+            if !out.contains(&format) {
+                out.push(format);
+            }
+        }
+    }
+    out.sort_by_key(|f| f["codec"] != "hevc");
+    out
+}
+
 fn codecs(hevc: bool) -> &'static [&'static str] {
     if hevc {
         &["h264", "hevc"]
@@ -237,6 +272,26 @@ pub struct SwitchCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_report_encoders_the_hardware_probe_demonstrated() {
+        let row = |codec: &str, hw: Value| json!({"width":1920,"height":1080,"fps":60,"codec":codec,"hardware":hw});
+        let good = row("hevc", json!(true));
+        let probe = json!({"formats":[row("h264",json!(true)),good],
+            "adapters":[{"formats":[good,row("av1",json!(true)),row("vp9",json!(true)),row("hevc",Value::Null)]}]});
+        let formats = hardware_formats(&probe);
+        assert_eq!(
+            formats,
+            [
+                desktop_format(1920, 1080, 60, "hevc"),
+                desktop_format(1920, 1080, 60, "h264")
+            ]
+        );
+        assert!(hardware_formats(
+            &json!({"adapters":[{"formats":[row("hevc",json!(false)),row("h264", Value::Null)]}]})
+        )
+        .is_empty());
+    }
+
     #[test]
     fn nonstandard_hidpi_modes_use_backing_pixels_and_a_desktop_bitrate() {
         let listed = json!({"displays":[{"display_id":"retina","primary":true,"logical_width":1512,

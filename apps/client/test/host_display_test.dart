@@ -66,7 +66,7 @@ class PlatformFixture implements NodeTransport {
           failNext = false;
           throw const RpcFailure('CAPABILITY_UNAVAILABLE', 'encoder offline');
         }
-        profile = {...p}
+        profile = {...profile, ...p}
           ..remove('sid')
           ..remove('generation');
         return settings;
@@ -186,6 +186,40 @@ void main() {
     await t.pump();
   }
 
+  testWidgets('Host quality changes preserve HEVC and never invent a codec', (
+    t,
+  ) async {
+    final (node, d) = await mount(t);
+    void capture() => node.messages.add(
+      NodeEvent('capture.changed', {
+        'sid': 'session',
+        'generation': 1,
+        'settings': node.settings,
+      }),
+    );
+    node.profile.remove('codec');
+    capture();
+    await openDisplays(t);
+    expect(find.text('编码未上报'), findsOneWidget);
+    expect(find.text('H.264'), findsNothing);
+    node.profile['codec'] = 'hevc';
+    capture();
+    await t.pumpAndSettle();
+    expect(find.text('HEVC (H.265)'), findsOneWidget);
+    await t.tap(find.byKey(const Key('apply-profile')));
+    await t.pumpAndSettle();
+    expect(
+      node.calls
+          .where((c) => c.$1 == 'media.profile.set')
+          .single
+          .$2
+          .containsKey('codec'),
+      isFalse,
+    );
+    expect(d.capture['profile']['codec'], 'hevc');
+    await cleanup(t, d);
+  });
+
   testWidgets(
     'Host selects a monitor and confirms 30/60 FPS, resolution and exact bitrate',
     (t) async {
@@ -226,6 +260,7 @@ void main() {
         'codec': 'h264',
         'bitrate': 20000000,
       });
+      expect(node.calls.last.$2.containsKey('codec'), isFalse);
       expect(node.calls.last.$2['sid'], 'session');
       expect(node.calls.last.$2['generation'], 1);
       // A node-confirmed profile can arrive while the dialog is still open.

@@ -114,6 +114,20 @@ class Preview {
   final Uint8List bytes;
 }
 
+enum VideoCodec {
+  h264('H.264'),
+  hevc('HEVC (H.265)');
+
+  const VideoCodec(this.label);
+  final String label;
+
+  static VideoCodec? fromWire(Object? value) => switch (value) {
+    'h264' => h264,
+    'hevc' => hevc,
+    _ => null,
+  };
+}
+
 enum AccountRecovery { idle, checking, offline, expired }
 
 class DeskController extends ChangeNotifier {
@@ -392,6 +406,13 @@ class DeskController extends ChangeNotifier {
   bool extendedProfiles = false;
   bool remoteVirtualDisplay = false, virtualDisplayAuthorized = false;
   Obj? appliedRemoteProfile, nativeDisplaySize;
+  VideoCodec? _negotiatedVideoCodec;
+  VideoCodec? get confirmedVideoCodec {
+    final profile = isSessionHost ? capture['profile'] : appliedRemoteProfile;
+    return (profile is Map ? VideoCodec.fromWire(profile['codec']) : null) ??
+        _negotiatedVideoCodec;
+  }
+
   int maxProfileBitrate = 120000000;
   String? virtualDisplayPlatform, appliedBitrateMode;
   List<Obj> mirrorProfiles = [];
@@ -841,6 +862,7 @@ class DeskController extends ChangeNotifier {
     proof = {};
     _displayCapabilities({});
     appliedRemoteProfile = null;
+    _negotiatedVideoCodec = null;
     appliedBitrateMode = null;
     profileSwitchError = null;
     _profileReply?.cancel();
@@ -1437,6 +1459,7 @@ class DeskController extends ChangeNotifier {
     proof = {};
     _displayCapabilities({});
     appliedRemoteProfile = null;
+    _negotiatedVideoCodec = null;
     appliedBitrateMode = null;
     profileSwitchError = null;
     _profileReply?.cancel();
@@ -1754,6 +1777,11 @@ class DeskController extends ChangeNotifier {
           scopes = scopes.intersection(
             Set<String>.from(p['payload']['scopes']),
           );
+        } else if (p case {
+          'type': 'ready',
+          'payload': {'actual_format': {'codec': final codec}},
+        }) {
+          _negotiatedVideoCodec = VideoCodec.fromWire(codec);
         } else {
           return;
         }

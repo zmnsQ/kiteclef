@@ -455,7 +455,9 @@ Future<void> _showRemoteIdentity(
     try {
       await d.forgetPairing(id);
     } catch (_) {
-      if (context.mounted) message(context, '旧记录仍已保留，请稍后重试。', kind: NoticeKind.warning);
+      if (context.mounted) {
+        message(context, '旧记录仍已保留，请稍后重试。', kind: NoticeKind.warning);
+      }
     }
   }
 }
@@ -562,7 +564,7 @@ class _DeviceDetails extends StatelessWidget {
         (matched && d.ready ||
             !hasSession && !d.connecting && d.invite == null);
     void control() {
-      if (!sameSession() || (outgoing && !d.ready)) return;
+      if (!sameSession()) return;
       if (outgoing) {
         onCanvas?.call();
         return;
@@ -602,10 +604,16 @@ class _DeviceDetails extends StatelessWidget {
         );
     final note = d.hasInbound || outgoing
         ? DeviceStageNotice(
-            title: d.isSessionHost ? '本机被控中' : '远控中',
+            title: d.isSessionHost
+                ? '本机被控中'
+                : d.ready
+                ? '远控中'
+                : '正在连接',
             message: d.isSessionHost
                 ? '${d.visitorName} 正在访问本机'
-                : '本机正在控制 $name',
+                : d.ready
+                ? '本机正在控制 $name'
+                : '正在连接 $name',
             actionLabel: '断开所有远控',
             onAction: () {
               if (session != null && sameSession()) {
@@ -622,7 +630,9 @@ class _DeviceDetails extends StatelessWidget {
       heroLabel: isLocal
           ? '这台设备'
           : outgoing
-          ? '已建立远程连接'
+          ? d.ready
+                ? '已建立远程连接'
+                : '正在建立远程连接'
           : online
           ? '${osName(os)} · 可远程连接'
           : '设备离线',

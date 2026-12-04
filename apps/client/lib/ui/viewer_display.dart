@@ -354,6 +354,8 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
   }
 
   List<Widget> _profile() {
+    final codec = d.confirmedVideoCodec;
+    final encoding = Text('本场编码 · ${codec?.label ?? '未上报'}');
     final legacy = !d.extendedProfiles;
     final advertised = displayModes(d.profileFormats)
         .where((m) => m.width > 320)
@@ -366,6 +368,7 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
     final mirror = macMirror ? displayModes(d.mirrorProfiles) : <DisplayMode>[];
     if ((!d.remoteProfiles || catalog.isEmpty) && mirror.isEmpty) {
       return [
+        encoding,
         if (widget.renderInfo != null) Text(widget.renderInfo!()),
         const Text('主机未提供可切换的串流档位。'),
       ];
@@ -430,6 +433,7 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
       ),
     );
     return [
+      encoding,
       if (widget.renderInfo != null) ...[
         Text(widget.renderInfo!(), style: const TextStyle(color: muted)),
         const SizedBox(height: 12),

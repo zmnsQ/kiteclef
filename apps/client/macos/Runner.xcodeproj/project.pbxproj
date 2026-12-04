@@ -27,8 +27,10 @@
 		A08500000000000000000002 /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = A08500000000000000000001 /* AppUpdater.swift */; };
 		13500000000000000000003B /* HostPermissions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500000000000000000003A /* HostPermissions.swift */; };
 		13500000000000000000001B /* NativeVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500000000000000000001A /* NativeVideo.swift */; };
+		B6A084FA0000000000000002 /* RemoteCanvasLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6A084FA0000000000000001 /* RemoteCanvasLayout.swift */; };
 		13500000000000000000000B /* MediaSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500000000000000000000A /* MediaSocket.swift */; };
 		331C80D8294CF71000263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C80D7294CF71000263BE5 /* RunnerTests.swift */; };
+		B6A084FA0000000000000003 /* RemoteCanvasLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6A084FA0000000000000001 /* RemoteCanvasLayout.swift */; };
 		335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */ = {isa = PBXBuildFile; fileRef = 335BBD1A22A9A15E00E9071D /* GeneratedPluginRegistrant.swift */; };
 		33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC10F02044A3C60003C045 /* AppDelegate.swift */; };
 		33CC10F32044A3C60003C045 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 33CC10F22044A3C60003C045 /* Assets.xcassets */; };
@@ -74,6 +76,7 @@
 		A08500000000000000000001 /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
 		13500000000000000000003A /* HostPermissions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostPermissions.swift; sourceTree = "<group>"; };
 		13500000000000000000001A /* NativeVideo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeVideo.swift; sourceTree = "<group>"; };
+		B6A084FA0000000000000001 /* RemoteCanvasLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteCanvasLayout.swift; sourceTree = "<group>"; };
 		13500000000000000000000A /* MediaSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSocket.swift; sourceTree = "<group>"; };
 		331C80D5294CF71000263BE5 /* RunnerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = RunnerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		331C80D7294CF71000263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
@@ -188,6 +191,7 @@
 				A08500000000000000000001 /* AppUpdater.swift */,
 				13500000000000000000003A /* HostPermissions.swift */,
 				13500000000000000000001A /* NativeVideo.swift */,
+				B6A084FA0000000000000001 /* RemoteCanvasLayout.swift */,
 				13500000000000000000000A /* MediaSocket.swift */,
 				33E51913231747F40026EE4D /* DebugProfile.entitlements */,
 				33E51914231749380026EE4D /* Release.entitlements */,
@@ -385,6 +389,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				331C80D8294CF71000263BE5 /* RunnerTests.swift in Sources */,
+				B6A084FA0000000000000003 /* RemoteCanvasLayout.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -399,6 +404,7 @@
 				A08500000000000000000002 /* AppUpdater.swift in Sources */,
 				13500000000000000000003B /* HostPermissions.swift in Sources */,
 				13500000000000000000001B /* NativeVideo.swift in Sources */,
+				B6A084FA0000000000000002 /* RemoteCanvasLayout.swift in Sources */,
 				13500000000000000000000B /* MediaSocket.swift in Sources */,
 				33CC10F12044A3C60003C045 /* AppDelegate.swift in Sources */,
 				335BBD1B22A9A15E00E9071D /* GeneratedPluginRegistrant.swift in Sources */,

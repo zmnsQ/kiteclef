@@ -152,6 +152,22 @@ func encoderSession(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: In
     throw error
   }
 }
+// A codec missing from the system inventory cannot supply the required hardware
+// encoder. A missing per-encoder hardware flag is inconclusive on older OSes;
+// keep that codec for the exact session creation probe.
+func hardwareEncoderCandidates() -> [String]? {
+  var list: CFArray?
+  guard VTCopyVideoEncoderList(nil, &list) == noErr,
+        let encoders = list as? [[String:Any]] else { return nil }
+  let codecs = [("hevc", kCMVideoCodecType_HEVC), ("h264", kCMVideoCodecType_H264)]
+  return codecs.compactMap { (name, type) in
+    let possible = encoders.contains { row in
+      (row[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == type &&
+        (row[kVTVideoEncoderList_IsHardwareAccelerated as String] as? Bool) != false
+    }
+    return possible ? name : nil
+  }
+}
 func hardwareEvidence(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32,
                       _ bps: Int) -> [String:Any]? {
   guard let session = try? encoderSession(codec,w,h,fps,bps) else { return nil }
@@ -803,11 +819,15 @@ struct Main {
         if kind=="input" && AXIsProcessTrusted() && !CGPreflightPostEventAccess() {_ = CGRequestPostEventAccess()}
       }
       if CommandLine.arguments.contains("--permissions") || option("--request-permission") != nil {
-        try emit([
+        var result: [String: Any] = [
           "scoped_input":true, "pid":getpid(), "screen": CGPreflightScreenCaptureAccess(),
           "mute": (try? muteControl()) != nil, "privacy": !NSScreen.screens.isEmpty,
           "input": AXIsProcessTrusted() && CGPreflightPostEventAccess(),
-        ]); return
+        ]
+        if CommandLine.arguments.contains("--encoder-inventory"), let codecs = hardwareEncoderCandidates() {
+          result["encoder_candidates"] = codecs
+        }
+        try emit(result); return
       }
       if CommandLine.arguments.contains("--input") {
         guard ProcessInfo.processInfo.environment["RD_DIAGNOSTIC_OWNER_PID"] == nil else {throw Failure.unavailable("diagnostic requires PID-directed mode")}

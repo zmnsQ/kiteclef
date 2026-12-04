@@ -31,3 +31,18 @@ private final class CloseObserver: NSObject {
   var received = false
   @objc func willClose(_ notification: Notification) { received = true }
 }
+
+struct RemoteCanvasLayoutTests {
+  @Test func fitsLargeRetinaUltrawideAndPortraitDisplays() {
+    for visible in [CGRect(x: 0, y: 44, width: 2560, height: 1380),
+                    CGRect(x: -1440, y: 160, width: 1440, height: 836)] {
+      for aspect in [16.0 / 9.0, 21.0 / 9.0, 9.0 / 16.0, 1.0] {
+        let f = RemoteCanvasLayout.frame(in: visible, chrome: CGSize(width: 0, height: 28), aspect: aspect)
+        #expect(visible.contains(f))
+        #expect(abs(f.midX - visible.midX) <= 1 && abs(f.midY - visible.midY) <= 1)
+        #expect(abs(f.width / (f.height - 28) - aspect) < 0.01)
+        #expect(f.width >= visible.width * 0.94 - 1 || f.height >= visible.height * 0.94 - 1)
+      }
+    }
+  }
+}

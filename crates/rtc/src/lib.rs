@@ -328,27 +328,78 @@ pub fn encoder_payload_type(
     matching.next().is_none().then_some(only.payload_type)
 }
 
+fn active_video(sdp: &str) -> Option<rtc::sdp::description::media::MediaDescription> {
+    let description = rtc::sdp::description::session::SessionDescription::unmarshal(
+        &mut std::io::Cursor::new(sdp.as_bytes()),
+    )
+    .ok()?;
+    let mut sections = description.media_descriptions.into_iter().filter(|m| {
+        m.media_name.media == "video"
+            && (m.media_name.port.value != 0 || m.attribute("bundle-only").is_some())
+    });
+    let m = sections.next()?;
+    (sections.next().is_none() && m.attribute("inactive").is_none()).then_some(m)
+}
+
+/// Intersect the signed invitation with actual RTP payloads. The SDP can use
+/// different dynamic payload numbers from the local catalog, including RTX.
+pub fn sdp_video_codecs(sdp: &str) -> Vec<&'static str> {
+    let Some(m) = active_video(sdp) else {
+        return vec![];
+    };
+    ["hevc", "h264"]
+        .into_iter()
+        .filter(|&codec| {
+            let hevc = codec == "hevc";
+            let map = if hevc { "H265/90000" } else { "H264/90000" };
+            m.media_name.formats.iter().any(|pt| {
+                let values = |name: &str| {
+                    m.attributes
+                        .iter()
+                        .filter(|a| a.key == name)
+                        .filter_map(|a| a.value.as_deref()?.split_once(char::is_whitespace))
+                        .filter(|(n, _)| n == pt)
+                        .map(|(_, v)| v.trim())
+                        .collect::<Vec<_>>()
+                };
+                let maps = values("rtpmap");
+                if maps.len() != 1 || !maps[0].eq_ignore_ascii_case(map) {
+                    return false;
+                }
+                if !hevc {
+                    return true;
+                }
+                let parameters = values("fmtp");
+                if parameters.len() > 1 {
+                    return false;
+                }
+                parameters
+                    .iter()
+                    .flat_map(|s| s.split(';'))
+                    .filter_map(|s| s.trim().split_once('='))
+                    .all(|(k, v)| {
+                        if k.trim().eq_ignore_ascii_case("profile-id") {
+                            v.trim() == "1"
+                        } else if k.trim().eq_ignore_ascii_case("sprop-max-don-diff") {
+                            v.trim() == "0"
+                        } else {
+                            true
+                        }
+                    })
+            })
+        })
+        .collect()
+}
+
 /// Only the active video section's advertised RTP map and parameters can opt in.
 pub fn sdp_supports_high_video(sdp: &str, hevc: bool) -> bool {
-    let Ok(description) = rtc::sdp::description::session::SessionDescription::unmarshal(
-        &mut std::io::Cursor::new(sdp.as_bytes()),
-    ) else {
+    let Some(m) = active_video(sdp) else {
         return false;
     };
     let codec = high_video_codec(hevc);
     let pt = codec.payload_type.to_string();
     let mapping = if hevc { "H265/90000" } else { "H264/90000" };
-    let mut sections = description.media_descriptions.iter().filter(|m| {
-        m.media_name.media == "video"
-            && (m.media_name.port.value != 0 || m.attribute("bundle-only").is_some())
-    });
-    let Some(m) = sections.next() else {
-        return false;
-    };
-    if sections.next().is_some()
-        || !m.media_name.formats.contains(&pt)
-        || m.attribute("inactive").is_some()
-    {
+    if !m.media_name.formats.contains(&pt) {
         return false;
     }
     let attr = |name: &str| {
@@ -927,6 +978,34 @@ impl Drop for RtcEngine {
 #[cfg(test)]
 mod video_level_tests {
     use super::*;
+
+    #[test]
+    fn video_codec_offer_uses_active_payloads_and_supported_hevc_profile() {
+        let base = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 97 120 121\r\na=rtpmap:97 H264/90000\r\na=rtpmap:120 H265/90000\r\na=rtpmap:121 rtx/90000\r\na=fmtp:121 apt=120\r\n";
+        assert_eq!(sdp_video_codecs(base), ["hevc", "h264"]);
+        assert_eq!(
+            sdp_video_codecs(&format!("{base}a=fmtp:120 profile-id=2\r\n")),
+            ["h264"]
+        );
+        assert_eq!(
+            sdp_video_codecs(&format!("{base}a=fmtp:120 sprop-max-don-diff=5\r\n")),
+            ["h264"]
+        );
+        assert_eq!(
+            sdp_video_codecs(&base.replace("97 120 121", "97 121")),
+            ["h264"]
+        );
+        assert_eq!(
+            sdp_video_codecs(&base.replace("H265/90000", "AV1/90000")),
+            ["h264"]
+        );
+        assert_eq!(
+            sdp_video_codecs(&base.replace("H265/90000", "VP9/90000")),
+            ["h264"]
+        );
+        assert!(sdp_video_codecs(&format!("{base}a=inactive\r\n")).is_empty());
+        assert!(sdp_video_codecs(&base.replace("video 9", "video 0")).is_empty());
+    }
 
     #[test]
     fn only_the_active_matching_video_payload_confirms_the_level() {

@@ -6,7 +6,10 @@ use rd_media::{
     desktop::{self, Profile, SwitchCapture},
     format, Kind, Track,
 };
-use rd_rtc::{sdp_supports_high_video, RtcConfig, RtcEngine, VideoLevels, CTRL, FILE, MOTION};
+use rd_rtc::{
+    sdp_supports_high_video, sdp_video_codecs, RtcConfig, RtcEngine, VideoLevels, CTRL, FILE,
+    MOTION,
+};
 use rd_session::{verify_three_way, GenerationGuard};
 use std::{collections::VecDeque, time::Instant};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -76,71 +79,97 @@ pub(super) fn until(p: &Value, max: i64) -> Result<i64> {
 }
 
 pub(super) async fn probe(p: &Value, host: bool, source: &str, guest: bool) -> Result<Value> {
-    let formats = if host && source == "synthetic" {
+    let formats = if !host {
+        desktop::formats_for(rd_media::native_hevc())
+    } else if source == "synthetic" {
         vec![format()]
     } else {
-        desktop::formats_for(if host {
-            cfg!(any(windows, target_os = "macos")) && source == "screen"
-        } else {
-            rd_media::native_hevc()
-        })
+        desktop::hardware_formats(&desktop::query(&["--probe"]).await.unwrap_or_default())
     };
+    let available = !formats.is_empty();
     if guest {
         return Ok(
-            json!({"engines":[{"mode":"builtin.rtc","available":true,"features":["video","audio","input"],"formats":formats}],"selected":"builtin.rtc"}),
+            json!({"engines":[{"mode":"builtin.rtc","available":available,"features":["video","audio","input"],"formats":formats}],"selected":available.then_some("builtin.rtc")}),
         );
     }
     let bridge = rd_session::engine::BridgeGameStreamEngine::inspect_local().await;
     Ok(
-        json!({"engines":[{"mode":"builtin.rtc","features":["video","audio","input","clipboard","file"],"available":true,"formats":formats},{"mode":"bridge.gamestream","features":[],"available":false,"reason":"CAPABILITY_UNAVAILABLE","formats":[]}],"gamestream_port_open":bridge.port_open,"gamestream_serverinfo":bridge.serverinfo,"authenticated_overlay":false,"selected":if p["preferred"]=="bridge.gamestream" && p["allow_fallback"]!=true {Value::Null}else{json!("builtin.rtc")}}),
+        json!({"engines":[{"mode":"builtin.rtc","features":["video","audio","input","clipboard","file"],"available":available,"formats":formats},{"mode":"bridge.gamestream","features":[],"available":false,"reason":"CAPABILITY_UNAVAILABLE","formats":[]}],"gamestream_port_open":bridge.port_open,"gamestream_serverinfo":bridge.serverinfo,"authenticated_overlay":false,"selected":if !available || (p["preferred"]=="bridge.gamestream" && p["allow_fallback"]!=true) {Value::Null}else{json!("builtin.rtc")}}),
     )
 }
-async fn initial_capture(formats: &[Value], preferred: &str) -> Result<desktop::CaptureSettings> {
-    if desktop::query(&["--permissions"])
+async fn initial_capture(
+    formats: &[Value],
+    preferred: Option<&str>,
+) -> Result<desktop::CaptureSettings> {
+    let preflight = desktop::query(&["--permissions", "--encoder-inventory"])
         .await
-        .is_ok_and(|p| p["screen"] == false)
-    {
+        .unwrap_or_default();
+    if preflight["screen"] == false {
         return Err(anyhow!("screen capture permission denied by host OS")
             .context(Failure::ScreenPermission));
     }
+    let encoders = preflight["encoder_candidates"].as_array();
     let mut last = anyhow!("no mutually supported screen format").context(Failure::Format);
-    for codec in ["hevc", "h264"] {
+    for profile in capture_candidates(formats, preferred) {
+        if encoders.is_some_and(|codecs| !codecs.iter().any(|c| c == &profile.codec)) {
+            continue;
+        }
         let mut settings = desktop::CaptureSettings {
             display: None,
-            profile: crate::profiles::preset(preferred, codec).unwrap_or_else(|_| Profile {
-                codec: codec.to_owned(),
-                ..Default::default()
-            }),
+            profile,
         };
-        if formats.contains(&settings.profile.format()) && settings.fit().await.is_ok() {
-            return Ok(settings);
-        }
-    }
-    for codec in ["hevc", "h264"] {
-        for (width, height) in [(1920, 1080), (2560, 1440), (3840, 2160), (320, 180)] {
-            for fps in [60, 30] {
-                let profile = Profile {
-                    width,
-                    height,
-                    fps,
-                    bitrate: desktop::bitrate_for(width),
-                    codec: codec.into(),
-                };
-                if !formats.contains(&profile.format()) {
-                    continue;
-                }
-                let mut settings = desktop::CaptureSettings {
-                    display: None,
-                    profile,
-                };
-                match settings.fit().await {
-                    Ok(()) => return Ok(settings),
-                    Err(e) => last = e.context(Failure::Capture),
-                }
-            }
+        match settings.fit().await {
+            Ok(()) => return Ok(settings),
+            Err(e) => last = e.context(Failure::Capture),
         }
     }
     Err(last)
+}
+fn capture_candidates(formats: &[Value], preferred: Option<&str>) -> Vec<Profile> {
+    let mut result = Vec::new();
+    // Keep the hardware codec through a failed size/rate probe, before falling back to AVC.
+    for codec in ["hevc", "h264"] {
+        let requested = preferred
+            .and_then(|name| crate::profiles::preset(name, codec).ok())
+            .unwrap_or_else(|| Profile {
+                codec: codec.to_owned(),
+                ..Default::default()
+            });
+        let baseline = [(1920, 1080), (2560, 1440), (3840, 2160), (320, 180)]
+            .into_iter()
+            .flat_map(|(width, height)| {
+                [60, 30].map(|fps| Profile {
+                    width,
+                    height,
+                    fps,
+                    codec: codec.into(),
+                    bitrate: desktop::bitrate_for_size(width, height, fps),
+                })
+            });
+        for p in std::iter::once(requested).chain(baseline) {
+            if formats.contains(&p.format())
+                && !result.iter().any(|q: &Profile| q.format() == p.format())
+            {
+                result.push(p);
+            }
+        }
+    }
+    let selected = preferred.and_then(|name| crate::profiles::preset(name, "h264").ok());
+    result.sort_by_key(|p| {
+        let raster_differs = selected
+            .as_ref()
+            .is_some_and(|r| (p.width, p.height) != (r.width, r.height));
+        let rate_differs = selected
+            .as_ref()
+            .is_some_and(|r| !raster_differs && p.fps != r.fps);
+        (
+            (p.width, p.height) == (320, 180),
+            raster_differs,
+            rate_differs,
+            p.codec != "hevc",
+        )
+    });
+    result
 }
 struct EngineLifetime(Uuid);
 impl Drop for EngineLifetime {
@@ -331,7 +360,7 @@ impl Peer {
             signed_formats.is_empty() == tool.is_some(),
             "signed session format mismatch"
         );
-        let baseline: Vec<_> = supported
+        let mut baseline: Vec<_> = supported
             .into_iter()
             .filter(|f| signed_formats.contains(f))
             .collect();
@@ -391,6 +420,27 @@ impl Peer {
         } else {
             None
         };
+        let ah = frame_hash(&accept)?;
+        let offer = if self.opts.host {
+            let f = self.expect("rtc.offer").await?;
+            ensure!(
+                f["payload"]["accept_hash"] == ah,
+                "offer transcript mismatch"
+            );
+            Some(f)
+        } else {
+            None
+        };
+        if let Some(frame) = &offer {
+            if tool.is_none() {
+                let codecs = sdp_video_codecs(check_sdp(frame)?);
+                baseline.retain(|f| f["codec"].as_str().is_some_and(|c| codecs.contains(&c)));
+                ensure!(
+                    !baseline.is_empty(),
+                    "CAPABILITY_UNAVAILABLE: signed invitation and video SDP have no common codec"
+                );
+            }
+        }
         *phase = Failure::Capture;
         let mut preferred_name = None;
         let mut capture = if tool.is_none() && self.opts.host && self.opts.source == "screen" {
@@ -410,7 +460,7 @@ impl Peer {
                 .and_then(|c| c.preferences.extra.get("desktop_settings"))
                 .and_then(|p| p["quality"].as_str());
             preferred_name = preferred.map(str::to_owned);
-            Some(initial_capture(&baseline, preferred.unwrap_or("hd")).await?)
+            Some(initial_capture(&baseline, preferred).await?)
         } else {
             None
         };
@@ -422,17 +472,6 @@ impl Peer {
             vec![true, false]
         } else {
             vec![false]
-        };
-        let ah = frame_hash(&accept)?;
-        let offer = if self.opts.host {
-            let f = self.expect("rtc.offer").await?;
-            ensure!(
-                f["payload"]["accept_hash"] == ah,
-                "offer transcript mismatch"
-            );
-            Some(f)
-        } else {
-            None
         };
         let levels = if let Some(f) = &offer {
             let sdp = check_sdp(f)?;
@@ -585,6 +624,10 @@ impl Peer {
             });
         let mut available =
             crate::profiles::catalog(&baseline, &desktop::formats_for(hevc), extended);
+        if tool.is_none() {
+            let negotiated = sdp_video_codecs(if self.opts.host { &local_sdp } else { rem });
+            available.retain(|f| f["codec"].as_str().is_some_and(|c| negotiated.contains(&c)));
+        }
         let verified_mirror_formats = if extended {
             let (offer, answer) = if self.opts.host {
                 (rem, local_sdp.as_str())
@@ -1654,6 +1697,39 @@ fn ice_fields(s: &str) -> Result<(&str, &str)> {
 #[cfg(feature = "interop-tests")]
 fn fault(case: &str) -> bool {
     std::env::var("RD_INTEROP_FAULT").ok().as_deref() == Some(case)
+}
+
+#[cfg(test)]
+mod codec_preference_tests {
+    use super::*;
+
+    #[test]
+    fn exhaust_mutually_advertised_hevc_sizes_before_falling_back_to_avc() {
+        let signed = desktop::legacy_formats_for(true);
+        let all = capture_candidates(&signed, None);
+        let fallback = all
+            .iter()
+            .find(|p| p.codec == "h264" || p.fps == 30)
+            .unwrap();
+        assert_eq!(fallback.codec, "hevc");
+        let hd = all
+            .iter()
+            .find(|p| p.codec == "h264" || p.width == 320)
+            .unwrap();
+        assert_eq!((hd.codec.as_str(), hd.width, hd.fps), ("h264", 1920, 60));
+        let explicit = capture_candidates(&signed, Some("uhd"));
+        assert_eq!(
+            (explicit[0].codec.as_str(), explicit[0].width),
+            ("hevc", 3840)
+        );
+        assert_eq!(
+            (explicit[1].codec.as_str(), explicit[1].width),
+            ("h264", 3840)
+        );
+        let h264 = capture_candidates(&desktop::legacy_formats_for(false), Some("uhd"));
+        assert!(h264.iter().all(|p| p.codec == "h264"));
+        assert_eq!(h264[0].width, 3840);
+    }
 }
 
 #[cfg(test)]

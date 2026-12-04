@@ -39,6 +39,8 @@ private final class RemoteCanvasWindows: NSObject, NSWindowDelegate {
   private let engine: FlutterEngine
   private var child: RemoteCanvasWindow?
   private var session: String?
+  private var userSized = false
+  private var fittedAspect: CGFloat?
 
   init(engine: FlutterEngine, main: MainFlutterWindow) {
     self.engine = engine
@@ -56,16 +58,17 @@ private final class RemoteCanvasWindows: NSObject, NSWindowDelegate {
         if self.session != id { self.dismiss() }
         if self.child == nil {
           let view = FlutterViewController(engine: self.engine, nibName: nil, bundle: nil)
-          let window = RemoteCanvasWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
+          let window = RemoteCanvasWindow(contentRect: .zero,
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
           window.isReleasedWhenClosed = false
           window.contentViewController = view
           window.delegate = self
-          window.minSize = NSSize(width: 480, height: 320)
+          window.contentMinSize = NSSize(width: 200, height: 140)
           window.title = args?["title"] as? String ?? "远程控制"
-          window.collectionBehavior.insert(.fullScreenPrimary)
-          window.setFrameAutosaveName("KiteclefRemoteCanvas")
-          if !window.setFrameUsingName("KiteclefRemoteCanvas") { window.center() }
+          window.collectionBehavior = [.fullScreenPrimary, .moveToActiveSpace]
+          self.userSized = false
+          self.fittedAspect = nil
+          self.fit(window, on: self.main?.screen ?? NSScreen.main, aspect: self.aspect(from: args) ?? 16.0 / 9.0)
           self.child = window
           self.session = id
         }
@@ -73,8 +76,15 @@ private final class RemoteCanvasWindows: NSObject, NSWindowDelegate {
           reply(FlutterError(code: "WINDOW_UNAVAILABLE", message: "无法创建远控窗口", details: nil)); return
         }
         if child.isMiniaturized { child.deminiaturize(nil) }
+        if !NSApp.isActive { NSApp.activate(ignoringOtherApps: true) }
         child.makeKeyAndOrderFront(nil)
         reply(NSNumber(value: view.viewIdentifier))
+      case "fit":
+        if self.session == id, let window = self.child, let aspect = self.aspect(from: args),
+           !self.userSized, !window.inLiveResize, !window.styleMask.contains(.fullScreen) {
+          self.fit(window, on: window.screen ?? self.main?.screen ?? NSScreen.main, aspect: aspect)
+        }
+        reply(nil)
       case "screen":
         // Read the display that owns this Flutter view. The workspace and the
         // streaming window may be on different monitors with different scales.
@@ -104,6 +114,30 @@ private final class RemoteCanvasWindows: NSObject, NSWindowDelegate {
       default: reply(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private func aspect(from args: [String: Any]?) -> CGFloat? {
+    guard let w = args?["width"] as? NSNumber, let h = args?["height"] as? NSNumber,
+          w.doubleValue.isFinite, h.doubleValue.isFinite,
+          w.doubleValue >= 1, h.doubleValue >= 1 else { return nil }
+    return CGFloat(w.doubleValue / h.doubleValue)
+  }
+
+  private func fit(_ window: NSWindow, on screen: NSScreen?, aspect: CGFloat) {
+    guard let screen, fittedAspect != aspect else { return }
+    let chrome = window.frameRect(forContentRect: .zero).size
+    let frame = RemoteCanvasLayout.frame(in: screen.visibleFrame, chrome: chrome, aspect: aspect)
+    window.setFrame(frame, display: window.isVisible)
+    fittedAspect = aspect
+  }
+
+  func windowWillStartLiveResize(_ notification: Notification) {
+    userSized = true
+  }
+
+  func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool {
+    userSized = true
+    return true
   }
 
   private func dismiss() {

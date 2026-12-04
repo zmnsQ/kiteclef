@@ -185,63 +185,219 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
   static const windows = MethodChannel('dev.remotedesktop/session-window');
   String? childSession, failedWindow;
   int? childViewId;
-  bool _syncScheduled = false;
+  bool _windowDirty = false, _windowSyncing = false, _focusRequested = false;
+  Timer? _viewDeadline, _openRetry;
+  bool _retriedOpen = false;
+  (int, int)? _lastFit, _decodedSize;
+  String? _decodedSid;
+
+  String? get outboundSid =>
+      d.isSessionHost || d.sessionCapability != null ? null : d.sid;
 
   FlutterView? get childView => WidgetsBinding.instance.platformDispatcher.views
       .where((v) => v.viewId == childViewId)
       .firstOrNull;
 
+  (int, int)? _dimensions(Object? w, Object? h) {
+    if (w is int && h is int && w > 0 && h > 0) return (w, h);
+    return null;
+  }
+
+  (int, int)? _pictureSize(String id) {
+    if (!d.ready || outboundSid != id) return null;
+    if (_decodedSid == id &&
+        d.nativeVideoActive != false &&
+        _decodedSize != null) {
+      return _decodedSize;
+    }
+    final preview = d.preview.value;
+    for (final source in [d.stats['hud'], d.stats['video'], d.stats]) {
+      if (source is Map) {
+        final size = _dimensions(source['width'], source['height']);
+        if (size != null) return size;
+      }
+    }
+    return preview?.sid == id
+        ? _dimensions(preview?.width, preview?.height)
+        : null;
+  }
+
+  void _decoded(String id, int width, int height) {
+    if (outboundSid != id || childSession != id) return;
+    final size = _dimensions(width, height);
+    if (_decodedSid == id && _decodedSize == size) return;
+    _decodedSid = id;
+    _decodedSize = size;
+    scheduleWindow();
+  }
+
   @override
   void didChangeMetrics() {
-    if (widget.separateWindow && childViewId != null && mounted) {
-      setState(() {});
+    if (!mounted || childViewId == null) return;
+    _watchView(childSession!, childViewId!);
+    setState(() {});
+  }
+
+  void _watchView(String id, int viewId) {
+    if (childView != null) {
+      _viewDeadline?.cancel();
+      _viewDeadline = null;
+      return;
+    }
+    // AppKit can return the new view ID before Flutter registers it. If
+    // registration never arrives, keep the live stream usable in the workspace.
+    _viewDeadline ??= Timer(const Duration(seconds: 3), () {
+      _viewDeadline = null;
+      if (!mounted || outboundSid != id || childViewId != viewId) return;
+      if (childView == null) {
+        _inlineFallback(id);
+      } else {
+        setState(() {});
+      }
+    });
+  }
+
+  Future<void> _closeWindow(String id) async {
+    try {
+      await windows
+          .invokeMethod<void>('close', {'sid': id})
+          .timeout(const Duration(seconds: 3));
+    } on TimeoutException {
+      // A lost native reply must not block opening the next session.
+    } on MissingPluginException {
+      // The workspace remains usable when the native window bridge is absent.
+    } on PlatformException {
+      // A disconnect or application teardown may already have closed this ID.
     }
   }
 
-  void scheduleWindow() {
-    if (!widget.separateWindow || _syncScheduled) return;
-    _syncScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _syncScheduled = false;
-      if (mounted) unawaited(syncWindow());
+  void _inlineFallback(String id) {
+    if (!mounted || childSession != id || outboundSid != id) return;
+    setState(() {
+      failedWindow = id;
+      childViewId = null;
+      backgroundSession = null;
     });
-    WidgetsBinding.instance.ensureVisualUpdate();
+    _viewDeadline?.cancel();
+    _viewDeadline = null;
+    unawaited(_closeWindow(id));
+    if (!_retriedOpen) {
+      _retriedOpen = true;
+      _openRetry = Timer(const Duration(milliseconds: 350), () {
+        if (mounted &&
+            outboundSid == id &&
+            failedWindow == id &&
+            backgroundSession != id) {
+          scheduleWindow(focus: true);
+        }
+      });
+    }
   }
 
-  Future<void> syncWindow({bool focus = false}) async {
-    final id = d.isSessionHost || d.sessionCapability != null ? null : d.sid;
-    final prior = childSession;
-    if (id == prior && !focus || id == failedWindow && id != null) return;
-    if (id != prior) {
-      final priorHasWindow = prior != null && failedWindow != prior;
+  void scheduleWindow({bool focus = false}) {
+    if (!widget.separateWindow || !mounted) return;
+    _windowDirty = true;
+    _focusRequested |= focus;
+    if (_windowSyncing) return;
+    _windowSyncing = true;
+    // A hidden/minimized Flutter workspace can have frames disabled. Opening
+    // its native viewer window must itself be able to wake up rendering.
+    scheduleMicrotask(() async {
+      try {
+        while (mounted && _windowDirty) {
+          _windowDirty = false;
+          final raise = _focusRequested;
+          _focusRequested = false;
+          await _syncWindow(raise);
+        }
+      } finally {
+        _windowSyncing = false;
+      }
+    });
+  }
+
+  Future<void> _syncWindow(bool focus) async {
+    final id = outboundSid, prior = childSession;
+    final changed = id != prior;
+    if (changed) {
+      _openRetry?.cancel();
+      _retriedOpen = false;
+      _viewDeadline?.cancel();
+      _viewDeadline = null;
       setState(() {
         childSession = id;
         childViewId = null;
         failedWindow = null;
+        _lastFit = null;
+        _decodedSize = null;
+        _decodedSid = null;
       });
-      if (priorHasWindow) {
-        await windows.invokeMethod<void>('close', {'sid': prior});
-        if (!mounted || childSession != id) return;
-      }
+      if (prior != null) await _closeWindow(prior);
     }
-    if (id == null) return;
-    try {
-      final view = await windows.invokeMethod<int>('open', {
-        'sid': id,
-        'title': '远程控制 · ${d.visitorName}',
-      });
-      if (view == null) throw StateError('缺少窗口 ID');
-      if (mounted && childSession == id && childViewId != view) {
-        setState(() => childViewId = view);
+    if (!mounted || id == null || outboundSid != id) return;
+    final size = _pictureSize(id);
+    if (!changed && !focus) {
+      final old = _lastFit;
+      if (childViewId != null &&
+          size != null &&
+          (old == null || old.$1 * size.$2 != size.$1 * old.$2)) {
+        _lastFit = size;
+        try {
+          await windows
+              .invokeMethod<void>('fit', {
+                'sid': id,
+                'width': size.$1,
+                'height': size.$2,
+              })
+              .timeout(const Duration(seconds: 3));
+        } on TimeoutException {
+          // A resize reply must not hold up the next open or disconnect.
+        } on PlatformException {
+          // Failure to resize does not invalidate a working canvas.
+        } on MissingPluginException {
+          // Older runners still display the live picture at their current size.
+        }
       }
-    } catch (_) {
-      if (mounted && childSession == id) setState(() => failedWindow = id);
+      return;
+    }
+    try {
+      final view = await windows
+          .invokeMethod<int>('open', {
+            'sid': id,
+            'title': '远程控制 · ${d.visitorName}',
+            if (size != null) 'width': size.$1,
+            if (size != null) 'height': size.$2,
+          })
+          .timeout(const Duration(seconds: 3));
+      if (!mounted || outboundSid != id) return;
+      if (view == null || view <= 0) {
+        _inlineFallback(id);
+        return;
+      }
+      if (childViewId != view) {
+        _viewDeadline?.cancel();
+        _viewDeadline = null;
+      }
+      setState(() {
+        childViewId = view;
+        failedWindow = null;
+        _lastFit = size;
+      });
+      _watchView(id, view);
+    } on PlatformException {
+      _inlineFallback(id);
+    } on MissingPluginException {
+      _inlineFallback(id);
+    } on TimeoutException {
+      _inlineFallback(id);
     }
   }
 
   void showCanvas() {
-    if (widget.separateWindow && failedWindow == null && d.sid != null) {
-      unawaited(syncWindow(focus: true));
+    if (widget.separateWindow && outboundSid != null) {
+      _openRetry?.cancel();
+      if (failedWindow == outboundSid) setState(() => backgroundSession = null);
+      scheduleWindow(focus: true);
     } else {
       setState(() => backgroundSession = null);
     }
@@ -350,6 +506,7 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
         }
       });
       d.addListener(scheduleWindow);
+      d.preview.addListener(scheduleWindow);
       scheduleWindow();
     }
     lifecycle = AppLifecycleListener(
@@ -490,11 +647,14 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
   void dispose() {
     if (widget.separateWindow) {
       WidgetsBinding.instance.removeObserver(this);
+      _viewDeadline?.cancel();
+      _openRetry?.cancel();
       d.removeListener(scheduleWindow);
+      d.preview.removeListener(scheduleWindow);
       windows.setMethodCallHandler(null);
       final id = childSession;
       if (id != null && failedWindow == null) {
-        unawaited(windows.invokeMethod<void>('close', {'sid': id}));
+        unawaited(_closeWindow(id));
       }
     }
     macUpdate?.dispose();
@@ -509,7 +669,7 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    final view = childView;
+    final view = childSession == outboundSid ? childView : null;
     return ViewAnchor(
       view: view == null
           ? null
@@ -534,6 +694,7 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
                           );
                         },
                         detached: true,
+                        onDecodedSize: _decoded,
                       ),
                     ),
                   ),

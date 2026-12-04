@@ -29,6 +29,32 @@ class _RoutingDesk extends PairDesk {
 }
 
 void main() {
+  testWidgets('device window can be raised while the first frame is pending', (
+    t,
+  ) async {
+    final d = _RoutingDesk()
+      ..sid = 'connecting-session'
+      ..peer = peerId
+      ..sessionRole = 'viewer'
+      ..connecting = true;
+    var opened = 0;
+    await layout(
+      t,
+      DevicesPage(
+        d,
+        selectedDeviceId: peerId,
+        onAssist: () {},
+        onCanvas: () => opened++,
+      ),
+    );
+    expect(find.text('正在建立远程连接'), findsOneWidget);
+    await t.tap(find.byKey(const Key('device-stage-primary')));
+    expect(opened, 1);
+    expect(d.attempts, isEmpty);
+    await t.pumpWidget(const SizedBox.shrink());
+    d.dispose();
+  });
+
   testWidgets(
     'an active canvas, notice and tools follow their selected peer and session',
     (t) async {

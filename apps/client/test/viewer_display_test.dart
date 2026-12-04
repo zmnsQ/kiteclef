@@ -125,6 +125,55 @@ Future<void> tapKey(WidgetTester t, String key) async {
 
 void main() {
   testWidgets(
+    'Viewer reports the confirmed session codec independently of presets',
+    (t) async {
+      final (n, d) = await _start(t);
+      void engine(String type, Obj payload, {String sid = 'session'}) =>
+          n.stream.add(
+            NodeEvent('engine', {
+              'sid': sid,
+              'generation': 1,
+              'type': type,
+              'payload': payload,
+            }),
+          );
+      engine('start', {
+        'scopes': ['view', 'input'],
+        'format': {'codec': 'h264'},
+      });
+      engine('ready', {
+        'actual_format': {'codec': 'h264'},
+      }, sid: 'stale');
+      await t.pumpAndSettle();
+      expect(find.text('本场编码 · 未上报'), findsOneWidget);
+      engine('ready', {
+        'actual_format': {'codec': 'hevc'},
+      });
+      await t.pumpAndSettle();
+      expect(find.text('本场编码 · HEVC (H.265)'), findsOneWidget);
+      await tapKey(t, 'viewer-profile-apply');
+      expect(
+        n.calls
+            .where((c) => c.$1 == 'media.profile.request')
+            .single
+            .$2
+            .containsKey('codec'),
+        isFalse,
+      );
+      n.stream.add(
+        const NodeEvent('session.closed', {
+          'sid': 'session',
+          'generation': 1,
+          'role': 'viewer',
+        }),
+      );
+      await t.pump();
+      expect(d.confirmedVideoCodec, isNull);
+      await finish(t, d);
+    },
+  );
+
+  testWidgets(
     'negotiated 2K240 and 4K144 request exact formats and wait for host confirmation',
     (t) async {
       final (n, d) = await _start(t);

@@ -46,6 +46,7 @@ void main() {
           return {
             'video_connected': true,
             'decoded_frames': 9,
+            'codec': 'hevc',
             'render_fps': 57.0,
             'fps': 59.9,
             'decode_ms': 1.25,
@@ -86,7 +87,10 @@ void main() {
       await tester.pump();
       await tester.tap(find.byKey(const Key('session-display')));
       await tester.pumpAndSettle();
-      expect(find.textContaining('原生纹理 · 1920 × 1080'), findsOneWidget);
+      expect(
+        find.textContaining('原生纹理 · 1920 × 1080 · 解码 HEVC (H.265)'),
+        findsOneWidget,
+      );
       expect(find.text('主机未提供可切换的串流档位。'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       await media.dispose();

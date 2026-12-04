@@ -37,7 +37,7 @@ class _HostDisplaysState extends State<HostDisplays> {
   bool busy = false, virtualTab = false;
   DisplayMode? customVirtualMode;
   int resolution = 0, fps = 60, bitrate = 18000000;
-  String codec = 'h264';
+  VideoCodec? codec;
   bool temporary = true;
   Obj? confirmedCapture;
   bool get live =>
@@ -53,9 +53,9 @@ class _HostDisplaysState extends State<HostDisplays> {
 
   void _readProfile() {
     confirmedCapture = d.capture;
+    codec = d.confirmedVideoCodec;
     final profile = d.capture['profile'];
     if (profile is! Map) return;
-    codec = profile['codec'] == 'hevc' ? 'hevc' : 'h264';
     final index = _sizes.indexWhere(
       (size) => size.$1 == profile['width'] && size.$2 == profile['height'],
     );
@@ -65,7 +65,9 @@ class _HostDisplaysState extends State<HostDisplays> {
   }
 
   void _captureChanged() {
-    if (d.sid == session && !identical(confirmedCapture, d.capture)) {
+    if (d.sid == session &&
+        (!identical(confirmedCapture, d.capture) ||
+            codec != d.confirmedVideoCodec)) {
       setState(_readProfile);
     }
   }
@@ -217,7 +219,12 @@ class _HostDisplaysState extends State<HostDisplays> {
         ? null
         : displayModes(
             caps
-                .where((f) => f['codec'] == null || f['codec'] == codec)
+                .where(
+                  (f) =>
+                      f['codec'] == null ||
+                      codec == null ||
+                      f['codec'] == codec!.name,
+                )
                 .toList(),
             streaming: true,
           );
@@ -225,7 +232,11 @@ class _HostDisplaysState extends State<HostDisplays> {
         ? null
         : displayModes(
             formats
-                .where((f) => f['hardware'] == true && f['codec'] == codec)
+                .where(
+                  (f) =>
+                      f['hardware'] == true &&
+                      (codec == null || f['codec'] == codec!.name),
+                )
                 .toList(),
             streaming: true,
           );
@@ -261,7 +272,7 @@ class _HostDisplaysState extends State<HostDisplays> {
         probe == null ||
         caps.any(
           (f) =>
-              f['codec'] == codec &&
+              (codec == null || f['codec'] == codec!.name) &&
               f['width'] == s.$1 &&
               f['height'] == s.$2 &&
               f['fps'] == fps &&
@@ -378,7 +389,7 @@ class _HostDisplaysState extends State<HostDisplays> {
         runSpacing: 6,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          ChipLabel(codec == 'hevc' ? 'HEVC' : 'H.264', color: muted),
+          ChipLabel(codec?.label ?? '编码未上报', color: muted),
           OutlinedButton.icon(
             key: const Key('probe-host'),
             onPressed: busy
@@ -403,7 +414,6 @@ class _HostDisplaysState extends State<HostDisplays> {
                       'width': s.$1,
                       'height': s.$2,
                       'fps': fps,
-                      'codec': codec,
                       'bitrate': bitrate,
                     }),
                   )
