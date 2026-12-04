@@ -14,6 +14,15 @@ ASSETS = {f"{RELEASE}/download/{TAG}/Kiteclef-{VERSION}-{name}" for name in PACK
 ASSETS.add(f"{RELEASE}/download/{TAG}/SHA256SUMS.txt")
 
 
+def check_windows_packages(page):
+    for arch in ("x64", "arm64"):
+        packages = page.locator(f"#download-windows-{arch} a.package")
+        assert packages.first.get_attribute("href").endswith(f"-{arch}-setup.exe")
+        msix = packages.filter(has_text="未签名，推荐 EXE 安装")
+        assert msix.is_visible() and msix.get_attribute("href").endswith(f"-{arch}.msix")
+        assert "未签名" in msix.get_attribute("aria-label")
+
+
 def check_home(browser, mobile, origin, output=None):
     desktop = browser.new_page(
         viewport={"width": 1440, "height": 980}, ignore_https_errors=True
@@ -29,6 +38,7 @@ def check_home(browser, mobile, origin, output=None):
             badge = desktop.locator(f"#download-{platform} h3 small")
             assert badge.inner_text() == TAG
         assert hrefs.count(f"{RELEASE}/download/{TAG}/SHA256SUMS.txt") == 1
+        check_windows_packages(desktop)
         assert desktop.locator("#site-nav").is_visible()
         assert desktop.evaluate("document.documentElement.scrollWidth===innerWidth")
         if output:
@@ -47,6 +57,7 @@ def check_home(browser, mobile, origin, output=None):
         desktop.close()
 
     mobile.goto(origin)
+    check_windows_packages(mobile)
     assert mobile.evaluate("document.documentElement.scrollWidth===innerWidth")
     mobile.locator("#download-ios.recommended").wait_for()
     assert mobile.locator(".platform-card").first.get_attribute("id") == "download-ios"
