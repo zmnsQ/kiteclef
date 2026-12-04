@@ -36,6 +36,8 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
     private var exportSource: File? = null
     private var mic: MethodChannel.Result? = null
     private var sharing: MethodChannel.Result? = null
+    private var projectionRequest: Int? = null
+    private var nextProjectionRequest = 20000
     private var shareActive = false
     private var channel: MethodChannel? = null
     private var padSink: EventChannel.EventSink? = null
@@ -150,10 +152,18 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
             "startScreenShare" -> {
                 check(sharing == null && !shareActive && frameSink != null) { "当前无法开始共享" }
                 val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                startActivityForResult(manager.createScreenCaptureIntent(), 18043)
+                val request = nextProjectionRequest
+                nextProjectionRequest = if (request == 32000) 20000 else request + 1
+                startActivityForResult(manager.createScreenCaptureIntent(), request)
+                projectionRequest = request
                 sharing = reply
             }
             "stopScreenShare" -> { stopShare(); reply.success(null) }
+            "projectionJpeg" -> {
+                check(shareActive) { "系统屏幕共享已停止" }
+                val frame = call.arguments as ByteArray
+                runIO(reply) { ScreenShareService.boundedJpeg(frame) }
+            }
             else -> reply.notImplemented()
         }
     }
@@ -203,7 +213,8 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
                 true
             }
         }
-        if (requestCode == 18043) {
+        if (requestCode == projectionRequest) {
+            projectionRequest = null
             val reply = sharing ?: return
             if (data == null || resultCode != Activity.RESULT_OK) {
                 sharing = null; reply.error("share_declined", "已取消屏幕共享", null); return
@@ -232,6 +243,9 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
         }
     }
     private fun stopShare() {
+        val pendingRequest = projectionRequest
+        projectionRequest = null
+        if (pendingRequest != null) finishActivity(pendingRequest)
         sharing?.error("share_cancelled", "屏幕共享已取消", null)
         sharing = null
         shareActive = false
@@ -268,6 +282,7 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
             (runCatching { d.productName }.getOrNull() ?: "USB ${d.vendorId}:${d.productId}"), "kind" to "usb")
         for (id in InputDevice.getDeviceIds()) {
             val d = InputDevice.getDevice(id) ?: continue
+            if (d.isVirtual) continue
             if (d.supportsSource(InputDevice.SOURCE_GAMEPAD) || d.supportsSource(InputDevice.SOURCE_JOYSTICK))
                 devices += mapOf("id" to "pad-$id", "name" to d.name, "kind" to "gamepad")
         }
@@ -287,7 +302,7 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
         KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val key = keys.indexOf(event.keyCode)
-        if (padSink != null && key >= 0 && (event.device?.supportsSource(InputDevice.SOURCE_GAMEPAD) == true ||
+        if (padSink != null && event.device?.isVirtual == false && key >= 0 && (event.device?.supportsSource(InputDevice.SOURCE_GAMEPAD) == true ||
             event.device?.supportsSource(InputDevice.SOURCE_JOYSTICK) == true)) {
             val p = pads.getOrPut(event.deviceId) { Pad(event.deviceId) }
             val mask = 1 shl key
@@ -297,7 +312,7 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
         return super.dispatchKeyEvent(event)
     }
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        if (padSink != null && event.isFromSource(InputDevice.SOURCE_JOYSTICK) && event.action == MotionEvent.ACTION_MOVE) {
+        if (padSink != null && event.device?.isVirtual == false && event.isFromSource(InputDevice.SOURCE_JOYSTICK) && event.action == MotionEvent.ACTION_MOVE) {
             val p = pads.getOrPut(event.deviceId) { Pad(event.deviceId) }
             val axes = intArrayOf(MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_Z, MotionEvent.AXIS_RZ,
                 MotionEvent.AXIS_LTRIGGER, MotionEvent.AXIS_RTRIGGER)
@@ -309,7 +324,10 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
         }
         return super.dispatchGenericMotionEvent(event)
     }
-    override fun onInputDeviceRemoved(id: Int) { if (pads.remove(id) != null) padSink?.success(Pad(id).map() + ("disconnected" to true)) }
+    override fun onInputDeviceRemoved(id: Int) {
+        pads.remove(id)
+        padSink?.success(Pad(id).map() + ("disconnected" to true))
+    }
     override fun onInputDeviceAdded(id: Int) {}
     override fun onInputDeviceChanged(id: Int) {}
     override fun cleanUpFlutterEngine(engine: FlutterEngine) {

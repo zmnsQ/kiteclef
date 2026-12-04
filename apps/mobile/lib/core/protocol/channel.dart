@@ -5,7 +5,19 @@ import 'wire.dart';
 /// Call after checking the channel label, consent scope, sid and generation.
 void validateChannelFrame(Json frame) {
   validateShape('ChannelEnvelope', frame);
-  validateShape('channel/${frame['type']}', frame['payload']);
+  var payload = frame['payload'];
+  if (frame['type'] == 'session.ready' && payload is Json) {
+    // Desktop peers may announce these optional features before negotiation.
+    // Mobile understands their types but never advertises either extension.
+    final ready = Json.of(payload);
+    for (final flag in ['input_degradation', 'gamepad_hotplug']) {
+      if (ready.containsKey(flag) && ready.remove(flag) is! bool) {
+        throw const FormatException('Invalid optional readiness flag');
+      }
+    }
+    payload = ready;
+  }
+  validateShape('channel/${frame['type']}', payload);
   if (utf8.encode(jsonEncode(frame)).length > 16384) {
     throw const FormatException('Channel frame too large');
   }

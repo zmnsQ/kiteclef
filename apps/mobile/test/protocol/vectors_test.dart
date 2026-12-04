@@ -12,6 +12,18 @@ void main() {
   final register = vectors['register'] as Json;
   final frames = (vectors['signaling'] as List).cast<Json>();
   final keys = vectors['device_keys'] as Json;
+  test('ready accepts typed desktop feature flags and validates hash and unknown fields', () {
+    final original = vectors['channel_ready'] as Json;
+    final payload = original['payload'] as Json;
+    void check(Json fields) => validateChannelFrame({
+      ...original,
+      'payload': {...payload, ...fields},
+    });
+    check({'input_degradation': true, 'gamepad_hotplug': false});
+    expect(() => check({'input_degradation': 1}), throwsFormatException);
+    expect(() => check({'answer_hash': 'bad', 'gamepad_hotplug': true}), throwsFormatException);
+    expect(() => check({'unknown_grant': true}), throwsFormatException);
+  });
   test('generated instance metadata matches the current REST contract', () {
     final api = jsonDecode(File('../../protocol/v1/openapi.json').readAsStringSync());
     expect(jsonDecode(wireShapes['Instance']!), api['components']['schemas']['Instance']);

@@ -7,6 +7,7 @@ import 'core/protocol/mobile_client.dart' show Json;
 import 'management/management.dart';
 import 'session/rtc_session.dart';
 import 'shell/account.dart';
+import 'shell/incoming_policy.dart';
 import 'shell/design.dart';
 import 'shell/devices.dart';
 import 'shell/login.dart';
@@ -60,14 +61,8 @@ class _HomeState extends State<MobileHome> {
   int tab = 0;
   String? initialError;
   ManagementController? manager;
-  static const titles = ['设备', '协助', '传输', '外设', '我的'];
-  static const navAssets = [
-    'nav_devices',
-    'nav_assist',
-    'nav_transfer',
-    'nav_peripherals',
-    'nav_settings',
-  ];
+  static const titles = ['设备', '协助', '我的'];
+  static const navAssets = ['nav_devices', 'nav_assist', 'nav_settings'];
   @override
   void initState() {
     super.initState();
@@ -275,7 +270,22 @@ class _HomeState extends State<MobileHome> {
     super.dispose();
   }
 
-  Future<void> _work({RtcSession? room}) async {
+  void _openFiles(RtcSession room) {
+    final controller = manager;
+    if (controller == null || !controller.hasFileAccess(room)) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(
+          appBar: AppBar(title: Text('${room.peerName} · 文件传输')),
+          body: SafeArea(
+            child: TransferPage(controller: controller, room: room),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _work({required RtcSession room}) async {
     if (!mounted || inWorkbench) return;
     inWorkbench = true;
     final vault = account.scoped('layout'), api = account.api!;
@@ -284,25 +294,34 @@ class _HomeState extends State<MobileHome> {
         builder: (ctx) => ListenableBuilder(
           listenable: account,
           builder: (ctx, _) {
-            final live = room?.ready == true && room?.host == false;
-            final m = live ? room!.metrics : const <String, dynamic>{};
+            final live =
+                identical(account.session, room) &&
+                room.ready &&
+                !room.ended &&
+                !room.host;
+            final desktop = isDesktopTarget(room.peerPlatform);
+            final controller = manager;
+            final files = live && controller?.hasFileAccess(room) == true;
+            final pads =
+                live && desktop && controller?.canForwardPads(room) == true;
+            final m = live ? room.metrics : const <String, dynamic>{};
             final caps = <String>{
-              if (live && room!.grants.contains('input')) 'input',
-              if (live && room!.quality) 'quality',
-              if (live && room!.micNegotiated) 'microphone',
-              if (live && room!.gamepadAvailable) 'gamepad',
-              if (live && room!.grants.contains('clipboard.write'))
+              if (live && desktop && room.grants.contains('input')) 'input',
+              if (live && room.quality) 'quality',
+              if (live &&
+                  desktop &&
+                  room.micNegotiated &&
+                  room.grants.contains('audio'))
+                'microphone',
+              if (live && room.grants.contains('clipboard.write'))
                 'clipboard.write',
             };
             return StreamWorkbench(
-              deviceName: room?.peerName ?? '本地操控练习',
-              practice: room == null,
+              deviceName: room.peerName,
               session: WorkbenchSession(
-                sessionKey: room == null
-                    ? ''
-                    : '${room.sid}:${room.generation}',
+                sessionKey: '${room.sid}:${room.generation}',
                 ready: live,
-                status: room?.status ?? '本地练习',
+                status: room.status,
                 width: m['width'],
                 height: m['height'],
                 path: m['path'],
@@ -312,19 +331,35 @@ class _HomeState extends State<MobileHome> {
                 fps: m['fps'],
                 bitrateMbps: m['bitrateMbps'],
                 capabilities: caps,
-                quality: room?.qualityPreset,
-                targetFps: room?.targetFps,
-                microphone: room?.microphoneGate.enabled ?? false,
+                quality: room.qualityPreset,
+                targetFps: room.targetFps,
+                microphone: room.microphoneGate.enabled,
               ),
-              video: room?.browser == null
+              video: room.browser == null
                   ? null
                   : IgnorePointer(
-                      child: WebViewWidget(controller: room!.browser!),
+                      child: WebViewWidget(controller: room.browser!),
                     ),
-              onInput: room?.send,
-              onGamepad: room?.sendGamepad,
-              gamepadFeedback: room?.gamepadFeedback,
-              onControl: room?.control,
+              onInput: room.send,
+              sessionActions: files || pads
+                  ? Column(
+                      children: [
+                        if (files)
+                          ListTile(
+                            leading: const Icon(Icons.folder_open),
+                            title: const Text('文件传输'),
+                            onTap: () => _openFiles(room),
+                          ),
+                        if (pads)
+                          SessionGamepads(
+                            key: ObjectKey(room),
+                            controller: controller!,
+                            room: room,
+                          ),
+                      ],
+                    )
+                  : null,
+              onControl: room.control,
               loadConfig: api.getConfig,
               saveConfig: (revision, prefs) async {
                 await api.replaceConfig(revision, prefs);
@@ -397,14 +432,6 @@ class _HomeState extends State<MobileHome> {
         openTerminal: _openTerminal,
       ),
       AssistancePage(account: a),
-      if (manager != null)
-        TransferPage(controller: manager!)
-      else
-        const SizedBox(),
-      if (manager != null)
-        PeripheralsPage(controller: manager!)
-      else
-        const SizedBox(),
       _profile(),
     ];
     return Scaffold(
@@ -493,7 +520,19 @@ class _HomeState extends State<MobileHome> {
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (!room.host && room.terminalAvailable)
+                            if (manager?.hasFileAccess(room) == true)
+                              IconButton(
+                                tooltip: '会话文件传输',
+                                onPressed: () => _openFiles(room),
+                                icon: Badge(
+                                  isLabelVisible: manager!.pendingOffers > 0,
+                                  label: Text('${manager!.pendingOffers}'),
+                                  child: const Icon(Icons.folder_open),
+                                ),
+                              ),
+                            if (room.ready &&
+                                !room.host &&
+                                room.terminalAvailable)
                               IconButton(
                                 tooltip: '打开远程终端',
                                 icon: const BrandArtwork(
@@ -541,14 +580,20 @@ class _HomeState extends State<MobileHome> {
                       child: WebViewWidget(controller: room.browser!),
                     ),
                   ),
-                if (room?.clipboard != null)
+                if (room != null &&
+                    room.ready &&
+                    !room.ended &&
+                    room.clipboard != null &&
+                    room.grants.contains(
+                      room.host ? 'clipboard.write' : 'clipboard.read',
+                    ))
                   ListTile(
                     dense: true,
                     title: const Text('对端发来剪贴板文本'),
                     trailing: TextButton(
                       onPressed: () async {
                         await Clipboard.setData(
-                          ClipboardData(text: room!.clipboard!),
+                          ClipboardData(text: room.clipboard!),
                         );
                         room.clearClipboard();
                       },
@@ -582,11 +627,7 @@ class _HomeState extends State<MobileHome> {
           destinations: [
             for (var i = 0; i < titles.length; i++)
               NavigationDestination(
-                icon: Badge(
-                  isLabelVisible: i == 2 && (manager?.pendingOffers ?? 0) > 0,
-                  label: Text('${manager?.pendingOffers ?? 0}'),
-                  child: Icon(brandGlyph(navAssets[i]), size: 23),
-                ),
+                icon: Icon(brandGlyph(navAssets[i]), size: 23),
                 label: titles[i],
               ),
           ],
@@ -649,6 +690,38 @@ class _HomeState extends State<MobileHome> {
         Column(
           children: [
             ListTile(
+              leading: const Glyph(Icons.screen_share_outlined),
+              title: const Text('本机屏幕共享'),
+              subtitle: Text(switch (account.incomingMode) {
+                IncomingMode.auto => '同账号直接请求观看，协助码每次询问',
+                IncomingMode.ask => '所有设备每次询问',
+                IncomingMode.disabled => '已关闭接收',
+              }),
+              trailing: PopupMenuButton<IncomingMode>(
+                tooltip: '更改接收规则',
+                initialValue: account.incomingMode,
+                enabled: !account.savingIncomingMode,
+                onSelected: (mode) async {
+                  try {
+                    await account.setIncomingMode(mode);
+                  } catch (e) {
+                    account.setNotice('接收规则保存失败，已暂停接收');
+                  }
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: IncomingMode.auto,
+                    child: Text('同账号直接请求观看'),
+                  ),
+                  PopupMenuItem(value: IncomingMode.ask, child: Text('每次询问')),
+                  PopupMenuItem(
+                    value: IncomingMode.disabled,
+                    child: Text('关闭接收'),
+                  ),
+                ],
+              ),
+            ),
+            ListTile(
               leading: const Glyph(Icons.verified_user_outlined),
               title: const Text('已信任的登录设备'),
               trailing: const Icon(Icons.chevron_right_rounded),
@@ -670,17 +743,6 @@ class _HomeState extends State<MobileHome> {
                 ),
               ),
           ],
-        ),
-      ),
-      section('游戏操控'),
-      Panel(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        ListTile(
-          leading: const BrandArtwork('nav_gaming', size: 38),
-          title: const Text('操控练习与键位编辑'),
-          subtitle: const Text('触控、手柄与自定义布局'),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: () => _work(),
         ),
       ),
       const SizedBox(height: 24),

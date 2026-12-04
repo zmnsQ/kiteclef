@@ -84,6 +84,8 @@ abstract final class NativeBridge {
   ).receiveBroadcastStream().cast<Uint8List>();
   static Future<void> startScreenShare() =>
       channel.invokeMethod<void>('startScreenShare');
+  static Future<Uint8List> projectionJpeg(Uint8List frame) async =>
+      (await channel.invokeMethod<Uint8List>('projectionJpeg', frame))!;
   static Future<void> stopScreenShare() =>
       channel.invokeMethod<void>('stopScreenShare');
 

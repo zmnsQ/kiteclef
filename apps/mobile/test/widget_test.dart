@@ -5,6 +5,7 @@ import 'package:remote_mobile/main.dart';
 import 'package:remote_mobile/core/native/native_bridge.dart';
 import 'package:remote_mobile/core/protocol/mobile_client.dart';
 import 'package:remote_mobile/shell/account.dart';
+import 'package:remote_mobile/shell/devices.dart';
 
 class LoginFixture extends Account {
   @override
@@ -75,6 +76,57 @@ void main() {
   final initialServer = buildServer.trim().isEmpty
       ? 'https://remote.zmns.tech/v1'
       : buildServer.trim();
+
+  testWidgets(
+    'device requests distinguish online phones, desktops and unknown targets',
+    (tester) async {
+      final a = LoginFixture();
+      await a.login(
+        endpoint: 'https://test.invalid',
+        user: 'me',
+        password: 'x',
+        deviceName: 'Phone',
+      );
+      addTearDown(() => a.api?.close());
+      final device = a.devices.single;
+      Future<void> show(String platform, String presence) async {
+        device['platform'] = platform;
+        device['presence'] = presence;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: DevicesPage(
+                account: a,
+                assist: () {},
+                openTerminal: (_) async {},
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await show('android', 'online');
+      expect(find.text('观看屏幕'), findsOneWidget);
+      expect(find.text('远程控制'), findsNothing);
+      expect(find.text('终端'), findsNothing);
+      await tester.tap(find.byTooltip('更多共享方式'));
+      await tester.pumpAndSettle();
+      expect(find.text('请求文件传输'), findsOneWidget);
+      expect(find.text('请求共享剪贴板'), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await show('ios', 'offline');
+      expect(find.text('唤醒设备'), findsNothing);
+      expect(find.byTooltip('更多共享方式'), findsNothing);
+      await show('unknown', 'online');
+      expect(find.text('远程控制'), findsNothing);
+      expect(find.byTooltip('更多共享方式'), findsNothing);
+      await show('windows', 'online');
+      expect(find.text('远程控制'), findsOneWidget);
+      expect(find.text('终端'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'connection settings apply button clears Android system navigation',
@@ -148,7 +200,7 @@ void main() {
     },
   );
   testWidgets(
-    'login, service configuration, five tabs, direct connection and temporary code',
+    'login, service configuration, three destinations, direct connection and temporary code',
     (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1;
@@ -200,7 +252,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(a.server, 'https://test.invalid');
       expect(find.text('剪辑工作站'), findsOneWidget);
-      expect(find.byType(NavigationDestination), findsNWidgets(5));
+      expect(find.byType(NavigationDestination), findsNWidgets(3));
       await tester.tap(find.text('远程控制'));
       await tester.pumpAndSettle();
       expect(a.invited, '剪辑工作站');
@@ -212,12 +264,12 @@ void main() {
       await tester.tap(find.text('生成协助码'));
       await tester.pumpAndSettle();
       expect(find.text('0123  4567'), findsOneWidget);
-      for (final title in ['传输', '外设', '我的']) {
-        await tester.tap(find.text(title).last);
-        await tester.pumpAndSettle();
-        expect(find.text(title), findsWidgets);
-      }
-      expect(find.text('操控练习与键位编辑'), findsOneWidget);
+      expect(find.text('传输'), findsNothing);
+      expect(find.text('外设'), findsNothing);
+      await tester.tap(find.text('我的'));
+      await tester.pumpAndSettle();
+      expect(find.text('本机屏幕共享'), findsOneWidget);
+      expect(find.text('操控练习与键位编辑'), findsNothing);
       expect(find.textContaining('00000000-'), findsNothing);
       await tester.pumpWidget(const SizedBox());
       a.api?.close();

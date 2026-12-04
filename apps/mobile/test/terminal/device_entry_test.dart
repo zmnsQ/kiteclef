@@ -54,7 +54,11 @@ class _Signaling extends Fake implements SignalConnection {
 }
 
 void main() {
-  const peer = {'device_id': 'peer', 'display_name': '工作站'};
+  const peer = {
+    'device_id': 'peer',
+    'display_name': '工作站',
+    'platform': 'macos',
+  };
   testWidgets(
     'the terminal route preserves a host refusal and returns to the same device',
     (tester) async {

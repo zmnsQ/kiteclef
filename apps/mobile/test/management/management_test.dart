@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:remote_mobile/core/native/native_bridge.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:remote_mobile/core/protocol/mobile_client.dart';
@@ -19,6 +20,7 @@ class _Peer extends ChangeNotifier implements RtcSession {
   final String sid;
   @override
   bool ready = true;
+  void stateChanged() => notifyListeners();
   @override
   bool ended = false;
   final id = newId();
@@ -565,7 +567,9 @@ void main() {
   ) async {
     await tester.pumpWidget(
       MaterialApp(
-        home: Scaffold(body: TransferPage(controller: b)),
+        home: Scaffold(
+          body: TransferPage(controller: b, room: y),
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -578,22 +582,104 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('还没有传输记录'), findsOneWidget);
   });
+  testWidgets('file actions honor role, peer, direction and revocation', (
+    tester,
+  ) async {
+    y.grants.remove('file.read');
+    b.transfers.add(
+      FileTransfer(
+        'other',
+        'different-peer.txt',
+        0,
+        '',
+        true,
+        'other',
+        '其他',
+        TransferState.complete,
+      ),
+    );
+    b.transfers.add(
+      FileTransfer(
+        'mine',
+        'current-peer.txt',
+        0,
+        '',
+        false,
+        y.peer,
+        y.peerName,
+        TransferState.complete,
+      ),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: TransferPage(controller: b, room: y),
+        ),
+      ),
+    );
+    expect(find.text('发送文件'), findsNothing);
+    expect(find.text('已获准接收文件'), findsOneWidget);
+    await tester.tap(find.text('历史'));
+    await tester.pumpAndSettle();
+    expect(find.text('current-peer.txt'), findsOneWidget);
+    expect(find.text('different-peer.txt'), findsNothing);
+    y.grants.clear();
+    y.stateChanged();
+    await tester.pump();
+    expect(find.text('本次文件共享已结束'), findsOneWidget);
+    expect(find.text('current-peer.txt'), findsNothing);
+    b.attach(x);
+    y.restore();
+    await tester.pump();
+    expect(find.text('本次文件共享已结束'), findsOneWidget);
+  });
   testWidgets(
-    'peripheral page presents both forwarding directions without a live tunnel',
+    'hardware switches require a viewer, signed input and open pad channel',
     (tester) async {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(body: PeripheralsPage(controller: a)),
+      final inventory = <Map<String, String>>[
+        {'id': 'usb-1', 'kind': 'usb', 'name': 'USB Disk'},
+        {'id': 'pad-1', 'kind': 'gamepad', 'name': 'Xbox Wireless Controller'},
+      ];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        NativeBridge.channel,
+        (call) async => inventory,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(NativeBridge.channel, null),
+      );
+      Widget panel(ManagementController manager, _Peer room) => MaterialApp(
+        home: Scaffold(
+          body: SessionGamepads(
+            key: ObjectKey(room),
+            controller: manager,
+            room: room,
+          ),
         ),
       );
-      await tester.pumpAndSettle();
-      expect(find.text('本机 → 远端'), findsOneWidget);
-      await tester.tap(find.text('端口映射'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('添加端口规则'));
-      await tester.pumpAndSettle();
-      expect(find.text('远端 → 本机'), findsOneWidget);
-      expect(find.text('保存规则'), findsOneWidget);
+      y.grants.add('input');
+      await tester.pumpWidget(panel(b, y));
+      await tester.pump();
+      expect(find.byType(SwitchListTile), findsNothing);
+      await tester.pumpWidget(panel(a, x));
+      await tester.pump();
+      expect(find.byType(SwitchListTile), findsNothing);
+      x.grants.add('input');
+      x.gamepadAvailable = false;
+      x.stateChanged();
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.byType(SwitchListTile), findsNothing);
+      x.gamepadAvailable = true;
+      x.stateChanged();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(find.text('Xbox Wireless Controller'), findsOneWidget);
+      expect(find.text('USB Disk'), findsNothing);
+      inventory.removeLast();
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(find.byType(SwitchListTile), findsNothing);
+      await tester.pumpWidget(const SizedBox());
     },
   );
 }

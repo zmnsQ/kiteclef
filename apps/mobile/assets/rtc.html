@@ -5,6 +5,8 @@
 'use strict';
 const post = (type, data = {}) => MobileRTC.postMessage(JSON.stringify({type, ...data}));
 const termLabel = 'rd.term.v1';
+const projectionLabel = 'rd.projection.jpeg.v1';
+let projectionArmed=false, projectionStarted=false, projectionSending=false, projectionDc;
 const labels = ['rd.ctrl.v1','rd.motion.v1','rd.file.v1'];
 const channels = new Map(), video = document.querySelector('video');
 let oInput=false,roleHost=false, allowAudio=false, allowFiles=false, remoteFs=false, remotePad=false, remoteRestart=false;
@@ -13,6 +15,23 @@ let pc, receiver, canvas, screenTrack, media, previousStats, timer, verified = f
 const bytes64 = raw => btoa(Array.from(new Uint8Array(raw), n => String.fromCharCode(n)).join(''));
 const from64 = raw => Uint8Array.from(atob(raw), c => c.charCodeAt(0));
 function attach(dc, localTerminal=false) {
+  if(dc.label===projectionLabel){
+    if(!roleHost || !projectionArmed || projectionDc || !dc.ordered ||
+       dc.maxRetransmits!=null || dc.maxPacketLifeTime!=null || dc.protocol!==''){
+      dc.close();return;
+    }
+    projectionDc=dc;
+    dc.onopen=()=>post('extension',{label:projectionLabel,open:true});
+    dc.onclose=()=>{projectionSending=false;post('extension',{label:projectionLabel,open:false});};
+    dc.onmessage=e=>{
+      if(!verified || !projectionStarted || typeof e.data!=='string' ||
+         !/^(ok|rtp-active|ack:[1-9][0-9]{0,9})$/.test(e.data)){dc.close();return;}
+      if(e.data==='ok'){projectionSending=true;screenTrack?.stop();}
+      post('projectionReply',{text:e.data});
+    };
+    if(dc.readyState==='open')dc.onopen();
+    return;
+  }
   const terminal = dc.label===termLabel && localTerminal && !roleHost && terminalScope && verified &&
     dc.ordered===true && dc.maxRetransmits==null && dc.maxPacketLifeTime==null && dc.protocol==='';
   const optional = terminal || (dc.label==='rd.fs.v1' && allowFiles && remoteFs) || (dc.label==='rd.gamepad.v1' && !roleHost && remotePad);
@@ -51,7 +70,18 @@ function bindH264(tx, sending=false) {
   const list = endpoint?.getCapabilities?.('video')?.codecs || [];
   const supported = list.filter(c => c.mimeType.toLowerCase() === 'video/h264');
   if (!supported.length) throw Error(sending?'系统浏览器组件不支持 H.264 编码':'系统浏览器组件不支持 H.264 解码');
-  if (tx.setCodecPreferences) tx.setCodecPreferences(supported);
+  if (!sending && tx.setCodecPreferences) tx.setCodecPreferences(supported);
+  // As answerer, let WebView intersect its encoder formats with the signed offer.
+  // Some versions reject their own send-only formats in setCodecPreferences.
+}
+function h264Answer(sdp) {
+  const section = sdp.split(/(?=^m=)/m).find(s => s.startsWith('m=video '));
+  if (!section) return false;
+  const [, port,, ...payloads] = section.split(/\r?\n/, 1)[0].split(/ +/);
+  const codecs = new Map(Array.from(section.matchAll(/^a=rtpmap:(\d+) ([^/]+)\//gmi),
+    m => [m[1], m[2].toLowerCase()]));
+  return port !== '0' && codecs.get(payloads[0]) === 'h264' &&
+    payloads.every(pt => ['h264','rtx','red','ulpfec','flexfec-03'].includes(codecs.get(pt)));
 }
 const measured = n => Number.isFinite(n) && n >= 0;
 function frameTimeMs(stream, duration, count) {
@@ -83,6 +113,8 @@ function sampleStats(report, prior) {
   const fps=video && measured(video.framesPerSecond) && (video.framesPerSecond>0 || video.framesDecoded>0) ?
     video.framesPerSecond : frames!==null && video.framesDecoded>0 ? frames*1000/delta : null;
   return {video, values:{
+    videoSent: !sender || sender.framesEncoded===0 || sender.bytesSent===0 ? false :
+      Number.isSafeInteger(sender.framesEncoded) && measured(sender.bytesSent) ? true : null,
     path:pathBadge(report.get(pair?.localCandidateId), report.get(pair?.remoteCandidateId)),
     network_ms:rtt, rttMs:rtt===null?null:Math.round(rtt),
     decode_ms:frameTimeMs(video,'totalDecodeTime','framesDecoded'),
@@ -122,6 +154,7 @@ const commands = {
      labels.forEach((name,i)=>attach(pc.createDataChannel(name,i===1?{ordered:false,maxRetransmits:0}:{})));
    } else {
      canvas=document.createElement('canvas'); canvas.width=o.width;canvas.height=o.height;
+     canvas.style.cssText='width:1px;height:1px;display:block'; document.body.prepend(canvas);
      if (!canvas.captureStream) throw Error('系统未开放应用画面串流');
      screenTrack=canvas.captureStream(8).getVideoTracks()[0];
      screenTrack.enabled=false;
@@ -136,7 +169,7 @@ const commands = {
    }
    window.mobileAudio?.prepare(pc,roleHost,allowAudio);
    const desc=o.host?await pc.createAnswer():await pc.createOffer({iceRestart:!!o.restart});
-   if(o.host && /^m=video 0 .*\r?$/m.test(desc.sdp))throw Error('双方未协商可用的 H.264 编码格式');
+   if(o.host && !h264Answer(desc.sdp))throw Error('双方未协商可用的 H.264 编码格式');
    if(iceGeneration!==(o.generation || 1)) previousStats=null;
    iceGeneration=o.generation || 1;
    await pc.setLocalDescription(desc);
@@ -177,11 +210,32 @@ const commands = {
    if(allowedTracks.length) {video.srcObject=new MediaStream(allowedTracks); video.play().catch(()=>post('playbackBlocked'));}
    timer=setInterval(()=>stats().catch(()=>{}),1000);return {microphone:window.mobileAudio?.available(pc)===true};
  },
+ async projectionArm(){
+   if(!roleHost) throw Error('当前设备未获共享许可');
+   projectionArmed=true;
+ },
+ async projectionStart(){
+   if(!roleHost || !verified || !projectionArmed || projectionStarted || projectionDc?.readyState!=='open')
+     throw Error('兼容画面通道不可用');
+   projectionStarted=true;projectionDc.send('start');
+ },
+ async projectionFrame(o){
+   if(!verified || !projectionSending || projectionDc?.readyState!=='open' ||
+      !Number.isInteger(o.seq) || o.seq<1 || o.seq>0xffffffff ||
+      typeof o.data!=='string' || o.data.length>65536)throw Error('共享画面未获授权或尺寸无效');
+   const jpeg=from64(o.data);
+   if(jpeg.length<4 || jpeg.length>49152 || jpeg[0]!==255 || jpeg[1]!==216 ||
+      jpeg.at(-2)!==255 || jpeg.at(-1)!==217)throw Error('共享画面格式无效');
+   const packet=new Uint8Array(4+jpeg.length);
+   new DataView(packet.buffer).setUint32(0,o.seq,false);packet.set(jpeg,4);
+   projectionDc.send(packet);
+ },
  async draw(o) {
    if(!verified || !canvas) return;
    const img=new Image();img.src='data:image/jpeg;base64,'+o.data;await img.decode();
    const ctx=canvas.getContext('2d'), scale=Math.min(canvas.width/img.width,canvas.height/img.height);
    const w=img.width*scale,h=img.height*scale;ctx.fillStyle='#14181c';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,(canvas.width-w)/2,(canvas.height-h)/2,w,h);
+   screenTrack?.requestFrame?.();
  },
  async send(o) {
    if(o.label===termLabel) throw Error('终端仅可通过已授权接口操作');

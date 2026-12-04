@@ -1,9 +1,9 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../core/native/native_bridge.dart';
 import '../shell/design.dart';
+import '../session/rtc_session.dart';
 import 'controller.dart';
 
 export 'controller.dart';
@@ -98,17 +98,15 @@ class _Segments extends StatelessWidget {
 }
 
 class _Empty extends StatelessWidget {
-  const _Empty(this.icon, this.title, {this.detail}) : image = null;
-  const _Empty.art(this.image, this.title, {this.detail}) : icon = null;
-  final String? image;
-  final IconData? icon;
+  const _Empty(this.icon, this.title, {this.detail});
+  final IconData icon;
   final String title;
   final String? detail;
   @override
   Widget build(BuildContext context) => Panel(
     Row(
       children: [
-        if (image != null) BrandArtwork(image!, size: 42) else Glyph(icon!),
+        Glyph(icon, color: muted),
         const SizedBox(width: 14),
         Expanded(
           child: Column(
@@ -142,14 +140,15 @@ class _Empty extends StatelessWidget {
 }
 
 class TransferPage extends StatefulWidget {
-  const TransferPage({super.key, required this.controller});
+  const TransferPage({super.key, required this.controller, required this.room});
+  final RtcSession room;
   final ManagementController controller;
   @override
   State<TransferPage> createState() => _TransferState();
 }
 
 class _TransferState extends State<TransferPage> {
-  int index = 0;
+  late int index = widget.controller.pendingOffers > 0 ? 1 : 0;
   bool working = false;
   Future<void> _import(bool send) async {
     if (working) return;
@@ -169,7 +168,11 @@ class _TransferState extends State<TransferPage> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.controller,
     builder: (context, _) {
-      final manager = widget.controller, all = manager.transfers;
+      final manager = widget.controller;
+      if (!manager.hasFileAccess(widget.room)) {
+        return const Center(child: Text('本次文件共享已结束'));
+      }
+      final all = manager.transfers.where((t) => t.peer == widget.room.peer);
       final list = all.where((t) => t.terminal == (index == 2)).toList();
       return RefreshIndicator(
         onRefresh: manager.refreshLibrary,
@@ -213,7 +216,7 @@ class _TransferState extends State<TransferPage> {
                                 ),
                               ),
                               Text(
-                                manager.canSend ? '已获准发送文件' : '连接设备并获得文件权限后可发送',
+                                manager.canSend ? '已获准发送文件' : '已获准接收文件',
                                 style: const TextStyle(
                                   color: muted,
                                   fontSize: 12,
@@ -224,34 +227,34 @@ class _TransferState extends State<TransferPage> {
                         ),
                       ],
                     ),
-                    const SizedBox(height: 16),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: FilledButton.icon(
-                            onPressed: working || !manager.canSend
-                                ? null
-                                : () => _import(true),
-                            icon: const Icon(
-                              Icons.north_east_rounded,
-                              size: 18,
+                    if (manager.canSend) ...[
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: working ? null : () => _import(true),
+                              icon: const Icon(
+                                Icons.north_east_rounded,
+                                size: 18,
+                              ),
+                              label: const Text('发送文件'),
                             ),
-                            label: const Text('发送文件'),
                           ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            onPressed: working ? null : () => _import(false),
-                            icon: const Icon(
-                              Icons.file_open_outlined,
-                              size: 18,
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: working ? null : () => _import(false),
+                              icon: const Icon(
+                                Icons.file_open_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('系统文件'),
                             ),
-                            label: const Text('系统文件'),
                           ),
-                        ),
-                      ],
-                    ),
+                        ],
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -267,7 +270,7 @@ class _TransferState extends State<TransferPage> {
                   Column(
                     children: [
                       for (final file in manager.library)
-                        _LocalFile(file, manager),
+                        _LocalFile(file, manager, widget.room),
                     ],
                   ),
                   padding: const EdgeInsets.symmetric(
@@ -275,21 +278,10 @@ class _TransferState extends State<TransferPage> {
                     vertical: 4,
                   ),
                 ),
-              section('远端文件'),
-              if (manager.canBrowse)
-                _RemoteBrowser(manager)
-              else
-                _Empty(
-                  Icons.cloud_outlined,
-                  manager.peerName == null
-                      ? '等待设备连接'
-                      : manager.advertisesFs
-                      ? '当前会话未获目录授权'
-                      : '远端目录未开放',
-                  detail: manager.peerName == null
-                      ? null
-                      : '对方仍可在会话授权范围内主动发送文件。',
-                ),
+              if (manager.canBrowse) ...[
+                section('远端文件'),
+                _RemoteBrowser(manager),
+              ],
             ] else ...[
               section(index == 1 ? '传输队列' : '传输记录', detail: '${list.length} 项'),
               if (list.isEmpty)
@@ -319,7 +311,8 @@ class _TransferState extends State<TransferPage> {
 }
 
 class _LocalFile extends StatelessWidget {
-  const _LocalFile(this.file, this.manager);
+  const _LocalFile(this.file, this.manager, this.room);
+  final RtcSession room;
   final File file;
   final ManagementController manager;
   @override
@@ -339,17 +332,14 @@ class _LocalFile extends StatelessWidget {
       tooltip: '文件操作',
       onSelected: (value) => _act(context, () async {
         if (value == 'send') {
-          await manager.queue(file);
+          if (manager.hasFileAccess(room)) await manager.queue(file);
         } else {
           await NativeBridge.exportFile(file.path);
         }
       }),
       itemBuilder: (_) => [
-        PopupMenuItem(
-          value: 'send',
-          enabled: manager.canSend,
-          child: const Text('发送给当前设备'),
-        ),
+        if (manager.canSend)
+          const PopupMenuItem(value: 'send', child: Text('发送给当前设备')),
         const PopupMenuItem(value: 'save', child: Text('导出到系统文件')),
       ],
     ),
@@ -467,510 +457,90 @@ class _TransferTile extends StatelessWidget {
   }
 }
 
-class PeripheralsPage extends StatefulWidget {
-  const PeripheralsPage({super.key, required this.controller});
+/// Lists physical gamepads only while the negotiated session can forward them.
+class SessionGamepads extends StatefulWidget {
+  const SessionGamepads({
+    super.key,
+    required this.controller,
+    required this.room,
+  });
   final ManagementController controller;
+  final RtcSession room;
+
   @override
-  State<PeripheralsPage> createState() => _PeripheralsState();
+  State<SessionGamepads> createState() => _SessionGamepadsState();
 }
 
-class _PeripheralsState extends State<PeripheralsPage> {
-  var index = 0;
+class _SessionGamepadsState extends State<SessionGamepads> {
+  List<NativePeripheral> devices = [];
+  Timer? timer;
   bool checking = false;
-  String? readError;
+
   @override
   void initState() {
     super.initState();
     _refresh();
-  }
-
-  @override
-  void didUpdateWidget(PeripheralsPage old) {
-    super.didUpdateWidget(old);
-    if (old.controller != widget.controller) _refresh();
+    // Android's input device list can change without a button or axis event.
+    timer = Timer.periodic(const Duration(seconds: 2), (_) => _refresh());
   }
 
   Future<void> _refresh() async {
-    if (checking) return;
+    if (checking || !widget.controller.canForwardPads(widget.room)) return;
     checking = true;
     try {
-      await widget.controller.refreshPeripherals();
-      readError = null;
+      final inventory = await NativeBridge.peripherals();
+      if (mounted) {
+        setState(
+          () => devices = inventory.where((d) => d.kind == 'gamepad').toList(),
+        );
+      }
     } catch (_) {
-      readError = '系统外设列表读取失败';
+      if (mounted && devices.isNotEmpty) setState(() => devices = []);
     } finally {
-      if (mounted) setState(() => checking = false);
+      checking = false;
     }
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.controller,
     builder: (context, _) {
-      final manager = widget.controller;
-      return RefreshIndicator(
-        onRefresh: _refresh,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 40),
-          children: [
-            _Segments(
-              const ['USB 与手柄', '端口映射'],
-              index,
-              (v) => setState(() => index = v),
+      final manager = widget.controller, pads = manager.pads;
+      if (!manager.canForwardPads(widget.room)) return const SizedBox.shrink();
+      return Column(
+        children: [
+          for (final device in devices)
+            SwitchListTile(
+              secondary: const Icon(Icons.sports_esports_outlined),
+              title: Text(device.name),
+              subtitle: Text('将物理手柄共享给 ${widget.room.peerName}'),
+              value: pads.slotOf(device.id) != null,
+              onChanged: (on) => _act(context, () async {
+                if (!manager.canForwardPads(widget.room)) return;
+                if (on) {
+                  final current = await NativeBridge.peripherals();
+                  if (!mounted || !manager.canForwardPads(widget.room)) return;
+                  if (!current.any(
+                    (d) => d.kind == 'gamepad' && d.id == device.id,
+                  )) {
+                    await _refresh();
+                    return;
+                  }
+                  await pads.enable(device.id);
+                } else {
+                  await pads.disable(device.id);
+                }
+              }),
             ),
-            if (index == 0) ...[
-              section('本机外设', detail: '${manager.peripherals.length} 台'),
-              if (manager.peripherals.isEmpty)
-                _Empty(
-                  Icons.sports_esports_outlined,
-                  readError ?? (checking ? '正在检测外设' : '未发现外接设备'),
-                  detail: '连接兼容的 USB 设备或蓝牙手柄后，下拉刷新。',
-                )
-              else
-                Panel(
-                  Column(
-                    children: [
-                      for (final p in manager.peripherals)
-                        ListTile(
-                          contentPadding: EdgeInsets.zero,
-                          leading: Glyph(
-                            p.kind == 'gamepad'
-                                ? Icons.sports_esports_outlined
-                                : Icons.usb_rounded,
-                          ),
-                          title: Text(p.name),
-                          subtitle: Text(
-                            p.kind == 'gamepad' ? '物理手柄 · 查看输入' : 'USB 设备',
-                          ),
-                          trailing: const StatusPill('已连接', online: true),
-                          onTap: p.kind == 'gamepad'
-                              ? () => showModalBottomSheet<void>(
-                                  context: context,
-                                  showDragHandle: true,
-                                  builder: (_) => _GamepadDetails(p, manager),
-                                )
-                              : null,
-                        ),
-                    ],
-                  ),
-                ),
-              section('外设共享'),
-              Panel(
-                Column(
-                  children: [
-                    _linkRow(
-                      Icons.upload_rounded,
-                      '本机 → 远端',
-                      manager.peerName == null ? '等待远端设备连接' : '当前会话未协商 USB 转发',
-                    ),
-                    const Divider(height: 22),
-                    _linkRow(
-                      Icons.download_rounded,
-                      '远端 → 本机',
-                      manager.peerName == null
-                          ? '等待远端设备连接'
-                          : '对端尚未发布可挂载的 USB 外设',
-                    ),
-                  ],
-                ),
-              ),
-            ] else ...[
-              section('TCP 端口规则', detail: '${manager.rules.length} 条'),
-              if (manager.rules.isEmpty)
-                const _Empty.art(
-                  'nav_tunnel',
-                  '还没有端口规则',
-                  detail: '为本机和对端的固定回环端口配置映射。',
-                ),
-              for (final rule in manager.rules)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Panel(
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            const BrandArtwork('nav_tunnel', size: 36),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                rule.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ),
-                            IconButton(
-                              icon: const Icon(Icons.delete_outline),
-                              tooltip: '删除规则',
-                              onPressed: () =>
-                                  _act(context, () => manager.removeRule(rule)),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Text(
-                          rule.fromLocal
-                              ? '本机 ${rule.local} → 远端 ${rule.remote}'
-                              : '远端 ${rule.remote} → 本机 ${rule.local}',
-                          style: const TextStyle(fontSize: 14),
-                        ),
-                        SwitchListTile(
-                          contentPadding: EdgeInsets.zero,
-                          title: Text(
-                            rule.enabled ? '规则已启用' : '规则已停用',
-                            style: const TextStyle(fontSize: 14),
-                          ),
-                          subtitle: Text(
-                            rule.enabled
-                                ? (manager.peerName == null
-                                      ? '等待兼容会话，尚未监听'
-                                      : '对端未协商映射通道，尚未监听')
-                                : '端口未监听',
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                          value: rule.enabled,
-                          onChanged: (v) => _act(
-                            context,
-                            () => manager.setRuleEnabled(rule, v),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                icon: const Icon(Icons.add_rounded),
-                label: const Text('添加端口规则'),
-                onPressed: () => showModalBottomSheet<void>(
-                  context: context,
-                  isScrollControlled: true,
-                  showDragHandle: true,
-                  builder: (_) => _RuleForm(manager),
-                ),
-              ),
-            ],
-          ],
-        ),
+        ],
       );
     },
-  );
-  Widget _linkRow(IconData icon, String title, String subtitle) => Row(
-    children: [
-      Glyph(icon, color: const Color(0xff5d6d81), size: 36),
-      const SizedBox(width: 12),
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title, style: const TextStyle(fontWeight: FontWeight.w600)),
-            Text(subtitle, style: const TextStyle(fontSize: 12, color: muted)),
-          ],
-        ),
-      ),
-    ],
-  );
-}
-
-class _RuleForm extends StatefulWidget {
-  const _RuleForm(this.manager);
-  final ManagementController manager;
-  @override
-  State<_RuleForm> createState() => _RuleFormState();
-}
-
-class _RuleFormState extends State<_RuleForm> {
-  final name = TextEditingController(),
-      local = TextEditingController(),
-      remote = TextEditingController();
-  int direction = 0;
-  bool saving = false;
-  String? error;
-  @override
-  void dispose() {
-    name.dispose();
-    local.dispose();
-    remote.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => SafeArea(
-    top: false,
-    child: SingleChildScrollView(
-      padding: EdgeInsets.fromLTRB(
-        20,
-        6,
-        20,
-        18 + MediaQuery.viewInsetsOf(context).bottom,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            '添加端口规则',
-            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 22),
-          ),
-          const SizedBox(height: 14),
-          _Segments(
-            const ['本机 → 远端', '远端 → 本机'],
-            direction,
-            (i) => setState(() => direction = i),
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: name,
-            maxLength: 48,
-            decoration: const InputDecoration(
-              labelText: '规则名称',
-              hintText: '例如 工作站服务',
-            ),
-          ),
-          Row(
-            children: [
-              Expanded(child: _port(local, '本机端口')),
-              const SizedBox(width: 12),
-              Expanded(child: _port(remote, '远端端口')),
-            ],
-          ),
-          if (error != null)
-            Text(
-              error!,
-              style: TextStyle(color: Theme.of(context).colorScheme.error),
-            ),
-          const SizedBox(height: 18),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton(
-              onPressed: saving
-                  ? null
-                  : () async {
-                      setState(() => saving = true);
-                      try {
-                        await widget.manager.addRule(
-                          name.text,
-                          int.tryParse(local.text) ?? 0,
-                          int.tryParse(remote.text) ?? 0,
-                          direction == 0,
-                        );
-                        if (context.mounted) Navigator.pop(context);
-                      } catch (e) {
-                        if (mounted) {
-                          setState(
-                            () => error = e.toString().replaceFirst(
-                              'Bad state: ',
-                              '',
-                            ),
-                          );
-                        }
-                      } finally {
-                        if (mounted) setState(() => saving = false);
-                      }
-                    },
-              child: const Text('保存规则'),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-  Widget _port(TextEditingController c, String label) => TextField(
-    controller: c,
-    keyboardType: TextInputType.number,
-    inputFormatters: [
-      FilteringTextInputFormatter.digitsOnly,
-      LengthLimitingTextInputFormatter(5),
-    ],
-    decoration: InputDecoration(labelText: label),
-  );
-}
-
-class _GamepadDetails extends StatefulWidget {
-  const _GamepadDetails(this.device, this.manager);
-  final ManagementController manager;
-  final NativePeripheral device;
-  @override
-  State<_GamepadDetails> createState() => _GamepadDetailsState();
-}
-
-class _GamepadDetailsState extends State<_GamepadDetails> {
-  late final Stream<Map<String, dynamic>> input = NativeBridge.gamepadEvents
-      .where((e) => e['id'] == widget.device.id);
-  String? feedback;
-  @override
-  Widget build(BuildContext context) => SafeArea(
-    child: SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(22, 4, 22, 24),
-      child: StreamBuilder<Map<String, dynamic>>(
-        stream: input,
-        builder: (context, snapshot) {
-          final state = snapshot.data;
-          final bits = state?['buttons'] as int? ?? 0;
-          const names = [
-            'A',
-            'B',
-            'X',
-            'Y',
-            'L1',
-            'R1',
-            '返回',
-            '开始',
-            'L3',
-            'R3',
-            '↑',
-            '↓',
-            '←',
-            '→',
-          ];
-          final pressed = [
-            for (int i = 0; i < names.length; i++)
-              if (bits & (1 << i) != 0) names[i],
-          ];
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                widget.device.name,
-                style: const TextStyle(
-                  fontSize: 21,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                snapshot.hasError
-                    ? '读取手柄状态失败'
-                    : state == null
-                    ? '拨动摇杆或按下按钮以查看输入'
-                    : pressed.isEmpty
-                    ? '按钮已释放'
-                    : '按住 ${pressed.join(" · ")}',
-                style: const TextStyle(color: muted),
-              ),
-              const SizedBox(height: 18),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  for (final pair in [('l', '左摇杆'), ('r', '右摇杆')])
-                    Column(
-                      children: [
-                        Container(
-                          width: 76,
-                          height: 76,
-                          padding: const EdgeInsets.all(8),
-                          decoration: const BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: Color(0xffefeae7),
-                          ),
-                          child: Align(
-                            alignment: Alignment(
-                              (state?['${pair.$1}x'] as num? ?? 0)
-                                  .clamp(-1, 1)
-                                  .toDouble(),
-                              (state?['${pair.$1}y'] as num? ?? 0)
-                                  .clamp(-1, 1)
-                                  .toDouble(),
-                            ),
-                            child: Container(
-                              width: 23,
-                              height: 23,
-                              decoration: const BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: accent,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 7),
-                        Text(
-                          pair.$2,
-                          style: const TextStyle(fontSize: 12, color: muted),
-                        ),
-                      ],
-                    ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              for (final trigger in [('lt', 'L2'), ('rt', 'R2')])
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 5),
-                  child: Row(
-                    children: [
-                      SizedBox(
-                        width: 28,
-                        child: Text(
-                          trigger.$2,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                      Expanded(
-                        child: LinearProgressIndicator(
-                          value: (state?[trigger.$1] as num? ?? 0)
-                              .clamp(0, 1)
-                              .toDouble(),
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              const SizedBox(height: 12),
-              ListenableBuilder(
-                listenable: widget.manager,
-                builder: (context, _) {
-                  final pads = widget.manager.pads,
-                      id = widget.device.id,
-                      slot = pads.slotOf(id);
-                  return SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('转发到远端设备'),
-                    subtitle: Text(
-                      slot != null
-                          ? '正在共享 · 手柄 $slot'
-                          : pads.canForward
-                          ? '通过当前会话共享此手柄'
-                          : '需要支持手柄的会话及输入授权',
-                    ),
-                    value: slot != null,
-                    onChanged: slot == null && !pads.canForward
-                        ? null
-                        : (on) => _act(
-                            context,
-                            () => on ? pads.enable(id) : pads.disable(id),
-                          ),
-                  );
-                },
-              ),
-              OutlinedButton.icon(
-                icon: const Icon(Icons.vibration_rounded),
-                label: const Text('测试手柄振动'),
-                onPressed: () => _act(context, () async {
-                  final ok = await NativeBridge.rumbleGamepad(
-                    widget.device.id,
-                    low: .3,
-                    high: .12,
-                    durationMs: 150,
-                  );
-                  if (mounted) {
-                    setState(() => feedback = ok ? '振动指令已发送' : '此手柄未开放振动反馈');
-                  }
-                }),
-              ),
-              if (feedback != null)
-                Text(
-                  feedback!,
-                  style: const TextStyle(color: muted, fontSize: 12),
-                ),
-            ],
-          );
-        },
-      ),
-    ),
   );
 }
 

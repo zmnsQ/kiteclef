@@ -5,6 +5,11 @@ import '../core/protocol/mobile_client.dart';
 import 'account.dart';
 import 'design.dart';
 
+bool isDesktopTarget(Object? platform) =>
+    const {'windows', 'macos', 'linux'}.contains(platform);
+bool _mobileTarget(Object? platform) =>
+    const {'android', 'ios'}.contains(platform);
+
 class DevicesPage extends StatefulWidget {
   const DevicesPage({
     super.key,
@@ -22,12 +27,16 @@ class DevicesPage extends StatefulWidget {
 class _DevicesState extends State<DevicesPage> {
   bool onlyOnline = false;
   String? busy;
-  Future<void> act(Json d, {bool terminal = false}) async {
+  Future<void> act(Json d, {bool terminal = false, String? share}) async {
     if (busy != null) return;
     setState(() => busy = d['device_id']);
     try {
       if (terminal) {
         await widget.openTerminal(d);
+      } else if (share == 'files') {
+        await widget.account.inviteFiles(d);
+      } else if (share == 'clipboard') {
+        await widget.account.inviteClipboard(d);
       } else if (d['presence'] == 'online') {
         await widget.account.invite(d);
       } else {
@@ -54,6 +63,7 @@ class _DevicesState extends State<DevicesPage> {
             )
             .toList(),
         remote = all.where((d) => d['device_id'] != a.identity?.id).toList();
+    final available = a.online && (a.session == null || a.session!.ended);
     final online = remote.where((d) => d['presence'] == 'online').length;
     final rows =
         remote.where((d) => !onlyOnline || d['presence'] == 'online').toList()
@@ -203,12 +213,28 @@ class _DevicesState extends State<DevicesPage> {
                               ),
                             ],
                           ),
-                          if (d['presence'] == 'online' &&
-                              const {
-                                'macos',
-                                'windows',
-                                'linux',
-                              }.contains(d['platform']))
+                          if (available &&
+                              d['presence'] == 'online' &&
+                              (isDesktopTarget(d['platform']) ||
+                                  _mobileTarget(d['platform'])))
+                            PopupMenuButton<String>(
+                              tooltip: '更多共享方式',
+                              enabled: busy == null,
+                              onSelected: (value) => act(d, share: value),
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(
+                                  value: 'files',
+                                  child: Text('请求文件传输'),
+                                ),
+                                PopupMenuItem(
+                                  value: 'clipboard',
+                                  child: Text('请求共享剪贴板'),
+                                ),
+                              ],
+                            ),
+                          if (available &&
+                              d['presence'] == 'online' &&
+                              isDesktopTarget(d['platform']))
                             TextButton.icon(
                               onPressed: busy != null
                                   ? null
@@ -219,22 +245,28 @@ class _DevicesState extends State<DevicesPage> {
                               ),
                               label: const Text('终端'),
                             ),
-                          FilledButton.icon(
-                            onPressed: busy != null ? null : () => act(d),
-                            icon: Icon(
-                              d['presence'] == 'online'
-                                  ? Icons.arrow_outward_rounded
-                                  : Icons.power_settings_new_rounded,
-                              size: 15,
+                          if (available &&
+                              (isDesktopTarget(d['platform']) ||
+                                  _mobileTarget(d['platform']) &&
+                                      d['presence'] == 'online'))
+                            FilledButton.icon(
+                              onPressed: busy != null ? null : () => act(d),
+                              icon: Icon(
+                                d['presence'] == 'online'
+                                    ? Icons.arrow_outward_rounded
+                                    : Icons.power_settings_new_rounded,
+                                size: 15,
+                              ),
+                              label: Text(
+                                busy == d['device_id']
+                                    ? '处理中'
+                                    : d['presence'] == 'online'
+                                    ? (_mobileTarget(d['platform'])
+                                          ? '观看屏幕'
+                                          : '远程控制')
+                                    : '唤醒设备',
+                              ),
                             ),
-                            label: Text(
-                              busy == d['device_id']
-                                  ? '处理中'
-                                  : d['presence'] == 'online'
-                                  ? '远程控制'
-                                  : '唤醒设备',
-                            ),
-                          ),
                         ],
                       ),
                     ),

@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:remote_mobile/workbench/workbench.dart';
@@ -15,7 +13,7 @@ void main() {
   }
 
   testWidgets(
-    'strict capabilities disable input and offline toolbar still opens editor',
+    'view-only sessions hide remote input, editor and unnegotiated settings',
     (t) async {
       final events = <String>[];
       await launch(
@@ -27,18 +25,11 @@ void main() {
         ),
       );
       await t.tapAt(const Offset(380, 190));
-      expect(
-        t
-            .widget<IconButton>(
-              find.widgetWithIcon(IconButton, Icons.sports_esports_outlined),
-            )
-            .onPressed,
-        isNull,
-      );
+      for (final tip in ['虚拟手柄', '编辑键位', '直触模式', '虚拟键位', '麦克风']) {
+        expect(find.byTooltip(tip), findsNothing);
+      }
       expect(events, isEmpty);
-      await t.tap(find.byTooltip('编辑键位'));
-      await t.pumpAndSettle();
-      expect(find.text('键位编辑器'), findsOneWidget);
+      expect(find.byTooltip('会话设置'), findsNothing);
     },
   );
   testWidgets(
@@ -156,7 +147,7 @@ void main() {
   );
 
   testWidgets(
-    'two thumbs hold gamepad controls independently and release at toggle',
+    'authorized desktop input retains keyboard and metrics without a simulated controller',
     (t) async {
       final events = <(String, Map<String, dynamic>)>[];
       await launch(
@@ -182,52 +173,34 @@ void main() {
       ]) {
         expect(find.text(reading), findsOneWidget);
       }
-      await t.tap(find.byTooltip('虚拟手柄'));
-      await t.pump();
-      final a = await t.startGesture(
-        t.getCenter(find.byKey(const Key('pad-A'))),
-      );
-      final x = await t.startGesture(
-        t.getCenter(find.byKey(const Key('pad-X'))),
-      );
-      await t.pump();
-      expect(events.map((e) => e.$2['usage']), [44, 8]);
-      await a.up();
-      await t.pump();
-      expect(events.last.$2, {'usage': 44, 'down': false});
-      await t.tap(find.byTooltip('虚拟手柄'));
+      expect(find.byTooltip('虚拟手柄'), findsNothing);
+      expect(find.byTooltip('直触模式'), findsOneWidget);
+      await t.tap(find.byTooltip('虚拟键位'));
       await t.pumpAndSettle();
-      expect(events.last.$1, 'input.state');
-      expect(events.last.$2, {'keys': [], 'buttons': []});
-      await x.up();
+      expect(find.byKey(const Key('pad-A')), findsNothing);
     },
   );
-  testWidgets(
-    'native gamepad connect/state/disconnect wire is isolated from control messages',
-    (t) async {
-      final frames = <Uint8List>[];
-      await launch(
-        t,
-        StreamWorkbench(
-          deviceName: '主机',
-          session: const WorkbenchSession(
-            ready: true,
-            capabilities: {'gamepad'},
-          ),
-          onGamepad: (b) async => frames.add(b),
-        ),
-      );
-      await t.tap(find.byTooltip('虚拟手柄'));
-      await t.pump();
-      await t.tap(find.byKey(const Key('pad-B')));
-      await t.pump();
-      expect(frames.first.first, 0x10);
-      expect(frames[1][10], 0x20);
-      await t.tap(find.byTooltip('虚拟手柄'));
-      await t.pumpAndSettle();
-      expect(frames.last.first, 0x12);
-    },
-  );
+
+  testWidgets('open settings withdraw actions when the live grant changes', (
+    t,
+  ) async {
+    Widget view(Set<String> caps) => MaterialApp(
+      home: StreamWorkbench(
+        deviceName: 'Windows',
+        session: WorkbenchSession(ready: true, capabilities: caps),
+        onControl: (_, _) async {},
+      ),
+    );
+    await t.pumpWidget(view({'microphone', 'clipboard.write'}));
+    await t.tap(find.byTooltip('会话设置'));
+    await t.pumpAndSettle();
+    expect(find.text('麦克风'), findsOneWidget);
+    expect(find.text('发送本机剪贴板'), findsOneWidget);
+    await t.pumpWidget(view({}));
+    await t.pumpAndSettle();
+    expect(find.text('麦克风'), findsNothing);
+    expect(find.text('发送本机剪贴板'), findsNothing);
+  });
   testWidgets(
     'layout editor drags, remaps, exports cloud-compatible fields and saves local style',
     (t) async {

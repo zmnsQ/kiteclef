@@ -11,6 +11,7 @@ import '../workbench/mobile_audio.dart';
 import '../terminal/terminal_transport.dart';
 import '../core/protocol/wire.dart' show canonicalJson;
 import '../core/protocol/mobile_client.dart';
+import 'projection_fallback.dart';
 
 const ctrl = 'rd.ctrl.v1', motion = 'rd.motion.v1', files = 'rd.file.v1';
 final viewerFormats = [
@@ -141,6 +142,7 @@ class RtcSession extends ChangeNotifier {
     required this.invite,
     required this.host,
     required this.peerName,
+    this.peerPlatform,
   }) {
     deadline = Timer(const Duration(seconds: 65), () => fail('会话建立超时'));
   }
@@ -149,6 +151,7 @@ class RtcSession extends ChangeNotifier {
   final Json invite;
   final bool host;
   final String peerName;
+  final String? peerPlatform;
   int generation = 1;
   bool _peerCanRestart = false;
   String? _acceptHash;
@@ -179,6 +182,35 @@ class RtcSession extends ChangeNotifier {
 
   Json metrics = {};
   bool _peerTelemetry = false;
+  bool _peerProjection = false;
+  bool get _offerProjection =>
+      Platform.isAndroid && host && grants.contains('view');
+  bool get _projectionNegotiated =>
+      _offerProjection &&
+      _peerProjection &&
+      _verified &&
+      _readySent &&
+      _peerReady;
+  bool get _canProject => !ended && ready && _projectionNegotiated;
+  late final ProjectionFallback _projection = ProjectionFallback(
+    start: () async {
+      if (!_canProject) throw StateError('屏幕共享授权已结束');
+      await command('projectionStart');
+    },
+    send: (sequence, frame) async {
+      if (!_canProject) throw StateError('屏幕共享授权已结束');
+      final jpeg = await NativeBridge.projectionJpeg(frame);
+      if (!_canProject || !_projection.sending) return;
+      if (jpeg.length > projectionMaxBytes || jpeg.length < 4) {
+        throw StateError('共享画面尺寸无效');
+      }
+      await command('projectionFrame', {
+        'seq': sequence,
+        'data': base64Encode(jpeg),
+      });
+    },
+    fail: (reason) => unawaited(finish(reason, wireReason: 'unsupported')),
+  );
   final _telemetryClock = Stopwatch()..start();
   Duration? _lastTelemetrySent;
   Duration? _lastTelemetryReceived;
@@ -302,6 +334,16 @@ class RtcSession extends ChangeNotifier {
   );
   AppLifecycleListener? _captureLifecycle;
   bool ready = false, ended = false, quality = false;
+  bool _hostAcceptSent = false;
+  bool get waitingForApproval =>
+      !ended && !ready && (host ? !_hostAcceptSent : _permissions == null);
+  Future<void> peerOffline(String deviceId) async {
+    if (peer == deviceId && waitingForApproval) {
+      await finish('对方设备已离线，请重新连接', notifyPeer: false);
+    }
+  }
+
+  bool get awaitingCapture => host && !_hostAcceptSent && !ended;
   bool _channels = false,
       _localDescriptionSent = false,
       _verified = false,
@@ -321,6 +363,26 @@ class RtcSession extends ChangeNotifier {
   late Timer deadline;
   Timer? _expires;
   StreamSubscription<Uint8List>? _screen;
+  Uint8List? _latestScreen;
+
+  bool _screenDrawn = false;
+  Future<void> _drawScreen() async {
+    if (!ready || ended || _drawing) return;
+    _drawing = true;
+    try {
+      while (!ended && _latestScreen != null) {
+        final frame = _latestScreen!;
+        _latestScreen = null;
+        await command('draw', {'data': base64Encode(frame)});
+        _screenDrawn = true;
+      }
+    } catch (error) {
+      if (!ended) fail(error.toString());
+    } finally {
+      _drawing = false;
+    }
+  }
+
   WebViewController? browser;
   final data = StreamController<Json>.broadcast();
   final binary = StreamController<Uint8List>.broadcast();
@@ -390,6 +452,21 @@ class RtcSession extends ChangeNotifier {
   }
 
   Future<void> start({List<String>? accepted}) async {
+    if (host) {
+      final expiry = DateTime.parse(invite['payload']['expires_at']);
+      final remaining =
+          expiry.difference(DateTime.now()) - const Duration(seconds: 1);
+      final wait = remaining < const Duration(seconds: 45)
+          ? remaining
+          : const Duration(seconds: 45);
+      deadline.cancel();
+      deadline = Timer(
+        wait,
+        () => unawaited(finish('等待系统屏幕共享许可超时', wireReason: 'expired')),
+      );
+      status = '等待系统屏幕共享许可（仅观看）';
+      notifyListeners();
+    }
     await loadBrowser();
     if (ended) return;
     if (!host) {
@@ -409,22 +486,41 @@ class RtcSession extends ChangeNotifier {
         .listen((_) {}, onError: (Object e) => fail(e.toString()));
     if (host) {
       _format = mobileCaptureFormat(invite['payload']['formats'] as List);
-      _screen = NativeBridge.screenFrames.listen((bytes) async {
-        if (ended || !ready || _drawing) return;
-        _drawing = true;
-        try {
-          await command('draw', {'data': base64Encode(bytes)});
-        } catch (e) {
-          if (!ended) fail(e.toString());
-        } finally {
-          _drawing = false;
-        }
-      }, onError: (Object e) => fail('屏幕共享已停止'));
-      await NativeBridge.startScreenShare();
-      if (ended) {
-        await NativeBridge.stopScreenShare();
+      _screen = NativeBridge.screenFrames.listen(
+        (bytes) {
+          if (ended) return;
+          if (Platform.isAndroid) _projection.capture(bytes);
+          if (_projection.sending) return;
+          // A static screen can produce just one image before the handshake completes.
+          _latestScreen = bytes;
+          unawaited(_drawScreen());
+        },
+        onError: (Object error) {
+          if (ended) return;
+          if (error is PlatformException && error.code == 'share_ended') {
+            unawaited(finish('系统已停止屏幕共享', wireReason: 'revoked'));
+          } else {
+            fail('屏幕共享已停止');
+          }
+        },
+      );
+      try {
+        await NativeBridge.startScreenShare();
+      } on PlatformException catch (error) {
+        final declined =
+            error.code == 'share_declined' || error.code == 'share_cancelled';
+        await finish(
+          declined ? '已取消系统屏幕共享' : '系统屏幕共享不可用',
+          wireReason: declined ? 'declined' : 'unsupported',
+        );
         return;
       }
+      if (ended) {
+        return;
+      }
+      deadline.cancel();
+      deadline = Timer(const Duration(seconds: 65), () => fail('会话建立超时'));
+      _hostAcceptSent = true;
       final approval = await socket.accept(invite, scopes: accepted!);
       await _accept(approval);
     }
@@ -535,9 +631,21 @@ class RtcSession extends ChangeNotifier {
       case 'session.accept':
         await _accept(f);
       case 'session.reject':
-        await finish('对方已拒绝', notifyPeer: false);
+        await finish(switch (p['reason']) {
+          'expired' => '对端未在有效期内确认',
+          'unsupported' => '对端无法提供本次屏幕共享',
+          'untrusted' => '对端未能验证设备身份',
+          _ => '对方已拒绝',
+        }, notifyPeer: false);
       case 'session.close':
-        await finish('对端已结束会话', notifyPeer: false);
+        await finish(switch (p['reason']) {
+          'expired' => '对端会话已超时',
+          'unsupported' => '对端无法提供本次屏幕共享',
+          'transport' => '对端媒体连接已中断',
+          'revoked' => '对端已撤销授权',
+          'identity' => '对端未能验证设备身份',
+          _ => '对端已结束会话',
+        }, notifyPeer: false);
       case 'rtc.offer':
       case 'rtc.answer':
         final offer = f['type'] == 'rtc.offer';
@@ -673,6 +781,8 @@ class RtcSession extends ChangeNotifier {
         }
       case 'disconnected':
         await finish('连接已中断');
+      case 'projectionReply':
+        if (_canProject && m['text'] is String) _projection.reply(m['text']);
       case 'terminal':
         if (terminalAvailable && m['wire'] is String) {
           terminal.receive(m['wire']);
@@ -685,6 +795,10 @@ class RtcSession extends ChangeNotifier {
         microphoneGate.didStop();
         notifyListeners();
       case 'extension':
+        if (m['label'] == projectionChannel) {
+          if (_projectionNegotiated) _projection.channel(m['open'] == true);
+          return;
+        }
         if (m['label'] == terminalChannel) {
           if (m['open'] == false && _terminalRequested) _terminalFaulted = true;
           terminal.setConnected(
@@ -714,6 +828,9 @@ class RtcSession extends ChangeNotifier {
         notifyListeners();
       case 'stats':
         if (!ready || m['generation'] != generation) return;
+        if (_offerProjection && _screenDrawn && m['videoSent'] is bool) {
+          _projection.sample(sent: m['videoSent']);
+        }
         final old = metrics['path'];
         final last = _lastTelemetryReceived;
         metrics = {
@@ -802,6 +919,7 @@ class RtcSession extends ChangeNotifier {
       'profile_requests': false,
       'live_permissions': true,
       'extensions': [
+        if (_offerProjection) projectionChannel,
         if (_offerTerminal) terminalChannel,
         if (grants.contains('view')) 'media.telemetry',
       ],
@@ -819,6 +937,8 @@ class RtcSession extends ChangeNotifier {
         (body['extensions'] as List?)?.contains(terminalChannel) == true;
     _peerTelemetry =
         (body['extensions'] as List?)?.contains('media.telemetry') == true;
+    _peerProjection =
+        (body['extensions'] as List?)?.contains(projectionChannel) == true;
     livePermissions = body['live_permissions'] == true;
     quality = body['profile_requests'] == true;
   }
@@ -826,6 +946,7 @@ class RtcSession extends ChangeNotifier {
   Future<void> _maybeSelect() async {
     if (host && _peerReady && _readySent && _selectId == null) {
       _selectId = newId();
+      if (_projectionNegotiated) await command('projectionArm');
       await _wire('media.select', {'format': _format}, id: _selectId);
     }
   }
@@ -929,7 +1050,7 @@ class RtcSession extends ChangeNotifier {
   }
 
   Future<void> _active() async {
-    if (ready) return;
+    if (ready || ended) return;
     final current = await client.getDevice(peer),
         pin = client.trustedPeers[peer];
     if (current['revoked'] != false ||
@@ -937,11 +1058,17 @@ class RtcSession extends ChangeNotifier {
         current['key_version'] != pin?['key_version']) {
       throw StateError('设备身份已改变');
     }
+    if (ended) return;
     final negotiated = await command('play');
+    if (ended) return;
     micNegotiated = negotiated is Map && negotiated['microphone'] == true;
     deadline.cancel();
     ready = true;
-    status = host ? '正在共享屏幕' : '已连接';
+    if (_offerProjection) {
+      _projection.activate(negotiated: _projectionNegotiated);
+    }
+    if (host) unawaited(_drawScreen());
+    status = host ? '正在共享屏幕 · 对端仅可观看' : '已连接';
     notifyListeners();
     await _openTerminalChannel();
   }
@@ -1166,14 +1293,29 @@ class RtcSession extends ChangeNotifier {
   }
 
   void fail(String reason) {
-    if (!ended) unawaited(finish(reason));
+    if (!ended) {
+      final unsupported =
+          awaitingCapture ||
+          reason.contains('H.264') ||
+          reason.contains('编码') ||
+          reason.contains('共享');
+      unawaited(
+        finish(reason, wireReason: unsupported ? 'unsupported' : 'transport'),
+      );
+    }
   }
 
-  Future<void> finish(String reason, {bool notifyPeer = true}) async {
+  Future<void> finish(
+    String reason, {
+    bool notifyPeer = true,
+    String wireReason = 'user',
+  }) async {
     if (ended) return;
     _captureLifecycle?.dispose();
     microphoneGate.close();
     ended = true;
+    _projection.close();
+    _latestScreen = null;
     ready = false;
     metrics = {};
     _telemetryClock.stop();
@@ -1184,11 +1326,18 @@ class RtcSession extends ChangeNotifier {
     if (!(_fileAck?.isCompleted ?? true)) _fileAck!.complete();
     notifyListeners();
     if (notifyPeer) {
-      unawaited(
-        socket
-            .closeSession(sid, peer, generation: generation)
-            .then<void>((_) {}, onError: (Object _) {}),
-      );
+      final notify = host && !_hostAcceptSent
+          ? socket.reject(
+              invite,
+              reason: wireReason == 'user' ? 'declined' : wireReason,
+            )
+          : socket.closeSession(
+              sid,
+              peer,
+              generation: generation,
+              reason: wireReason,
+            );
+      unawaited(notify.then<void>((_) {}, onError: (Object _) {}));
     }
     if (host) {
       try {

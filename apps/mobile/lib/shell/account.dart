@@ -7,6 +7,7 @@ import 'package:flutter/services.dart' show PlatformException;
 import '../core/native/native_bridge.dart';
 import '../core/protocol/mobile_client.dart';
 import '../session/rtc_session.dart';
+import 'incoming_policy.dart';
 
 String friendly(Object e) {
   if (e is ProtocolException) {
@@ -44,16 +45,6 @@ const scopeNames = {
   'terminal': '远程终端',
 };
 
-const _desktopScopes = [
-  'view',
-  'audio',
-  'input',
-  'clipboard.read',
-  'clipboard.write',
-  'file.read',
-  'file.write',
-];
-
 const _buildControlUrl = String.fromEnvironment('CONTROL_URL');
 
 class Account extends ChangeNotifier {
@@ -86,7 +77,37 @@ class Account extends ChangeNotifier {
   final _early = <Json>[];
   StreamSubscription<Json>? sub;
   Timer? _retry, _wakeTimer;
-  String? _pendingSid;
+  String? _pendingSid, _pendingPeer;
+  IncomingMode incomingMode = IncomingMode.disabled;
+  int _policyRevision = 0;
+  bool savingIncomingMode = false;
+
+  Future<void> setIncomingMode(IncomingMode next) async {
+    final owner = api;
+    if (owner == null || savingIncomingMode || next == incomingMode) return;
+    savingIncomingMode = true;
+    // A policy change withdraws outstanding consent even while storage is busy.
+    incomingMode = IncomingMode.disabled;
+    _policyRevision++;
+    _withdraw();
+    final room = session;
+    if (room?.host == true &&
+        !room!.ended &&
+        (next == IncomingMode.disabled || room.awaitingCapture)) {
+      unawaited(room.finish('本机已关闭屏幕共享'));
+    }
+    notifyListeners();
+    try {
+      await remember(scoped('incoming'), jsonEncode({'mode': next.name}));
+      if (api == owner) incomingMode = next;
+    } finally {
+      if (api == owner) {
+        savingIncomingMode = false;
+        notifyListeners();
+      }
+    }
+  }
+
   Completer<void>? _cancelApproval;
   Future<bool> Function(
     String name,
@@ -375,6 +396,7 @@ class Account extends ChangeNotifier {
           }),
         );
       };
+      incomingMode = savedIncomingMode(await read(scoped('incoming')));
       identity = device;
       await reconnect();
       await _stored;
@@ -456,6 +478,10 @@ class Account extends ChangeNotifier {
       _retry?.cancel();
       socket = s;
       online = true;
+      final live = session;
+      if (live != null && live.ready && !live.ended) {
+        unawaited(_revalidateLive(owner, live));
+      }
       notice = '';
       sub = s.frames.listen(
         (f) {
@@ -479,12 +505,35 @@ class Account extends ChangeNotifier {
     }
   }
 
+  Future<void> _revalidateLive(MobileClient owner, RtcSession live) async {
+    try {
+      final current = await owner.getDevice(live.peer);
+      final pin = owner.trustedPeers[live.peer];
+      if (current['revoked'] != false ||
+          pin == null ||
+          current['key_version'] != pin['key_version'] ||
+          current['public_key'] != pin['public_key']) {
+        throw StateError('设备身份已改变');
+      }
+    } catch (_) {
+      if (api == owner && session == live && !live.ended) {
+        await live.finish('无法确认会话授权，请重新连接', notifyPeer: false);
+      }
+    }
+  }
+
   void _lostSignal(SignalConnection connection) {
     if (socket != connection) return;
     _withdraw();
     online = false;
     socket = null;
-    session?.fail('信令连接已断开');
+    final room = session;
+    if (room != null &&
+        !room.ended &&
+        (!room.ready || connection.accessRevoked)) {
+      final message = connection.accessRevoked ? '会话授权已撤销' : '信令连接已断开，请重新连接';
+      unawaited(room.finish(message, notifyPeer: false));
+    }
     notifyListeners();
     _scheduleRetry();
   }
@@ -510,9 +559,22 @@ class Account extends ChangeNotifier {
   }
 
   Future<void> _frame(Json f) async {
-    if (f['type'] == 'session.close' && f['sid'] == _pendingSid) _withdraw();
+    if (f['type'] == 'session.close' && f['sid'] == _pendingSid) {
+      _withdraw();
+      final room = session;
+      if (room?.sid == f['sid'] && room!.awaitingCapture) {
+        await room.finish('对方已取消请求', notifyPeer: false);
+        return;
+      }
+    }
     if (f['type'] == 'presence') {
       final p = f['payload'];
+      if (p['state'] == 'offline') {
+        final peer = p['device_id'];
+        if (peer == _pendingPeer) _withdraw();
+        if (peer == _outgoingPeer) _outgoingOffline = true;
+        await session?.peerOffline(peer);
+      }
       final index = devices.indexWhere((d) => d['device_id'] == p['device_id']);
       if (index >= 0) {
         devices[index] = {...devices[index], 'presence': p['state']};
@@ -525,41 +587,60 @@ class Account extends ChangeNotifier {
     if (f['type'] == 'session.invite') {
       final s = socket, owner = api;
       if (s == null || owner == null) return;
-      if (session?.ended == false || _inviting) {
+      if (incomingMode == IncomingMode.disabled ||
+          session?.ended == false ||
+          _inviting) {
         await s.reject(f);
         return;
       }
       _inviting = true;
       _pendingSid = f['sid'];
+      _pendingPeer = f['from'];
       final canceled = Completer<void>();
       _cancelApproval = canceled;
+      final revision = _policyRevision;
       final deadline = Timer(
         DateTime.parse(f['payload']['expires_at']).difference(DateTime.now()),
         _withdraw,
       );
       try {
         final d = await owner.getDevice(f['from']);
-        // Mobile OS grants screen viewing and explicit file/clipboard exchange.
-        // Neither platform offers general injection into another app.
-        final grants = (f['payload']['scopes'] as List)
-            .cast<String>()
-            .where(
-              (g) => [
-                'view',
-                'audio',
-                'file.read',
-                'file.write',
-                'clipboard.read',
-                'clipboard.write',
-              ].contains(g),
-            )
-            .toList();
-        if (canceled.isCompleted || s != socket) return;
-        final same = d['account_id'] == owner.accountId;
-        if (!same &&
-            !(await approve?.call(d['display_name'], grants, canceled.future) ??
-                false)) {
-          if (!canceled.isCompleted && s == socket) await s.reject(f);
+        if (d['revoked'] != false ||
+            d['device_id'] != f['from'] ||
+            d['key_version'] != f['key_version'] ||
+            f['to'] != identity?.id ||
+            owner.accountId == null ||
+            !await verifySignedFrame(f, d['public_key'])) {
+          if (s == socket) await s.reject(f, reason: 'untrusted');
+          return;
+        }
+        final acl = await owner.getAcl(f['to']);
+        final entry = (acl['entries'] as List)
+            .cast<Json>()
+            .where((e) => e['viewer_device_id'] == f['from'])
+            .firstOrNull;
+        final access = incomingAccess(
+          mode: incomingMode,
+          sameAccount: d['account_id'] == owner.accountId,
+          hasGrant: f['payload']['grant_id'] != null,
+          requested: List<String>.from(f['payload']['scopes']),
+          aclScopes: entry == null ? null : List<String>.from(entry['scopes']),
+        );
+        if (s != socket) return;
+        if (canceled.isCompleted ||
+            access.decision == IncomingDecision.reject ||
+            (access.decision == IncomingDecision.ask &&
+                !(await approve?.call(
+                      d['display_name'],
+                      access.scopes,
+                      canceled.future,
+                    ) ??
+                    false)) ||
+            revision != _policyRevision) {
+          if (s == socket &&
+              (!canceled.isCompleted || revision != _policyRevision)) {
+            await s.reject(f);
+          }
           return;
         }
         if (canceled.isCompleted || s != socket) return;
@@ -567,13 +648,21 @@ class Account extends ChangeNotifier {
           f,
           host: true,
           peerName: d['display_name'],
-          accepted: grants,
+          peerPlatform: d['platform'],
+          accepted: access.scopes,
         );
+      } catch (e) {
+        if (s == socket && !canceled.isCompleted && session?.sid != f['sid']) {
+          try {
+            await s.reject(f);
+          } catch (_) {}
+        }
+        rethrow;
       } finally {
         deadline.cancel();
         _withdraw();
         _cancelApproval = null;
-        _pendingSid = null;
+        _pendingSid = _pendingPeer = null;
         _early.clear();
         _inviting = false;
       }
@@ -587,18 +676,29 @@ class Account extends ChangeNotifier {
   }
 
   bool _inviting = false;
+  String? _outgoingPeer;
+  bool _outgoingOffline = false;
   Future<void> invite(Json peer, {Json? grant}) => _invite(
     peer,
     grant == null
-        ? _desktopScopes
+        ? ordinaryViewerScopes(peer['platform'])
         : List<String>.from(grant['scopes'])
               .where(
-                (scope) =>
-                    _desktopScopes.contains(scope) || scope == 'terminal',
+                const {
+                  ...screenScopes,
+                  ...fileScopes,
+                  ...clipboardScopes,
+                  'terminal',
+                }.contains,
               )
               .toList(),
     grantId: grant?['grant_id'],
   );
+
+  Future<void> inviteFiles(Json peer) =>
+      _invite(peer, const ['view', ...fileScopes]);
+  Future<void> inviteClipboard(Json peer) =>
+      _invite(peer, const ['view', ...clipboardScopes]);
 
   Future<void> inviteTerminal(Json peer) async {
     // v1 requires view for the RTC handshake. Keyboard, clipboard and file
@@ -626,6 +726,8 @@ class Account extends ChangeNotifier {
     final s = socket;
     if (s == null) throw StateError('正在连接信令服务，请稍后重试');
     _inviting = true;
+    _outgoingPeer = peer['device_id'];
+    _outgoingOffline = false;
     try {
       final f = await s.invite(
         peer['device_id'],
@@ -634,8 +736,15 @@ class Account extends ChangeNotifier {
         grantId: grantId,
       );
       if (socket != s) return;
-      await _open(f, host: false, peerName: peer['display_name']);
+      if (_outgoingOffline) throw StateError('对方设备已离线，请重新连接');
+      await _open(
+        f,
+        host: false,
+        peerName: peer['display_name'],
+        peerPlatform: peer['platform'],
+      );
     } finally {
+      _outgoingPeer = null;
       _inviting = false;
       _early.clear();
     }
@@ -645,6 +754,7 @@ class Account extends ChangeNotifier {
     Json f, {
     required bool host,
     required String peerName,
+    required String? peerPlatform,
     List<String>? accepted,
   }) async {
     final room = RtcSession(
@@ -653,6 +763,7 @@ class Account extends ChangeNotifier {
       invite: f,
       host: host,
       peerName: peerName,
+      peerPlatform: peerPlatform,
     );
     session?.removeListener(notifyListeners);
     session = room;
@@ -747,6 +858,9 @@ class Account extends ChangeNotifier {
     socket = null;
     _accountNamespace = null;
     _deviceRegistered = connecting = refreshing = online = false;
+    incomingMode = IncomingMode.disabled;
+    savingIncomingMode = false;
+    _policyRevision++;
     _early.clear();
     devices = [];
     code = wake = null;

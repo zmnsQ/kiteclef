@@ -3,8 +3,11 @@ package tech.zmns.kiteclef
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -15,6 +18,7 @@ import android.os.*
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** One foreground capture for one user-approved session. A process restart
  * always requires the system selector and a new media projection token. */
@@ -25,6 +29,30 @@ internal class ScreenShareService : Service() {
         var onStarted: ((String?) -> Unit)? = null
         var onFrame: ((ByteArray) -> Unit)? = null
         var onEnded: ((String) -> Unit)? = null
+
+        fun boundedJpeg(frame: ByteArray): ByteArray {
+            require(frame.size in 4..4_194_304)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(frame, 0, frame.size, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            require(bounds.outMimeType == "image/jpeg" && w in 1..1280 && h in 1..1280)
+            if (frame.size <= 49152 && w * h <= 921600) return frame
+            var bitmap = checkNotNull(BitmapFactory.decodeByteArray(frame, 0, frame.size))
+            try {
+                var scale = minOf(1.0, sqrt(921600.0 / (w * h)))
+                while (true) {
+                    val width = (bitmap.width * scale).toInt().coerceAtLeast(1)
+                    val height = (bitmap.height * scale).toInt().coerceAtLeast(1)
+                    val resized = Bitmap.createScaledBitmap(bitmap, width, height, true)
+                    if (resized !== bitmap) { bitmap.recycle(); bitmap = resized }
+                    val output = ByteArrayOutputStream()
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 65, output))
+                    if (output.size() <= 49152) return output.toByteArray()
+                    scale = 0.72
+                }
+            } finally { bitmap.recycle() }
+        }
     }
     private val main = Handler(Looper.getMainLooper())
     private lateinit var worker: HandlerThread
@@ -35,10 +63,19 @@ internal class ScreenShareService : Service() {
     private var last = 0L
     private val delivering = AtomicBoolean()
     @Volatile private var stopped = false
+    private val screenOff = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_SCREEN_OFF && !stopped) {
+                onEnded?.invoke("屏幕已锁定，共享已停止")
+                stopSelf()
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?) = null
     override fun onCreate() {
         super.onCreate()
+        registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF))
         worker = HandlerThread("rd.screen.capture").also { it.start() }
         frames = Handler(worker.looper)
     }
@@ -61,6 +98,7 @@ internal class ScreenShareService : Service() {
             return START_NOT_STICKY
         }
         try {
+            check(!(getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceLocked) { "设备已锁定" }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channelId = "remote-screen-share"
             val builder = if (Build.VERSION.SDK_INT >= 26) {
@@ -160,6 +198,7 @@ internal class ScreenShareService : Service() {
     }
     override fun onDestroy() {
         stopped = true
+        unregisterReceiver(screenOff)
         projection?.unregisterCallback(projectionCallback)
         display?.release()
         reader?.let { it.setOnImageAvailableListener(null, null); frames.post { it.close() } }

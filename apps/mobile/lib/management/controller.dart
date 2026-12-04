@@ -307,16 +307,26 @@ class ManagementController extends ChangeNotifier {
 
   final transfers = <FileTransfer>[], rules = <PortRule>[];
   final library = <File>[];
-  List<NativePeripheral> peripherals = [];
   String? error;
   Future<void> _operations = Future.value();
   Future<void> _writes = Future.value();
   int _pendingEvents = 0;
   String? get peerName => _room?.ended == false ? _room?.peerName : null;
   int get pendingOffers => transfers
-      .where((t) => !t.upload && t.state == TransferState.awaiting)
+      .where(
+        (t) =>
+            t.peer == _room?.peer &&
+            !t.upload &&
+            t.state == TransferState.awaiting,
+      )
       .length;
   bool get canSend => _room != null && _allows(_room!, true);
+  bool get canReceive => _room != null && _allows(_room!, false);
+  bool hasFileAccess(RtcSession room) =>
+      identical(_room, room) && (canSend || canReceive);
+  bool canForwardPads(RtcSession room) =>
+      identical(_room, room) && pads.canForward;
+
   bool _allows(RtcSession s, bool send) =>
       !identical(_draining, s) &&
       !s.ended &&
@@ -970,11 +980,6 @@ class ManagementController extends ChangeNotifier {
   Future<void> removeRule(PortRule rule) async {
     rules.remove(rule);
     await _persist();
-    _changed();
-  }
-
-  Future<void> refreshPeripherals() async {
-    peripherals = await NativeBridge.peripherals();
     _changed();
   }
 

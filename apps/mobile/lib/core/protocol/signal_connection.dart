@@ -36,6 +36,7 @@ class SignalConnection {
   List<String> wakeTargets = const [];
   Stream<Json> get frames => _events.stream;
   bool get isOpen => !_closed;
+  bool get accessRevoked => _socket.closeCode == WebSocketStatus.policyViolation;
   void _removeExpired() {
     final now = DateTime.now();
     _usedIds.removeWhere((_, end) => !end.isAfter(now));
@@ -354,7 +355,7 @@ class _Transcript {
       host: f['to'],
       mode: p['mode'],
       scopes: List<String>.from(p['scopes']),
-      expires: _expires(p, const Duration(minutes: 1)),
+      expires: _expires(p, const Duration(minutes: 5)),
       inviteHash: await frameHash(f),
     );
   }

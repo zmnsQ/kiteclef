@@ -240,6 +240,21 @@ void main() {
     return r;
   }
 
+  test('offline presence only releases the matching unaccepted room', () async {
+    for (final isHost in [false, true]) {
+      final waiting = room(isHost);
+      await waiting.peerOffline(newId());
+      expect(waiting.ended, isFalse);
+      await waiting.peerOffline(waiting.peer);
+      expect(waiting.ended, isTrue);
+      final connected = room(isHost);
+      await connected.connect(live: false);
+      await connected.peerOffline(connected.peer);
+      expect(connected.ready, isTrue);
+      expect(connected.ended, isFalse);
+    }
+  });
+
   test(
     'telemetry requires negotiated view, control channel and current session',
     () async {

@@ -69,8 +69,7 @@ class StreamWorkbench extends StatefulWidget {
     this.session = const WorkbenchSession(),
     this.onInput,
     this.onControl,
-    this.onGamepad,
-    this.gamepadFeedback,
+    this.sessionActions,
     this.loadConfig,
     this.saveConfig,
     this.loadLocalLayout,
@@ -82,8 +81,7 @@ class StreamWorkbench extends StatefulWidget {
   final bool practice;
   final WorkbenchSession session;
   final WorkbenchDispatch? onInput, onControl;
-  final Future<void> Function(Uint8List)? onGamepad;
-  final Stream<Uint8List>? gamepadFeedback;
+  final Widget? sessionActions;
   final LoadConfig? loadConfig;
   final SaveConfig? saveConfig;
   final Future<String?> Function()? loadLocalLayout;
@@ -100,8 +98,7 @@ class _WorkbenchState extends State<StreamWorkbench>
     with WidgetsBindingObserver {
   late final touch = TouchSurface(_input);
   final pad = VirtualPad();
-  Timer? heartbeat;
-  StreamSubscription<Uint8List>? rumble;
+  final settingsChanges = ValueNotifier(0);
   Set<int> mapped = {};
   final overlayKeys = <String, int>{};
   final activeHid = <int>{};
@@ -112,17 +109,19 @@ class _WorkbenchState extends State<StreamWorkbench>
   String lastAction = '';
   String? error;
   Future<void> inputQueue = Future.value();
-  Future<void> padQueue = Future.value();
-  int inputEpoch = 0, padEpoch = 0;
+  int inputEpoch = 0;
   WorkbenchSession get s => widget.session;
   bool allowed(String capability) =>
       s.ready && s.capabilities.contains(capability) && !suspended;
   bool get inputEnabled =>
       widget.practice || (allowed('input') && widget.onInput != null);
-  bool get binaryPad =>
-      !widget.practice && allowed('gamepad') && widget.onGamepad != null;
   bool canControl(String cap) =>
       !widget.practice && allowed(cap) && widget.onControl != null;
+
+  bool get hasSettings =>
+      inputEnabled ||
+      widget.sessionActions != null ||
+      s.capabilities.any(canControl);
 
   @override
   void initState() {
@@ -138,7 +137,6 @@ class _WorkbenchState extends State<StreamWorkbench>
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky),
     );
     _restore();
-    _subscribe();
   }
 
   Future<void> _restore() async {
@@ -154,29 +152,16 @@ class _WorkbenchState extends State<StreamWorkbench>
     }
   }
 
-  void _subscribe() {
-    rumble?.cancel();
-    rumble = widget.gamepadFeedback?.listen((b) {
-      final strength = pad.rumble(b);
-      if (strength > 0 && binaryPad && haptics) {
-        unawaited(
-          strength > .6
-              ? HapticFeedback.mediumImpact()
-              : HapticFeedback.lightImpact(),
-        );
-      }
-    }, onError: _error);
-  }
-
   @override
   void didUpdateWidget(StreamWorkbench oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.gamepadFeedback != widget.gamepadFeedback) _subscribe();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) settingsChanges.value++;
+    });
     if (oldWidget.session.sessionKey != s.sessionKey ||
         (oldWidget.session.ready && !s.ready) ||
         oldWidget.practice != widget.practice) {
       inputEpoch++;
-      padEpoch++;
       _clearLocal();
       touch.newSession();
     } else {
@@ -190,20 +175,7 @@ class _WorkbenchState extends State<StreamWorkbench>
         overlayKeys.clear();
         activeHid.clear();
         mapped = {};
-        if (!binaryPad) pad.clear();
-      }
-      final hadPad =
-          oldWidget.session.ready &&
-          oldWidget.session.capabilities.contains('gamepad') &&
-          oldWidget.onGamepad != null;
-      if (hadPad && !binaryPad) {
-        padEpoch++;
-        heartbeat?.cancel();
-        pad.disconnect();
-      } else if (!hadPad && binaryPad && padShown) {
-        mapped = {};
-        _keys();
-        _connectPad();
+        pad.clear();
       }
     }
   }
@@ -215,17 +187,11 @@ class _WorkbenchState extends State<StreamWorkbench>
       suspended = true;
     } else {
       suspended = false;
-      if (padShown && binaryPad) _connectPad();
     }
   }
 
   void _clearLocal() {
-    heartbeat?.cancel();
-    if (pad.connected) {
-      pad.disconnect();
-    } else {
-      pad.clear();
-    }
+    pad.clear();
     mapped = {};
     overlayKeys.clear();
     activeHid.clear();
@@ -236,7 +202,6 @@ class _WorkbenchState extends State<StreamWorkbench>
     if (activeHid.isNotEmpty) {
       _input('input.state', {'keys': <int>[], 'buttons': <String>[]});
     }
-    if (pad.connected) _gamepadFrame(pad.disconnect());
     _clearLocal();
   }
 
@@ -244,7 +209,7 @@ class _WorkbenchState extends State<StreamWorkbench>
   void dispose() {
     _release();
     WidgetsBinding.instance.removeObserver(this);
-    rumble?.cancel();
+    settingsChanges.dispose();
     unawaited(SystemChrome.setPreferredOrientations(DeviceOrientation.values));
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     super.dispose();
@@ -255,21 +220,13 @@ class _WorkbenchState extends State<StreamWorkbench>
     setState(() => error = value.toString());
   }
 
-  void _enqueue(Future<void> Function() run, {bool gamepad = false}) {
-    final version = gamepad ? padEpoch : inputEpoch;
-    final queue = gamepad ? padQueue : inputQueue;
-    final next = queue
+  void _enqueue(Future<void> Function() run) {
+    final version = inputEpoch;
+    inputQueue = inputQueue
         .then((_) async {
-          if (version == (gamepad ? padEpoch : inputEpoch)) await run();
+          if (version == inputEpoch) await run();
         })
-        .catchError((Object issue) {
-          _error(issue);
-        });
-    if (gamepad) {
-      padQueue = next;
-    } else {
-      inputQueue = next;
-    }
+        .catchError((Object issue) => _error(issue));
   }
 
   void _input(String type, Map<String, dynamic> data) {
@@ -291,20 +248,6 @@ class _WorkbenchState extends State<StreamWorkbench>
     if (sink != null) _enqueue(() => sink(type, data));
   }
 
-  void _gamepadFrame(Uint8List bytes) {
-    final sink = widget.onGamepad;
-    if (binaryPad && sink != null) _enqueue(() => sink(bytes), gamepad: true);
-  }
-
-  void _connectPad() {
-    if (!binaryPad || pad.connected) return;
-    _gamepadFrame(pad.connect());
-    heartbeat?.cancel();
-    heartbeat = Timer.periodic(const Duration(milliseconds: 400), (_) {
-      if (binaryPad && pad.connected) _gamepadFrame(pad.state());
-    });
-  }
-
   void _keys() {
     final next = {...overlayKeys.values, ...mapped};
     for (final usage in activeHid.difference(next)) {
@@ -319,13 +262,8 @@ class _WorkbenchState extends State<StreamWorkbench>
   }
 
   void _applyPad() {
-    if (binaryPad) {
-      _connectPad();
-      _gamepadFrame(pad.state());
-    } else {
-      mapped = pad.mappedKeys;
-      _keys();
-    }
+    mapped = pad.mappedKeys;
+    _keys();
     setState(() {});
   }
 
@@ -389,8 +327,6 @@ class _WorkbenchState extends State<StreamWorkbench>
         keysShown = true;
         padShown = false;
       });
-    } else if (padShown) {
-      _connectPad();
     }
   }
 
@@ -446,147 +382,156 @@ class _WorkbenchState extends State<StreamWorkbench>
       context: context,
       isScrollControlled: true,
       backgroundColor: const Color(0xfff8f5f2),
-      builder: (context) {
-        void command(String cap, String type, Map<String, dynamic> p) {
-          Navigator.pop(context);
-          unawaited(_control(cap, type, p));
-        }
+      builder: (context) => ListenableBuilder(
+        listenable: settingsChanges,
+        builder: (context, _) {
+          void command(String cap, String type, Map<String, dynamic> p) {
+            Navigator.pop(context);
+            unawaited(_control(cap, type, p));
+          }
 
-        return SafeArea(
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(context).height * .9,
-            ),
-            child: ListView(
-              shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(22, 16, 22, 16),
-              children: [
-                Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        '会话设置',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w700,
+          return SafeArea(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(context).height * .9,
+              ),
+              child: ListView(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(22, 16, 22, 16),
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '会话设置',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w700,
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: '关闭设置',
-                      onPressed: () => Navigator.pop(context),
-                      icon: const Icon(Icons.close),
-                    ),
-                  ],
-                ),
-                _OptionRow('画质', [
-                  for (final item in [
-                    ('smooth', '流畅'),
-                    ('hd', '高清'),
-                    ('qhd', '超清'),
-                    ('uhd', '原画'),
-                  ])
-                    ChoiceChip(
-                      label: Text(item.$2),
-                      selected: s.quality == item.$1,
-                      onSelected: canControl('quality')
-                          ? (_) => command('quality', 'media.profile.request', {
-                              'preset': item.$1,
-                            })
-                          : null,
-                    ),
-                ]),
-                _OptionRow('帧率', [
-                  for (final rate in [30, 60, 90, 120, 144])
-                    ChoiceChip(
-                      label: Text('$rate'),
-                      selected: s.targetFps == rate,
-                      onSelected: canControl('fps')
-                          ? (_) =>
-                                command('fps', 'media.fps.set', {'fps': rate})
-                          : null,
-                    ),
-                ]),
-                ListTile(
-                  leading: const Icon(Icons.desktop_windows_outlined),
-                  title: const Text('切换屏幕'),
-                  subtitle: Text(
-                    s.displays.isEmpty
-                        ? '当前会话未提供屏幕列表'
-                        : s.displays[s.displayId] ?? '选择目标屏幕',
-                  ),
-                  trailing: PopupMenuButton<String>(
-                    enabled: canControl('display') && s.displays.isNotEmpty,
-                    tooltip: '显示器',
-                    onSelected: (id) => command('display', 'display.select', {
-                      'display_id': id,
-                    }),
-                    itemBuilder: (_) => [
-                      for (final d in s.displays.entries)
-                        PopupMenuItem(value: d.key, child: Text(d.value)),
+                      IconButton(
+                        tooltip: '关闭设置',
+                        onPressed: () => Navigator.pop(context),
+                        icon: const Icon(Icons.close),
+                      ),
                     ],
                   ),
-                ),
-                for (final (cap, type, title, icon, enabled) in [
-                  (
-                    'microphone',
-                    'microphone.set',
-                    '麦克风',
-                    Icons.mic_none_rounded,
-                    s.microphone,
-                  ),
-                  (
-                    'mute',
-                    'mute.set',
-                    '远端静音',
-                    Icons.volume_off_outlined,
-                    s.mute,
-                  ),
-                  (
-                    'privacy',
-                    'privacy.set',
-                    '远端防窥黑屏',
-                    Icons.visibility_off_outlined,
-                    s.privacy,
-                  ),
-                ])
-                  SwitchListTile(
-                    secondary: Icon(icon),
-                    title: Text(title),
-                    value: enabled,
-                    onChanged: canControl(cap)
-                        ? (v) => command(cap, type, {'enabled': v})
-                        : null,
-                  ),
-                ListTile(
-                  leading: const Icon(Icons.content_paste),
-                  title: const Text('发送本机剪贴板'),
-                  enabled: canControl('clipboard.write'),
-                  onTap: canControl('clipboard.write')
-                      ? () {
-                          Navigator.pop(context);
-                          unawaited(_clipboard());
-                        }
-                      : null,
-                ),
-                StatefulBuilder(
-                  builder: (_, refresh) => SwitchListTile(
-                    secondary: const Icon(Icons.vibration),
-                    title: const Text('手柄触觉反馈'),
-                    value: haptics,
-                    onChanged: (v) {
-                      setState(() => haptics = v);
-                      refresh(() {});
-                    },
-                  ),
-                ),
-              ],
+                  if (!hasSettings) Text(s.ready ? '当前会话仅可观看' : s.status),
+                  if (canControl('quality'))
+                    _OptionRow('画质', [
+                      for (final item in [
+                        ('smooth', '流畅'),
+                        ('hd', '高清'),
+                        ('qhd', '超清'),
+                        ('uhd', '原画'),
+                      ])
+                        ChoiceChip(
+                          label: Text(item.$2),
+                          selected: s.quality == item.$1,
+                          onSelected: canControl('quality')
+                              ? (_) => command(
+                                  'quality',
+                                  'media.profile.request',
+                                  {'preset': item.$1},
+                                )
+                              : null,
+                        ),
+                    ]),
+                  if (canControl('fps'))
+                    _OptionRow('帧率', [
+                      for (final rate in [30, 60, 90, 120, 144])
+                        ChoiceChip(
+                          label: Text('$rate'),
+                          selected: s.targetFps == rate,
+                          onSelected: canControl('fps')
+                              ? (_) => command('fps', 'media.fps.set', {
+                                  'fps': rate,
+                                })
+                              : null,
+                        ),
+                    ]),
+                  if (canControl('display') && s.displays.isNotEmpty)
+                    ListTile(
+                      leading: const Icon(Icons.desktop_windows_outlined),
+                      title: const Text('切换屏幕'),
+                      subtitle: Text(s.displays[s.displayId] ?? '选择目标屏幕'),
+                      trailing: PopupMenuButton<String>(
+                        tooltip: '显示器',
+                        onSelected: (id) => command(
+                          'display',
+                          'display.select',
+                          {'display_id': id},
+                        ),
+                        itemBuilder: (_) => [
+                          for (final d in s.displays.entries)
+                            PopupMenuItem(value: d.key, child: Text(d.value)),
+                        ],
+                      ),
+                    ),
+                  for (final (cap, type, title, icon, enabled) in [
+                    (
+                      'microphone',
+                      'microphone.set',
+                      '麦克风',
+                      Icons.mic_none_rounded,
+                      s.microphone,
+                    ),
+                    (
+                      'mute',
+                      'mute.set',
+                      '远端静音',
+                      Icons.volume_off_outlined,
+                      s.mute,
+                    ),
+                    (
+                      'privacy',
+                      'privacy.set',
+                      '远端防窥黑屏',
+                      Icons.visibility_off_outlined,
+                      s.privacy,
+                    ),
+                  ])
+                    if (canControl(cap))
+                      SwitchListTile(
+                        secondary: Icon(icon),
+                        title: Text(title),
+                        value: enabled,
+                        onChanged: canControl(cap)
+                            ? (v) => command(cap, type, {'enabled': v})
+                            : null,
+                      ),
+                  if (canControl('clipboard.write'))
+                    ListTile(
+                      leading: const Icon(Icons.content_paste),
+                      title: const Text('发送本机剪贴板'),
+                      onTap: canControl('clipboard.write')
+                          ? () {
+                              Navigator.pop(context);
+                              unawaited(_clipboard());
+                            }
+                          : null,
+                    ),
+                  if (widget.sessionActions != null) widget.sessionActions!,
+                  if (inputEnabled)
+                    StatefulBuilder(
+                      builder: (_, refresh) => SwitchListTile(
+                        secondary: const Icon(Icons.vibration),
+                        title: const Text('触控反馈'),
+                        value: haptics,
+                        onChanged: (v) {
+                          setState(() => haptics = v);
+                          refresh(() {});
+                        },
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
-    if (mounted && padShown) _connectPad();
   }
 
   Widget _canvas() => LayoutBuilder(
@@ -707,7 +652,6 @@ class _WorkbenchState extends State<StreamWorkbench>
       padShown = !padShown;
       keysShown = false;
     });
-    if (padShown) _connectPad();
     _tactile();
   }
 
@@ -782,16 +726,13 @@ class _WorkbenchState extends State<StreamWorkbench>
               mainAxisSize: MainAxisSize.min,
               children: [
                 if (hud) ...[
-                  if (box.maxWidth >= 620)
+                  if (box.maxWidth >= 620 && canControl('quality'))
                     PopupMenuButton<String>(
                       tooltip: '切换画质',
-                      enabled: canControl('quality'),
-                      icon: Icon(
+                      icon: const Icon(
                         Icons.high_quality_outlined,
                         size: 21,
-                        color: canControl('quality')
-                            ? Colors.white
-                            : Colors.white24,
+                        color: Colors.white,
                       ),
                       onSelected: (value) => _control(
                         'quality',
@@ -812,16 +753,15 @@ class _WorkbenchState extends State<StreamWorkbench>
                           ),
                       ],
                     ),
-                  if (box.maxWidth >= 720 && s.displays.isNotEmpty)
+                  if (box.maxWidth >= 720 &&
+                      canControl('display') &&
+                      s.displays.isNotEmpty)
                     PopupMenuButton<String>(
                       tooltip: '切换屏幕',
-                      enabled: canControl('display'),
-                      icon: Icon(
+                      icon: const Icon(
                         Icons.desktop_windows_outlined,
                         size: 18,
-                        color: canControl('display')
-                            ? Colors.white
-                            : Colors.white24,
+                        color: Colors.white,
                       ),
                       onSelected: (id) => _control(
                         'display',
@@ -837,7 +777,7 @@ class _WorkbenchState extends State<StreamWorkbench>
                           ),
                       ],
                     ),
-                  if (!tiny)
+                  if (!tiny && canControl('microphone'))
                     _tool(
                       s.microphone ? Icons.mic : Icons.mic_off_outlined,
                       '麦克风',
@@ -848,8 +788,9 @@ class _WorkbenchState extends State<StreamWorkbench>
                           : null,
                       active: s.microphone,
                     ),
-                  _tool(Icons.tune_rounded, '会话设置', _settings),
-                  _tool(Icons.dashboard_customize_outlined, '编辑键位', _edit),
+                  if (hasSettings) _tool(Icons.tune_rounded, '会话设置', _settings),
+                  if (inputEnabled)
+                    _tool(Icons.dashboard_customize_outlined, '编辑键位', _edit),
                 ],
                 _tool(
                   hud ? Icons.unfold_less_rounded : Icons.unfold_more_rounded,
@@ -909,12 +850,13 @@ class _WorkbenchState extends State<StreamWorkbench>
             ),
           Container(width: 1, height: 17, color: Colors.white24),
           const SizedBox(width: 4),
-          _tool(
-            Icons.sports_esports_outlined,
-            '虚拟手柄',
-            inputEnabled || binaryPad ? _togglePad : null,
-            active: padShown,
-          ),
+          if (widget.practice)
+            _tool(
+              Icons.sports_esports_outlined,
+              '虚拟手柄',
+              _togglePad,
+              active: padShown,
+            ),
           _tool(
             Icons.keyboard_outlined,
             '虚拟键位',
@@ -935,7 +877,7 @@ class _WorkbenchState extends State<StreamWorkbench>
         SafeArea(
           child: Stack(
             children: [
-              if (padShown && (binaryPad || inputEnabled))
+              if (padShown && widget.practice)
                 Positioned.fill(
                   top: 50,
                   bottom: 48,
@@ -957,7 +899,7 @@ class _WorkbenchState extends State<StreamWorkbench>
               if (keysShown && inputEnabled)
                 Positioned.fill(top: 48, bottom: 48, child: _deck()),
               Positioned(left: 12, right: 12, top: 7, child: _top()),
-              if (hud)
+              if (hud && inputEnabled)
                 Align(
                   alignment: Alignment.bottomCenter,
                   child: Padding(
@@ -965,12 +907,12 @@ class _WorkbenchState extends State<StreamWorkbench>
                     child: _dock(),
                   ),
                 ),
-              if (hud && padShown)
+              if (hud && widget.practice && padShown)
                 Positioned(
                   left: 18,
                   bottom: 8,
                   child: Text(
-                    binaryPad ? '虚拟手柄' : '键鼠映射',
+                    '键鼠映射',
                     style: const TextStyle(color: Colors.white70, fontSize: 11),
                   ),
                 ),
