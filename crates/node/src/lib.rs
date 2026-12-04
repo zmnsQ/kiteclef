@@ -460,7 +460,7 @@ impl Node {
             "FORBIDDEN: incoming sessions disabled"
         );
         let approval_sid = if host { Some(id(p, "sid")?) } else { None };
-        let login = self.login.as_ref().context("login required")?.clone();
+        let mut login = self.login.as_ref().context("login required")?.clone();
         if login.guest {
             ensure!(host, "FORBIDDEN: guest cannot control other devices");
             ensure!(
@@ -480,6 +480,10 @@ impl Node {
         }
         let peer = id(p, "peer_id")?;
         let device = login.control.get_device(peer).await?;
+        // Existing mobile transcripts validate a one-minute invitation even on
+        // an instance that advertises a longer desktop approval window.
+        login.invite_ttl_seconds =
+            session::peer_invite_ttl(login.invite_ttl_seconds, &device.platform);
         let public = device.public_key.clone();
         login.pairings.check(peer, &public)?;
         let has_grant = if host {
@@ -596,6 +600,7 @@ impl Node {
                 peer,
                 public: public.clone(),
                 version: device.key_version,
+                peer_platform: device.platform.clone(),
                 persistent_peer: device.account_id == login.account && !has_grant,
                 login,
                 host,

@@ -13,37 +13,55 @@ Future<void> showViewerDisplays(
   BuildContext context,
   DeskController d, {
   String Function()? renderInfo,
+  bool virtualControls = false,
 }) => showDialog<void>(
   context: context,
-  builder: (_) => ViewerDisplays(d, renderInfo: renderInfo),
+  builder: (_) => ViewerDisplays(
+    d,
+    renderInfo: renderInfo,
+    virtualControls: virtualControls,
+  ),
 );
 
 class ViewerDisplays extends StatefulWidget {
-  const ViewerDisplays(this.d, {this.renderInfo, super.key});
+  const ViewerDisplays(
+    this.d, {
+    this.renderInfo,
+    this.virtualControls = false,
+    super.key,
+  });
+  final bool virtualControls;
   final String Function()? renderInfo;
   final DeskController d;
   @override
   State<ViewerDisplays> createState() => _ViewerDisplaysState();
 }
 
-enum _Source { common, viewer, host }
-
 class _ViewerDisplaysState extends State<ViewerDisplays>
     with WidgetsBindingObserver {
   static const _screenChannel = MethodChannel(
     'dev.remotedesktop/session-window',
   );
-  _Source source = _Source.common;
   (int, int)? viewerPixels;
   static const bitrates = [3, 8, 15, 30, 50, 80, 150];
-  int screenRead = 0, bitrateMbps = 0;
-  String? screenAvailability;
+  int screenRead = 0;
+  int? get manualBits {
+    final bits = d.appliedRemoteProfile?['bitrate'];
+    return d.manualBitrate &&
+            d.appliedBitrateMode == 'manual' &&
+            bits is int &&
+            bits > 0 &&
+            bits <= d.maxProfileBitrate
+        ? bits
+        : null;
+  }
+
   DeskController get d => widget.d;
   late final String? sid = d.sid;
   late final String? peer = d.peer;
-  bool vddTab = false, busy = false, matchAspect = true;
+  bool busy = false, matchAspect = true;
   bool wasAuthorized = false;
-  DisplayMode? requested, virtualMode;
+  DisplayMode? virtualMode;
   Obj? info;
   String? error;
   bool get live =>
@@ -64,14 +82,8 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     wasAuthorized = canList;
-    final bits = d.appliedRemoteProfile?['bitrate'];
-    if (d.appliedBitrateMode == 'manual' &&
-        bits is int &&
-        bitrates.contains(bits ~/ 1000000)) {
-      bitrateMbps = bits ~/ 1000000;
-    }
     d.addListener(_updated);
-    if (canList && macMirror) unawaited(_run(_list));
+    if (canList) unawaited(_run(_list));
   }
 
   @override
@@ -111,7 +123,6 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
     if (mounted && attempt == screenRead && pixels != viewerPixels) {
       setState(() {
         viewerPixels = pixels;
-        screenAvailability = null;
       });
     }
   }
@@ -125,12 +136,9 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
 
   void _updated() {
     final authorized = canList;
-    final needsLoad = (vddTab || macMirror) && !wasAuthorized && authorized;
+    final needsLoad = !wasAuthorized && authorized;
     wasAuthorized = authorized;
     setState(() {
-      if (!d.manualBitrate || bitrateMbps * 1000000 > d.maxProfileBitrate) {
-        bitrateMbps = 0;
-      }
       if (!authorized) {
         info = null;
         virtualMode = null;
@@ -160,32 +168,15 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
     if (mounted && canList) info = result;
   }
 
-  Future<void> _checkNewScreen() async {
-    final pixels = viewerPixels;
-    if (!canList || pixels == null) return;
-    await _run(() async {
-      final result = await d.active('virtual_display.list', {
-        'target': 'host',
-        'width': pixels.$1,
-        'height': pixels.$2,
-        'fps': 60,
-      });
-      if (!mounted || !live || pixels != viewerPixels) return;
-      final supported =
-          result['configurable'] == true &&
-          displayModes(result['supported_modes'])
-              .any((m) => m.width == pixels.$1 && m.height == pixels.$2);
-      screenAvailability = supported
-          ? '主机可以创建这个尺寸。请重新连接，将此屏幕加入本场协商。'
-          : '主机当前不能为此屏幕创建镜像。';
-    });
-  }
-
-  Future<void> _changeVdd({DisplayMode? create, String? remove}) async {
+  Future<void> _changeVdd({
+    DisplayMode? create,
+    String? remove,
+    bool automatic = false,
+  }) async {
     if (!canVdd || busy) return;
-    if (macMirror && create != null) {
-      final candidates = displayModes(d.mirrorProfiles);
-      if (!candidates.contains(create)) return;
+    final previousBitrate = manualBits;
+    if (create != null) {
+      if (macMirror && !displayModes(d.mirrorProfiles).contains(create)) return;
       await _run(() async {
         final snapshot = await d.active('virtual_display.list', {
           'target': 'host',
@@ -197,35 +188,42 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
         info = snapshot;
         if (snapshot['configurable'] != true ||
             !displayModes(snapshot['supported_modes']).contains(create)) {
-          error = '主机当前不能创建所选尺寸和刷新率的镜像。';
+          error = '主机当前不能创建所选虚拟屏。';
+        } else if (!macMirror && snapshot['leased_display_id'] != null) {
+          error = '请先在显示器管理中移除本场已创建的虚拟屏。';
         }
       });
       if (!mounted || !canVdd || error != null) return;
     }
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(
-          create != null ? (macMirror ? '创建本场主机镜像？' : '创建本场虚拟屏？') : '移除此虚拟屏？',
-        ),
-        content: Text(
-          create != null
-              ? '${create.width} × ${create.height} · ${create.fps} Hz。创建后切换采集，断开连接时自动移除。'
-              : '主机会移除本场创建的虚拟屏并恢复采集。',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text(create != null ? '确认创建' : '确认移除'),
-          ),
-        ],
-      ),
-    );
-    if (!mounted || !canVdd || confirmed != true) return;
+    final confirmed =
+        automatic ||
+        await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: Text(
+                  create != null
+                      ? (macMirror ? '创建本场主机镜像？' : '创建本场虚拟屏？')
+                      : '移除此虚拟屏？',
+                ),
+                content: Text(
+                  create != null
+                      ? '${create.width} × ${create.height} · ${create.fps} Hz。创建后切换采集，断开连接时自动移除。'
+                      : '主机会移除本场创建的虚拟屏并恢复采集。',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: Text(create != null ? '确认创建' : '确认移除'),
+                  ),
+                ],
+              ),
+            ) ==
+            true;
+    if (!mounted || !canVdd || !confirmed) return;
     if (macMirror &&
         create != null &&
         !displayModes(d.mirrorProfiles).contains(create)) {
@@ -244,29 +242,25 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
           if (macMirror) 'mirror': true,
         });
         if (mounted && live) {
-          if (macMirror) {
-            final applied = displayModes([r['profile']]).firstOrNull;
-            if (r['selected'] == true && applied != null) {
-              d.alert(
-                '已切换主机镜像 · ${applied.width} × ${applied.height} · ${applied.fps} FPS',
-                kind: NoticeKind.success,
-              );
-              if (d.manualBitrate && bitrateMbps > 0) {
-                await d.requestProfile({
-                  'width': applied.width,
-                  'height': applied.height,
-                  'fps': applied.fps,
-                  'bitrate': bitrateMbps * 1000000,
-                });
-              }
-            } else {
-              error = '主机尚未确认镜像采集，请查看当前显示器状态。';
-            }
+          final applied = displayModes([r['profile']]).firstOrNull;
+          if (r['selected'] != true || applied == null) {
+            error = '主机尚未确认虚拟屏的采集分辨率。';
           } else {
+            d.appliedRemoteProfile = Map<String, dynamic>.from(r['profile']);
+            d.appliedBitrateMode = null;
+            d.changed();
             d.alert(
-              r['selected'] == true ? '已切换到虚拟显示器' : '主机已完成创建',
+              '已切换虚拟屏 · 串流 ${applied.width} × ${applied.height}',
               kind: NoticeKind.success,
             );
+            if (d.manualBitrate && previousBitrate != null) {
+              await d.requestProfile({
+                'width': applied.width,
+                'height': applied.height,
+                'fps': applied.fps,
+                'bitrate': previousBitrate,
+              });
+            }
           }
         }
       } else if (remove != null) {
@@ -274,6 +268,11 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
           'target': 'host',
           'display_id': remove,
         });
+        if (mounted && live) {
+          d.appliedRemoteProfile = null;
+          d.appliedBitrateMode = null;
+          d.changed();
+        }
       }
       await _list();
     });
@@ -353,231 +352,199 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
     );
   }
 
-  List<Widget> _profile() {
-    final codec = d.confirmedVideoCodec;
-    final encoding = Text('本场编码 · ${codec?.label ?? '未上报'}');
-    final legacy = !d.extendedProfiles;
-    final advertised = displayModes(d.profileFormats)
-        .where((m) => m.width > 320)
-        .toList();
-    final catalog = legacy
-        ? legacyDisplayPresets.keys
-              .where((m) => d.profileFormats == null || advertised.contains(m))
-              .toList()
-        : advertised;
-    final mirror = macMirror ? displayModes(d.mirrorProfiles) : <DisplayMode>[];
-    if ((!d.remoteProfiles || catalog.isEmpty) && mirror.isEmpty) {
-      return [
-        encoding,
-        if (widget.renderInfo != null) Text(widget.renderInfo!()),
-        const Text('主机未提供可切换的串流档位。'),
-      ];
+  List<DisplayMode> get _direct {
+    if (!d.remoteProfiles) return const [];
+    final reported = displayModes(d.profileFormats).where((m) => m.width > 320);
+    if (d.extendedProfiles) {
+      final screen = d.nativeDisplaySize;
+      final width = screen?['width'], height = screen?['height'];
+      final sizes = screen?['capture_sizes'];
+      return reported.where((mode) {
+        if (width is! int || height is! int) return true;
+        if (mode.width > width || mode.height > height) return false;
+        if (mode.width == width && mode.height == height) return true;
+        return sizes is! List ||
+            sizes.isEmpty ||
+            sizes.whereType<Map>().any(
+              (s) => s['width'] == mode.width && s['height'] == mode.height,
+            );
+      }).toList();
     }
-    final native = d.nativeDisplaySize;
-    final appliedMbps = (d.appliedRemoteProfile?['bitrate'] as num?)
-        ?.toDouble();
-    final hidpi = {
-      if (native?['width'] is int && native?['height'] is int)
-        (native!['width'] as int, native['height'] as int),
-      if (native?['capture_sizes'] case final List sizes)
-        for (final size in sizes.whereType<Map>())
-          if (size['width'] is int && size['height'] is int)
-            (size['width'] as int, size['height'] as int),
-    };
-    final modes = {...catalog, ...mirror}
-        .where(
-          (m) => switch (source) {
-            _Source.common => const {
-              (1280, 720),
-              (1600, 900),
-              (1920, 1080),
-              (1920, 1200),
-              (2560, 1440),
-              (2560, 1600),
-              (2880, 1800),
-              (3440, 1440),
-              (3840, 2160),
-              (5120, 2880),
-            }.contains((m.width, m.height)),
-            _Source.viewer => (m.width, m.height) == viewerPixels,
-            _Source.host => hidpi.contains((m.width, m.height)),
-          },
-        )
+    return legacyDisplayPresets.keys
+        .where((m) => d.profileFormats == null || reported.contains(m))
         .toList();
-    final active = displayModes([d.appliedRemoteProfile]).firstOrNull;
-    final selected = modes.contains(requested)
-        ? requested!
-        : modes.contains(active)
-        ? active!
-        : modes.where((m) => m.fps == 60).firstOrNull ?? modes.firstOrNull;
-    final scale = native?['scale'];
-    final density = scale is num && scale > 1 ? ' · HiDPI $scale×' : '';
-    final nativeModes = catalog.where(
-      (m) => m.width == native?['width'] && m.height == native?['height'],
-    );
-    final nativeMode =
-        nativeModes.where((m) => m.fps == selected?.fps).firstOrNull ??
-        nativeModes.where((m) => m.fps == 60).firstOrNull ??
-        nativeModes.firstOrNull;
-    Future<void> apply(DisplayMode mode) => _run(
+  }
+
+  List<DisplayMode> get _virtualFormats => macMirror
+      ? displayModes(d.mirrorProfiles)
+      : info?['configurable'] == true
+      ? displayModes(info?['supported_modes'])
+      : const [];
+
+  DisplayMode? get _activeMode =>
+      displayModes([d.appliedRemoteProfile]).firstOrNull ??
+      displayModes([d.negotiatedVideoFormat]).firstOrNull;
+
+  Future<void> _applyDirect(DisplayMode mode, int? bits) async {
+    if (!_direct.contains(mode)) return;
+    await _run(
       () => d.requestProfile(
-        legacy
-            ? {'preset': legacyDisplayPresets[mode]}
-            : {
+        d.extendedProfiles
+            ? {
                 'width': mode.width,
                 'height': mode.height,
                 'fps': mode.fps,
-                if (d.manualBitrate && bitrateMbps > 0)
-                  'bitrate': bitrateMbps * 1000000,
-              },
+                if (d.manualBitrate && bits != null) 'bitrate': bits,
+              }
+            : {'preset': legacyDisplayPresets[mode]},
       ),
     );
-    return [
-      encoding,
-      if (widget.renderInfo != null) ...[
-        Text(widget.renderInfo!(), style: const TextStyle(color: muted)),
-        const SizedBox(height: 12),
-      ],
-      Wrap(
-        spacing: 8,
-        runSpacing: 4,
-        children: [
-          for (final (group, label) in [
-            (_Source.viewer, '主控端屏幕'),
-            (_Source.host, '被控端 HiDPI'),
-            (_Source.common, '常见尺寸'),
-          ])
-            ChoiceChip(
-              label: Text(label),
-              selected: source == group,
-              onSelected: busy || d.awaitingProfile
-                  ? null
-                  : (_) => setState(() {
-                      source = group;
-                      requested = null;
-                    }),
-            ),
-        ],
+  }
+
+  List<Widget> _profile() {
+    final direct = _direct, vdd = _virtualFormats, active = _activeMode;
+    final native = d.nativeDisplaySize;
+    final host = native?['width'] is int && native?['height'] is int
+        ? (native!['width'] as int, native['height'] as int)
+        : null;
+    final hidpi = <(int, int)>{
+      ?host,
+      if (native?['capture_sizes'] case final List sizes)
+        for (final s in sizes.whereType<Map>())
+          if (s['width'] is int && s['height'] is int)
+            (s['width'] as int, s['height'] as int),
+    };
+    const common = [
+      (1280, 720),
+      (1600, 900),
+      (1920, 1080),
+      (1920, 1200),
+      (2560, 1440),
+      (2560, 1600),
+      (2880, 1800),
+      (3440, 1440),
+      (3840, 2160),
+      (5120, 2880),
+    ];
+    final options = [...direct, ...vdd];
+    DisplayMode? best((int, int) size) {
+      final directMatch = direct.where(
+        (m) => m.width == size.$1 && m.height == size.$2,
+      );
+      final match = directMatch.isNotEmpty
+          ? directMatch
+          : vdd.where((m) => m.width == size.$1 && m.height == size.$2);
+      return match.where((m) => m.fps == active?.fps).firstOrNull ??
+          match.where((m) => m.fps == 60).firstOrNull ??
+          match.where((m) => m.fps <= 60).lastOrNull ??
+          match.firstOrNull;
+    }
+
+    final activeSize = active == null ? host : (active.width, active.height);
+    final enabled = live && !busy && !d.awaitingProfile;
+    final cbits = d.appliedRemoteProfile?['bitrate'];
+    final currentBitrate = d.appliedBitrateMode == 'manual' && cbits is int
+        ? '${cbits / 1000000} Mbps'
+        : '自动';
+    List<PopupMenuEntry<DisplayMode>> group(
+      String label,
+      Iterable<(int, int)> values,
+    ) => [
+      PopupMenuItem(
+        enabled: false,
+        height: 32,
+        child: Text(label, style: const TextStyle(fontSize: 12, color: muted)),
       ),
-      const SizedBox(height: 12),
-      if (source == _Source.viewer && viewerPixels != null)
-        Text('会话窗口所在屏幕  ${viewerPixels!.$1} × ${viewerPixels!.$2}'),
-      if (source == _Source.host && native != null) ...[
-        Text('主机原生像素  ${native['width']} × ${native['height']}$density'),
-        if (nativeMode != null)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton(
-              key: const Key('viewer-profile-native'),
-              onPressed: busy || d.awaitingProfile
-                  ? null
-                  : () {
-                      setState(() => requested = nativeMode);
-                      apply(nativeMode);
-                    },
-              child: Text('使用原生像素 · ${nativeMode.fps} FPS'),
+      for (final size in values)
+        if (best(size) case final mode?)
+          PopupMenuItem(
+            key: ValueKey('$label-${size.$1}-${size.$2}'),
+            value: mode,
+            enabled: direct.contains(mode) || canVdd,
+            child: Text(
+              '${streamSizeName(size)}${direct.contains(mode)
+                  ? ''
+                  : canVdd
+                  ? ' · 虚拟屏'
+                  : ' · 需主机授权'}',
             ),
           )
         else
-          const Text('本场未协商原生像素档位。', style: TextStyle(color: muted)),
-        const SizedBox(height: 12),
-      ],
-      if (selected == null)
-        Text(switch (source) {
-          _Source.viewer => '主机未报告与当前观看屏幕相同的编码档位。',
-          _Source.host => '主机未报告可用的 HiDPI 模式。',
-          _Source.common => '本场没有协商常见分辨率。',
-        })
-      else ...[
-        _modePicker(
-          'viewer-profile',
-          modes,
-          selected,
-          (m) => setState(() => requested = m),
-        ),
-        const SizedBox(height: 12),
-        if (!legacy && d.manualBitrate)
-          DropdownButtonFormField<int>(
-            key: const Key('viewer-profile-bitrate'),
-            initialValue: bitrateMbps,
-            decoration: const InputDecoration(labelText: '目标码率'),
-            items: [
-              for (final b in [
-                0,
-                ...bitrates.where((b) => b * 1000000 <= d.maxProfileBitrate),
-              ])
-                DropdownMenuItem(
-                  value: b,
-                  child: Text(b == 0 ? '自动' : '$b Mbps'),
-                ),
-            ],
-            onChanged: busy || d.awaitingProfile
-                ? null
-                : (b) => setState(() => bitrateMbps = b ?? 0),
+          PopupMenuItem(
+            enabled: false,
+            child: Text('${streamSizeName(size)} · 不可用'),
           ),
-        const SizedBox(height: 8),
-        if (catalog.contains(selected))
-          const Text(
-            '串流缩放只调整发送的画面像素，主机桌面布局保持当前设置。',
-            style: TextStyle(color: muted),
+    ];
+    return [
+      PopupMenuButton<DisplayMode>(
+        key: const Key('viewer-profile-size'),
+        enabled: enabled && options.isNotEmpty,
+        tooltip: '选择串流分辨率',
+        itemBuilder: (_) => [
+          ...group('被控端屏幕', hidpi),
+          ...group('主控端屏幕', [?viewerPixels]),
+          ...group('常见尺寸', common.where((s) => best(s) != null)),
+        ],
+        onSelected: (mode) async {
+          if (!live || d.awaitingProfile) return;
+          if (_direct.contains(mode)) {
+            await _applyDirect(mode, manualBits);
+          } else if (canVdd && _virtualFormats.contains(mode)) {
+            await _changeVdd(create: mode, automatic: true);
+          }
+        },
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('分辨率'),
+          subtitle: Text(
+            activeSize == null
+                ? '主机未上报'
+                : '${activeSize.$1} × ${activeSize.$2}',
           ),
-        if (catalog.contains(selected))
-          Align(
-            alignment: Alignment.centerLeft,
-            child: FilledButton(
-              key: const Key('viewer-profile-apply'),
-              onPressed: busy || d.awaitingProfile
-                  ? null
-                  : () => apply(selected),
-              child: Text(d.awaitingProfile ? '等待主机确认…' : '请求切换画质'),
-            ),
-          ),
-      ],
-      if (selected == null &&
-          source == _Source.viewer &&
-          macMirror &&
-          canList &&
-          viewerPixels != null) ...[
-        TextButton(
-          onPressed: busy ? null : _checkNewScreen,
-          child: const Text('检查主机是否支持此屏幕尺寸'),
+          trailing: const Icon(Icons.expand_more),
         ),
-        if (screenAvailability != null) Text(screenAvailability!),
-      ],
-      if (selected != null && mirror.contains(selected)) ...[
-        const Text('镜像会调整主机桌面布局，断开后恢复。', style: TextStyle(color: muted)),
-        if (!canVdd) const Text('需主机允许本场管理虚拟屏，并授予键鼠权限。'),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton.icon(
-            key: const Key('viewer-mirror-apply'),
-            icon: const Icon(Icons.monitor_outlined),
-            label: const Text('创建并切换主机镜像'),
-            onPressed: !canVdd || busy || d.awaitingProfile
-                ? null
-                : () => _changeVdd(create: selected),
-          ),
+      ),
+      PopupMenuButton<int>(
+        key: const Key('viewer-profile-bitrate'),
+        enabled:
+            enabled &&
+            d.manualBitrate &&
+            active != null &&
+            direct.contains(active),
+        tooltip: '选择串流码率',
+        itemBuilder: (_) => [
+          const PopupMenuItem(value: 0, child: Text('自动')),
+          for (final rate in bitrates.where(
+            (r) => r * 1000000 <= d.maxProfileBitrate,
+          ))
+            PopupMenuItem(value: rate, child: Text('$rate Mbps')),
+        ],
+        onSelected: (value) async {
+          final mode = _activeMode;
+          if (mode == null || !live || !d.manualBitrate || d.awaitingProfile) {
+            return;
+          }
+          await _applyDirect(mode, value == 0 ? null : value * 1000000);
+        },
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('码率'),
+          subtitle: Text(d.manualBitrate ? currentBitrate : '由主机管理'),
+          trailing: const Icon(Icons.expand_more),
         ),
-      ],
-      if (macMirror && info?['leased_display_id'] is String)
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            key: const Key('viewer-mirror-restore'),
-            onPressed: canVdd && !busy
-                ? () => _changeVdd(remove: info!['leased_display_id'] as String)
-                : null,
-            child: const Text('恢复主机原屏'),
-          ),
-        ),
-      if (appliedMbps != null && d.appliedBitrateMode != null)
-        Text(
-          '主机目标码率 · ${d.appliedBitrateMode == 'manual' ? '手动' : '自动'} · ${(appliedMbps / 1000000).toStringAsFixed(1)} Mbps',
-        ),
-      if (d.profileSwitchError case final error?)
-        Text(error, style: const TextStyle(color: danger)),
-      if (active != null)
+      ),
+      if (direct.isEmpty && vdd.isEmpty) const Text('主机未提供可切换的串流档位。'),
+      if (d.awaitingProfile) const Text('等待主机确认…'),
+      if (d.profileSwitchError case final e?)
+        Text(e, style: const TextStyle(color: danger)),
+      if (d.appliedRemoteProfile != null && active != null)
         Text('主机已应用 ${active.width} × ${active.height} · ${active.fps} FPS'),
+      Text(
+        '本场编码 · ${d.confirmedVideoCodec?.label ?? '未上报'}',
+        style: const TextStyle(color: muted),
+      ),
+      if (widget.renderInfo != null)
+        Text(widget.renderInfo!(), style: const TextStyle(color: muted)),
     ];
   }
 
@@ -699,7 +666,7 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: const Text('会话显示与画质'),
+    title: Text(widget.virtualControls ? '主机虚拟屏' : '画质'),
     content: SizedBox(
       width: 490,
       child: SingleChildScrollView(
@@ -710,24 +677,8 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
             if (!live)
               const Text('此会话已结束。')
             else ...[
-              if (d.remoteVirtualDisplay) ...[
-                SegmentedButton<bool>(
-                  segments: const [
-                    ButtonSegment(value: false, label: Text('串流画质')),
-                    ButtonSegment(value: true, label: Text('主机虚拟屏')),
-                  ],
-                  selected: {vddTab},
-                  onSelectionChanged: busy
-                      ? null
-                      : (v) {
-                          setState(() => vddTab = v.single);
-                          if (vddTab && canList) _run(_list);
-                        },
-                ),
-                const SizedBox(height: 16),
-              ],
               if (busy) const LinearProgressIndicator(minHeight: 2),
-              ...(vddTab && d.remoteVirtualDisplay ? _virtual() : _profile()),
+              ...(widget.virtualControls ? _virtual() : _profile()),
               if (error != null)
                 Text(error!, style: const TextStyle(color: danger)),
             ],

@@ -80,7 +80,8 @@ def main(helper):
     signal.alarm(20)
     displays = json.loads(subprocess.check_output([helper, "--displays"]))["displays"]
     d = next((d for d in displays if d["scale"] == 2 and d["refresh_hz"] >= 59.9
-              and d["width"] * d["height"] <= 3840 * 2160), None)
+              and max(d["width"],d["height"]) <= 5120
+              and d["width"] * d["height"] <= 5120 * 2880), None)
     if d is None:
         sys.exit("requires a 2x, 60 Hz display inside the supported encoder pixel budget")
     screen = d["display_id"]
@@ -89,7 +90,10 @@ def main(helper):
         assert window["scale"] == 2 and window["logical_width"] * 2 == d["width"]
         env = dict(os.environ, RD_SCREEN_FIXTURE_PID=str(owner.pid),
                    RD_SCREEN_FIXTURE_ID=str(window["window_id"]))
-        for codec, divisor in [("h264", 2), ("h264", 1), ("hevc", 1)]:
+        cases = [("h264", 2), ("hevc", 1)]
+        if d["width"] * d["height"] <= 3840 * 2160 and max(d["width"], d["height"]) <= 4096:
+            cases.insert(1, ("h264", 1))
+        for codec, divisor in cases:
             signal.alarm(30)
             measure(helper, screen, window, env, (d["width"] // divisor, d["height"] // divisor), codec)
     signal.alarm(0)

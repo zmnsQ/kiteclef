@@ -30,6 +30,11 @@ IconData platformIcon(String? os) => switch (os) {
   'android' || 'ios' => Icons.smartphone_outlined,
   _ => Icons.devices_outlined,
 };
+String shareActionLabel(String? os) => switch (os) {
+  'android' => '查看手机屏幕',
+  'ios' => '查看共享应用',
+  _ => '远程控制',
+};
 String osName(String? os) => switch (os) {
   'macos' => 'macOS',
   'linux' => 'Linux',
@@ -547,6 +552,7 @@ class _DeviceDetails extends StatelessWidget {
         name = device['display_name'] as String? ?? '设备',
         os = device['platform'] as String? ?? 'linux',
         online = device['presence'] == 'online';
+    final mobile = isMobileShareHost(os);
     final hasSession = d.sid != null;
     final session = d.sid;
     final sessionPeer = d.peer;
@@ -574,7 +580,7 @@ class _DeviceDetails extends StatelessWidget {
         return;
       }
       if (!online) {
-        action(context, () => d.wake(id));
+        if (!mobile) action(context, () => d.wake(id));
         return;
       }
       showPair(context, d, device);
@@ -607,12 +613,16 @@ class _DeviceDetails extends StatelessWidget {
             title: d.isSessionHost
                 ? '本机被控中'
                 : d.ready
-                ? '远控中'
+                ? mobile
+                      ? '观看中'
+                      : '远控中'
                 : '正在连接',
             message: d.isSessionHost
                 ? '${d.visitorName} 正在访问本机'
                 : d.ready
-                ? '本机正在控制 $name'
+                ? mobile
+                      ? '正在观看 $name 的共享画面'
+                      : '本机正在控制 $name'
                 : '正在连接 $name',
             actionLabel: '断开所有远控',
             onAction: () {
@@ -634,22 +644,32 @@ class _DeviceDetails extends StatelessWidget {
                 ? '已建立远程连接'
                 : '正在建立远程连接'
           : online
-          ? '${osName(os)} · 可远程连接'
+          ? os == 'android'
+                ? 'Android · 屏幕共享'
+                : os == 'ios'
+                ? 'iOS · 应用画面共享'
+                : '${osName(os)} · 可远程连接'
           : '设备离线',
       primaryLabel: isLocal || (matched && d.isSessionHost)
           ? '本机远程协助'
           : outgoing
-          ? '显示远控窗口'
+          ? mobile
+                ? '显示观看窗口'
+                : '显示远控窗口'
           : online
-          ? '远程控制'
+          ? shareActionLabel(os)
+          : mobile
+          ? '设备离线'
           : '远程开机',
       heroIcon: isLocal
           ? Icons.desktop_mac_rounded
           : Icons.cast_connected_rounded,
-      onPrimary: isLocal || matched || !online || canOpen ? control : null,
+      onPrimary: isLocal || matched || (!online && !mobile) || canOpen
+          ? control
+          : null,
       notice: note,
       deviceActions: [
-        if (!isLocal)
+        if (!isLocal && !mobile)
           DeviceStageAction(
             '远程开机',
             Icons.power_settings_new_rounded,
@@ -667,7 +687,7 @@ class _DeviceDetails extends StatelessWidget {
               ? showIdentity(context, d)
               : _showRemoteIdentity(context, d, device),
         ),
-        if (!isLocal && d.supportsAccountCapabilities)
+        if (!isLocal && !mobile && d.supportsAccountCapabilities)
           DeviceStageAction(
             '已记住的工具授权',
             Icons.rule_folder_outlined,
@@ -689,24 +709,28 @@ class _DeviceDetails extends StatelessWidget {
           key: const Key('nav-settings'),
         ),
       ],
-      dock: [
-        dockAction('文件传输', Icons.folder_outlined, 'files'),
-        dockAction('融合桌面', Icons.filter_none_rounded, 'seamless'),
-        dockAction('终端', Icons.terminal_rounded, 'terminal'),
-        dockAction('端口映射', Icons.device_hub_outlined, 'ports'),
-      ],
-      moreActions: [
-        DeviceStageAction(
-          '观看模式（仅看屏）',
-          Icons.visibility_outlined,
-          canOpen && !hasSession ? () => tool('watch') : null,
-          key: const Key('device-watch'),
-        ),
-        dockAction('外设与 USB/IP', Icons.usb_rounded, 'usb'),
-        dockAction('麦克风与手柄', Icons.sports_esports_outlined, 'avinput'),
-        dockAction('游戏键位工作室', Icons.gamepad_outlined, 'gaming'),
-      ],
-      below: d.wakeJobs[id] == null
+      dock: mobile
+          ? const []
+          : [
+              dockAction('文件传输', Icons.folder_outlined, 'files'),
+              dockAction('融合桌面', Icons.filter_none_rounded, 'seamless'),
+              dockAction('终端', Icons.terminal_rounded, 'terminal'),
+              dockAction('端口映射', Icons.device_hub_outlined, 'ports'),
+            ],
+      moreActions: mobile
+          ? const []
+          : [
+              DeviceStageAction(
+                '观看模式（仅看屏）',
+                Icons.visibility_outlined,
+                canOpen && !hasSession ? () => tool('watch') : null,
+                key: const Key('device-watch'),
+              ),
+              dockAction('外设与 USB/IP', Icons.usb_rounded, 'usb'),
+              dockAction('麦克风与手柄', Icons.sports_esports_outlined, 'avinput'),
+              dockAction('游戏键位工作室', Icons.gamepad_outlined, 'gaming'),
+            ],
+      below: mobile || d.wakeJobs[id] == null
           ? null
           : Text(
               wakeLabel(d.wakeJobs[id]),
@@ -740,6 +764,18 @@ Future<void> showPair(
   final peer = device['device_id'] as String;
   final grant = assistance?['grant'] as Map?;
   final tool = forFile ? 'files' : forTool;
+  final platform = device['platform'] as String?;
+  final mobile = isMobileShareHost(platform);
+  if (mobile &&
+      (device['presence'] == 'offline' && grant == null ||
+          (tool != null && tool != 'watch'))) {
+    message(
+      context,
+      device['presence'] == 'offline' ? '手机当前离线' : '此设备仅支持观看共享画面',
+      kind: NoticeKind.warning,
+    );
+    return;
+  }
   final capability = grant == null && capabilityScopes.containsKey(tool)
       ? tool
       : null;
@@ -781,7 +817,8 @@ Future<void> showPair(
   try {
     final connecting = target.connect(
       device: peer,
-      grants: requested,
+      grants: mobile ? requested.intersection({'view'}) : requested,
+      platform: platform,
       mode: 'builtin.rtc',
       fallback: false,
       grantId: grant?['grant_id'] as String?,
@@ -809,6 +846,7 @@ Future<void> showPair(
           .record(device['display_name'] as String? ?? '远程设备', incoming: false);
     }
   } catch (e) {
+    if (e is RpcFailure && e.code == 'CANCELLED') return;
     target.openFilesOnConnect = false;
     target.openToolOnConnect = null;
     if (context.mounted) {

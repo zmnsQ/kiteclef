@@ -14,6 +14,10 @@ import '../rpc/node_rpc_client.dart';
 part 'tool_sessions.dart';
 
 typedef NodeStarter = Future<NodeTransport> Function(NodeConfig);
+// Current Android MediaProjection and iOS ReplayKit hosts publish video only.
+bool isMobileShareHost(String? platform) =>
+    platform == 'android' || platform == 'ios';
+
 const allScopes = [
   'view',
   'audio',
@@ -406,11 +410,11 @@ class DeskController extends ChangeNotifier {
   bool extendedProfiles = false;
   bool remoteVirtualDisplay = false, virtualDisplayAuthorized = false;
   Obj? appliedRemoteProfile, nativeDisplaySize;
-  VideoCodec? _negotiatedVideoCodec;
+  Obj? negotiatedVideoFormat;
   VideoCodec? get confirmedVideoCodec {
     final profile = isSessionHost ? capture['profile'] : appliedRemoteProfile;
     return (profile is Map ? VideoCodec.fromWire(profile['codec']) : null) ??
-        _negotiatedVideoCodec;
+        VideoCodec.fromWire(negotiatedVideoFormat?['codec']);
   }
 
   int maxProfileBitrate = 120000000;
@@ -771,6 +775,10 @@ class DeskController extends ChangeNotifier {
       _tools.values.any((t) => t._hasVisit);
   String? sessionRole, sessionCapability;
   int sessionAttempt = 0;
+  String? viewingPlatform;
+  bool get viewingMobile => isMobileShareHost(viewingPlatform);
+  Timer? _projectionDeadline;
+  static const projectionConnectTimeout = Duration(seconds: 75);
   Set<String> accountCapabilities = {};
   bool? gamepadAuto;
   bool supportsAccountCapabilities = false;
@@ -823,6 +831,9 @@ class DeskController extends ChangeNotifier {
   }
 
   void _resetSession() {
+    _projectionDeadline?.cancel();
+    _projectionDeadline = null;
+    viewingPlatform = null;
     inputDegradedReason = null;
     _inputNoticeDismissed = false;
     openToolOnConnect = null;
@@ -862,7 +873,7 @@ class DeskController extends ChangeNotifier {
     proof = {};
     _displayCapabilities({});
     appliedRemoteProfile = null;
-    _negotiatedVideoCodec = null;
+    negotiatedVideoFormat = null;
     appliedBitrateMode = null;
     profileSwitchError = null;
     _profileReply?.cancel();
@@ -1417,6 +1428,7 @@ class DeskController extends ChangeNotifier {
     String? approval,
     String? grantId,
     String? capability,
+    String? platform,
   }) async {
     if (!signedIn && approval == null) {
       throw const RpcFailure('UNAUTHENTICATED', '请先登录再发起远控');
@@ -1424,6 +1436,15 @@ class DeskController extends ChangeNotifier {
     if (connecting || ready || (invite != null && approval == null)) {
       throw const RpcFailure('CONFLICT', '请先完成当前连接或审批');
     }
+    final targetPlatform =
+        platform ??
+        devices.where((e) => e['device_id'] == device).firstOrNull?['platform']
+            as String?;
+    final mobile = approval == null && isMobileShareHost(targetPlatform);
+    if (mobile && (capability != null || !grants.contains('view'))) {
+      throw const RpcFailure('UNSUPPORTED', '这台移动设备仅支持观看共享画面');
+    }
+    final requested = mobile ? {'view'} : grants;
     final knownKey = paired(device);
     if (knownKey != null && key != null && knownKey != key) {
       throw const RpcFailure('IDENTITY_MISMATCH', '这台设备的身份已变化，连接已停止。');
@@ -1441,7 +1462,8 @@ class DeskController extends ChangeNotifier {
     sessionCapability =
         capability ??
         (approval != null ? (invite?['capability'] as String?) : null);
-    sessionAttempt++;
+    final attempt = ++sessionAttempt;
+    viewingPlatform = approval == null ? targetPlatform : null;
     if (approval != null) {
       peerDisplayName = invite?['peer_name'] as String?;
       inboundStarted = DateTime.now();
@@ -1454,31 +1476,48 @@ class DeskController extends ChangeNotifier {
             as String?;
     connecting = true;
     peer = device;
-    scopes = {...grants};
-    approvedScopes.addAll(grants);
+    scopes = {...requested};
+    approvedScopes.addAll(requested);
     proof = {};
     _displayCapabilities({});
     appliedRemoteProfile = null;
-    _negotiatedVideoCodec = null;
+    negotiatedVideoFormat = null;
     appliedBitrateMode = null;
     profileSwitchError = null;
     _profileReply?.cancel();
     _profileReply = null;
     error = null;
     if (approval != null) sid = approval;
+    if (mobile) {
+      _projectionDeadline = Timer(projectionConnectTimeout, () {
+        if (_epoch != epoch || sessionAttempt != attempt || !connecting) return;
+        unawaited(disconnect().catchError((Object _) {}));
+        alert('连接手机超时。请打开手机上的筝序，确认屏幕共享后重试。', kind: NoticeKind.warning);
+      });
+    }
     changed();
     try {
       final res = await call(approval == null ? 'connect' : 'approve', {
         'peer_id': device,
         'pinned_key': ?key,
-        'scopes': grants.toList(),
+        'scopes': requested.toList(),
         'capability': ?sessionCapability,
         'preferred': mode,
         'allow_fallback': fallback,
         'sid': ?approval,
         'grant_id': ?grantId,
       });
-      if (epoch != _epoch || _closedSids.contains(res['sid'])) return;
+      if (epoch != _epoch) return;
+      if (attempt != sessionAttempt || (!connecting && !ready)) {
+        // Local cancel can precede the connect RPC response. Close only its sid.
+        final stale = res['sid'];
+        if (stale is String && !_closedSids.contains(stale) && sid != stale) {
+          _rememberClosed(stale);
+          await call('disconnect', {'sid': stale, 'generation': 1});
+        }
+        throw const RpcFailure('CANCELLED', '连接已取消');
+      }
+      if (_closedSids.contains(res['sid'])) return;
       if (config.bidirectional && res['role'] != expectedRole) {
         throw const RpcFailure('INVALID_MESSAGE', '会话方向与请求不符');
       }
@@ -1486,7 +1525,12 @@ class DeskController extends ChangeNotifier {
       invite = null;
       _claimPending(sid!);
     } catch (e) {
-      if (epoch == _epoch) _resetSession();
+      if (epoch != _epoch ||
+          attempt != sessionAttempt ||
+          (!connecting && !ready)) {
+        throw const RpcFailure('CANCELLED', '连接已取消');
+      }
+      _resetSession();
       if (e is RpcFailure && e.code == 'IDENTITY_MISMATCH') {
         throw const RpcFailure('IDENTITY_MISMATCH', '这台设备的身份已变化，连接已停止。');
       }
@@ -1507,6 +1551,13 @@ class DeskController extends ChangeNotifier {
 
   Future<void> disconnect() async {
     final id = sid;
+    if (viewingMobile && connecting) {
+      if (id != null) _rememberClosed(id);
+      _resetSession();
+      changed();
+      if (id != null) await call('disconnect', {'sid': id, 'generation': 1});
+      return;
+    }
     if (id == null) return;
     await active('disconnect');
     if (sid == id) {
@@ -1754,10 +1805,14 @@ class DeskController extends ChangeNotifier {
     sid = id;
     switch (e.method) {
       case 'session.closed':
+        final expiredProjection =
+            viewingMobile && !ready && p['reason'] == 'expired';
         _rememberClosed(id);
         _resetSession();
         alert(
-          _disconnectMessage(p),
+          expiredProjection
+              ? '观看请求已过期。请打开手机上的筝序后重试，并留意系统共享提示。'
+              : _disconnectMessage(p),
           kind: switch (p['reason']) {
             'user' || 'peer closed or declined' => NoticeKind.info,
             'ice_failed' ||
@@ -1779,9 +1834,9 @@ class DeskController extends ChangeNotifier {
           );
         } else if (p case {
           'type': 'ready',
-          'payload': {'actual_format': {'codec': final codec}},
+          'payload': {'actual_format': final Obj format},
         }) {
-          _negotiatedVideoCodec = VideoCodec.fromWire(codec);
+          negotiatedVideoFormat = {...format};
         } else {
           return;
         }
@@ -1895,6 +1950,7 @@ class DeskController extends ChangeNotifier {
         micStatus = {...p};
         break;
       case 'session.ready':
+        _projectionDeadline?.cancel();
         if (p['capability'] != sessionCapability) {
           unawaited(disconnect().catchError((_) {}));
           alert('会话用途与请求不一致，连接已停止。', kind: NoticeKind.error);
@@ -2111,6 +2167,7 @@ class DeskController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _projectionDeadline?.cancel();
     _profileReply?.cancel();
     _disposed = true;
     _clearTools();

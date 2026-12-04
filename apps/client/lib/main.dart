@@ -364,7 +364,8 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
       final view = await windows
           .invokeMethod<int>('open', {
             'sid': id,
-            'title': '远程控制 · ${d.visitorName}',
+            'title':
+                '${d.viewingMobile ? '观看共享画面' : '远程控制'} · ${d.visitorName}',
             if (size != null) 'width': size.$1,
             if (size != null) 'height': size.$2,
           })
@@ -719,7 +720,9 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
             !d.isSessionHost &&
             (d.connecting || d.sid != null);
         if (outbound &&
-            (!widget.separateWindow || failedWindow != null) &&
+            (!widget.separateWindow ||
+                failedWindow != null ||
+                (d.viewingMobile && d.sid == null)) &&
             (d.sid == null || backgroundSession != d.sid)) {
           return Scaffold(
             body: SafeArea(
@@ -867,10 +870,16 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
                             child: ListTile(
                               dense: true,
                               leading: const Icon(Icons.cast_connected_rounded),
-                              title: Text('正在控制 ${d.visitorName}'),
+                              title: Text(
+                                d.viewingMobile
+                                    ? '正在观看 ${d.visitorName} 的共享画面'
+                                    : '正在控制 ${d.visitorName}',
+                              ),
                               trailing: TextButton(
                                 onPressed: showCanvas,
-                                child: const Text('显示远控窗口'),
+                                child: Text(
+                                  d.viewingMobile ? '显示观看窗口' : '显示远控窗口',
+                                ),
                               ),
                             ),
                           ),

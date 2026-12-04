@@ -21,6 +21,7 @@ pub(super) struct Options {
     pub peer: Uuid,
     pub public: String,
     pub persistent_peer: bool,
+    pub peer_platform: String,
     pub version: u32,
     pub login: Login,
     pub host: bool,
@@ -59,6 +60,13 @@ pub(super) fn invite_ttl(instance: &Value) -> i64 {
         .filter(|seconds| (60..=300).contains(seconds))
         .unwrap_or(60)
         - 10
+}
+
+pub(super) fn peer_invite_ttl(instance_ttl: i64, platform: &str) -> i64 {
+    match platform {
+        "android" | "ios" => instance_ttl.min(50),
+        _ => instance_ttl,
+    }
 }
 
 fn expiry(seconds: i64) -> Result<String> {
@@ -340,6 +348,24 @@ impl Peer {
         let tool = self.opts.capability;
         let supported = if tool.is_some() {
             vec![]
+        } else if !self.opts.host && matches!(self.opts.peer_platform.as_str(), "android" | "ios") {
+            // The released mobile screen source produces up to eight distinct
+            // frames/s. Offer its native capture format instead of inflating a
+            // phone projection into a 4K desktop encoder canvas.
+            vec![
+                Profile {
+                    width: 1280,
+                    height: 720,
+                    fps: 8,
+                    ..Profile::default()
+                }
+                .format(),
+                Profile {
+                    fps: 30,
+                    ..Profile::default()
+                }
+                .format(),
+            ]
         } else {
             desktop::legacy_formats_for(hevc)
         };
@@ -535,7 +561,12 @@ impl Peer {
                     } else {
                         Value::Null
                     };
-                    crate::profiles::answer_native(&catalog, codec, &probed)
+                    crate::profiles::answer_native(
+                        &catalog,
+                        codec,
+                        &probed,
+                        crate::profiles::offered_retina(s),
+                    )
                 } else {
                     catalog
                 }
@@ -550,7 +581,10 @@ impl Peer {
             }
             let local = pc.trickle_sdp(None).await?;
             let local = if tool.is_none() {
-                crate::profiles::offer_native(&crate::profiles::announce(&local))
+                crate::profiles::offer_native(
+                    &crate::profiles::announce(&local),
+                    cfg!(all(target_os = "macos", target_arch = "aarch64")) && hevc,
+                )
             } else {
                 local
             };
@@ -699,14 +733,19 @@ impl Peer {
         if !cfg!(any(windows, target_os = "macos")) {
             extensions.retain(|label| *label != "rd.seamless.v1");
         }
-        let local_ready = json!({
+        let mut local_ready = json!({
             "answer_hash": answer_hash,
             "profile_requests": tool.is_none() && self.opts.host && self.opts.source == "screen",
             "live_permissions": live_permissions,
-            "input_degradation": live_permissions,
-            "gamepad_hotplug": self.opts.persistent_peer && tool.is_none() && office.allowed("input"),
             "extensions": extensions,
         });
+        // Android/iOS 0.2.3 validate the ready payload with a strict schema.
+        // Only advertise these desktop capabilities to compatible peers.
+        if !matches!(self.opts.peer_platform.as_str(), "android" | "ios") {
+            local_ready["input_degradation"] = json!(live_permissions);
+            local_ready["gamepad_hotplug"] =
+                json!(self.opts.persistent_peer && tool.is_none() && office.allowed("input"));
+        }
         office
             .send(&pc, "session.ready", local_ready.clone())
             .await?;
@@ -788,12 +827,10 @@ impl Peer {
                 let codec = &current.profile.codec;
                 let preferred = if let Some(name) = &preferred_name {
                     crate::profiles::preset(name, codec).ok()
-                } else if crate::profiles::has_native_answer(&local_sdp) {
+                } else {
                     Self::current_display(current)
                         .await
                         .and_then(|d| crate::profiles::automatic(&office.formats, &d, codec, 60))
-                } else {
-                    None
                 };
                 if let Some(profile) = preferred {
                     if profile != current.profile && office.formats.contains(&profile.format()) {
@@ -981,6 +1018,9 @@ impl Peer {
             "CONFLICT: finish pending switch or disable privacy"
         );
         let mut next = office.capture.clone();
+        if method == "display.select" && !office.display.manual_bitrate {
+            next.profile = office.bitrate.requested(&next.profile);
+        }
         if let Some(id) = p.get("display_id") {
             next.display = Some(id.as_str().context("invalid display_id")?.to_owned());
         }
@@ -1045,7 +1085,19 @@ impl Peer {
                 "CAPABILITY_UNAVAILABLE: create an authorized mirror for this resolution first"
             );
         }
-        next.fit().await?;
+        let ceiling = next.profile.bitrate;
+        let automatic = match method {
+            "media.profile.set" => p.get("bitrate").is_none(),
+            _ => !office.display.manual_bitrate,
+        };
+        if automatic {
+            next.profile.bitrate = next.profile.bitrate.min(office.capture.profile.bitrate);
+        }
+        if method != "adaptive.raster" {
+            next.fit().await?;
+        } else {
+            next.profile.validate()?;
+        }
         let previous = office.capture.profile.format();
         if fmt != previous {
             office.confirm_format(pc, fmt).await?;
@@ -1054,24 +1106,39 @@ impl Peer {
         switch
             .send(SwitchCapture {
                 settings: next.clone(),
+                automatic,
                 reply,
             })
             .await
             .context("capture pipeline closed")?;
-        if let Err(e) = done.await.context("capture pipeline stopped")? {
+        let response = if method == "adaptive.raster" {
+            let mut done = done;
+            loop {
+                tokio::select! {
+                    result=&mut done => break result,
+                    raw=pc.recv_text(CTRL,Duration::from_secs(3600)) => office.control(pc,&raw?,CTRL).await?,
+                    raw=pc.recv_text(MOTION,Duration::from_secs(3600)) => office.motion(&raw?).await?,
+                }
+            }
+        } else {
+            done.await
+        };
+        if let Err(e) = response.context("capture pipeline stopped")? {
             if next.profile.format() != previous {
                 office.confirm_format(pc, previous).await?;
             }
             return Err(e);
         }
         let changed_display = office.capture.display != next.display;
+        if method == "adaptive.raster" {
+            office.bitrate.resized(office.capture.profile.clone());
+        } else {
+            office.bitrate.reset(ceiling);
+        }
         office.capture = next;
         office.display.restore = None;
         if method == "media.profile.set" {
             office.display.manual_bitrate = p.get("bitrate").is_some();
-        }
-        if method != "adaptive.bitrate" {
-            office.bitrate.reset(office.capture.profile.bitrate);
         }
         if changed_display {
             Self::refresh_profiles(office, true).await;
@@ -1297,7 +1364,10 @@ impl Peer {
             }
             return Ok(result);
         }
-        let previous = office.capture.clone();
+        let mut previous = office.capture.clone();
+        if !office.display.manual_bitrate {
+            previous.profile = office.bitrate.requested(&previous.profile);
+        }
         let (mut lease, mut result) = if mac {
             virtual_display::Lease::create_mirror(
                 &desktop::helper()?,
@@ -1375,12 +1445,20 @@ impl Peer {
         let (tx, mut media) = mpsc::channel(32);
         let mut tasks = JoinSet::new();
         let (switch, changes) = mpsc::channel(1);
+        let (keyframes, requests) = mpsc::channel(1);
+        let mut last_pli_count = 0;
+        if self.opts.host && self.opts.source == "screen" {
+            let path = pc.path().await.unwrap_or_default();
+            office.capture.profile.bitrate =
+                office.bitrate.start(office.capture.profile.bitrate, &path);
+        }
         if let Some(track) = video {
             let settings = office.capture.clone();
             let source = self.opts.source.clone();
             let tx = tx.clone();
             tasks.spawn(async move {
-                let result = rd_media::send_video(track, &source, settings, changes, tx).await;
+                let result =
+                    rd_media::send_video(track, &source, settings, changes, requests, tx).await;
                 result.map_err(|e| {
                     if e.chain().any(|cause| {
                         cause
@@ -1445,7 +1523,8 @@ impl Peer {
         let mut stats = json!({"sid":self.opts.sid,"generation":1});
         let mut report = tokio::time::interval(Duration::from_secs(1));
         let mut last_profile_change = None;
-        office.bitrate.reset(office.capture.profile.bitrate);
+        let mut last_raster = Value::Null;
+        let mut rate_pending: Option<(u64, u32, oneshot::Receiver<Result<()>>)> = None;
         let (path_tx, mut paths) = tokio::sync::watch::channel(String::new());
         if !self.opts.host {
             let control = self.opts.login.control.clone();
@@ -1543,6 +1622,17 @@ impl Peer {
                 _=report.tick() => {
                     office.display.expire();
                     stats["path"]=pc.path().await.unwrap_or(Value::Null);
+                    if self.opts.host {
+                        if let Some(pli) = stats["path"]["video_pli_count"].as_u64() {
+                            let count = pli + stats["path"]["video_fir_count"].as_u64().unwrap_or(0);
+                            if count > last_pli_count { let _ = keyframes.try_send(()); }
+                            last_pli_count = count;
+                        }
+                        if self.opts.source == "screen" {
+                            stats["video_rate"] = json!({"target_bps":office.capture.profile.bitrate,
+                                "ceiling_bps":office.bitrate.ceiling(),"effective_width":office.capture.profile.width,"effective_height":office.capture.profile.height,"last_resize":last_raster,"delivered_bps":office.bitrate.delivered_bps,"mode":if office.display.manual_bitrate {"manual"} else {"auto"}});
+                        }
+                    }
                     let now = Instant::now();
                     stats["hud"] = office.telemetry.hud(&stats["path"],now);
                     if self.opts.host && office.telemetry_enabled() {
@@ -1568,12 +1658,37 @@ impl Peer {
                             office.display.restore=Some((settings,Instant::now()));
                         }
                     }
-                    if self.opts.host && self.opts.source == "screen" && office.can_switch() {
-                        if let Some(rate) = (!office.display.manual_bitrate).then(||office.bitrate.sample(&stats["path"], &office.capture.profile, now)).flatten() {
-                            let mut adjusted = office.capture.profile.clone();
-                            adjusted.bitrate = rate;
-                            if let Err(e) = self.configure_capture(&mut office, &pc, &switch, "adaptive.bitrate", &json!(adjusted)).await {
-                                event("capture.adjustment_failed",json!({"sid":self.opts.sid,"generation":1,"bitrate":rate,"reason":e.to_string()}));
+                    // Encoder acknowledgement and a legacy helper restart can
+                    // take seconds. Keep receiving input, control and audio.
+                    if let Some((revision, rate, mut ack)) = rate_pending.take() {
+                        match ack.try_recv() {
+                            Ok(Ok(())) if revision == office.bitrate.revision => {
+                                office.capture.profile.bitrate = rate;
+                                event("capture.changed",json!({"sid":self.opts.sid,"generation":1,"settings":{
+                                    "display_id":office.capture.display,"profile":office.capture.profile,"bitrate_mode":"auto"}}));
+                            }
+                            Ok(Err(error)) => event("capture.adjustment_failed",json!({"sid":self.opts.sid,"generation":1,"bitrate":rate,"reason":error.to_string()})),
+                            Err(oneshot::error::TryRecvError::Empty) => rate_pending=Some((revision,rate,ack)),
+                            _ => {}
+                        }
+                    }
+                    if self.opts.host && self.opts.source == "screen" && office.can_switch() && !office.display.manual_bitrate && rate_pending.is_none() {
+                        if let Some(rate) = office.bitrate.sample(&stats["path"], &office.capture.profile, now) {
+                            let mut settings=office.capture.clone();
+                            settings.profile.bitrate=rate;
+                            let (reply, ack)=oneshot::channel();
+                            if switch.try_send(SwitchCapture{settings,automatic:true,reply}).is_ok() {
+                                rate_pending=Some((office.bitrate.revision,rate,ack));
+                            }
+                        } else if let Some(lower)=office.bitrate.raster(&office.capture.profile,&office.formats,now) {
+                            last_raster=json!({"width":lower.width,"height":lower.height});
+                            match self.configure_capture(&mut office,&pc,&switch,"adaptive.raster",&json!(lower)).await {
+                                Ok(_) => last_raster["applied"]=json!(true),
+                                Err(e) => {
+                                    last_raster["applied"]=json!(false);
+                                    last_raster["reason"]=json!(e.to_string());
+                                    event("capture.adjustment_failed",json!({"sid":self.opts.sid,"generation":1,"reason":e.to_string()}));
+                                }
                             }
                         }
                     }
@@ -1584,6 +1699,7 @@ impl Peer {
                     m["generation"]=json!(1);
                     let k=val(&m,"event")?.to_owned();
                     if k == "sent.video" {
+                        office.bitrate.hot=m["hot_bitrate"].as_bool().unwrap_or(false);
                         if let Some(track) = pending_audio.take() {
                             system_audio.spawn(rd_media::send_audio(track, screen, tx.clone()));
                         }
@@ -1635,7 +1751,7 @@ impl Peer {
                     last_profile_change = Some(Instant::now());
                     self.configure_capture(&mut office, &pc, &switch, "media.profile.set", &body)
                         .await?;
-                    Ok::<_, anyhow::Error>(profile)
+                    Ok::<_, anyhow::Error>(office.capture.profile.clone())
                 }
                 .await;
                 let mut reply = json!({"preset":body["preset"],"applied":result.is_ok()});
@@ -1734,7 +1850,7 @@ mod codec_preference_tests {
 
 #[cfg(test)]
 mod invitation_expiry_tests {
-    use super::{expiry, invite_ttl, until};
+    use super::{expiry, invite_ttl, peer_invite_ttl, until};
     use serde_json::json;
 
     #[test]
@@ -1746,7 +1862,13 @@ mod invitation_expiry_tests {
         ] {
             assert_eq!(invite_ttl(&legacy), 50);
         }
-        assert_eq!(invite_ttl(&json!({"max_invite_ttl_seconds": 300})), 290);
+        let current = invite_ttl(&json!({"max_invite_ttl_seconds": 300}));
+        assert_eq!(current, 290);
+        for platform in ["android", "ios"] {
+            assert_eq!(peer_invite_ttl(current, platform), 50);
+            assert_eq!(peer_invite_ttl(40, platform), 40);
+        }
+        assert_eq!(peer_invite_ttl(current, "macos"), 290);
     }
 
     #[test]

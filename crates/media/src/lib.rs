@@ -37,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdout, Command},
     sync::mpsc,
     task::JoinSet,
@@ -138,7 +138,34 @@ pub async fn preflight_screen() -> Result<()> {
     Ok(())
 }
 
+struct EncoderControl {
+    input: tokio::process::ChildStdin,
+    replies: mpsc::Receiver<(u32, bool)>,
+}
+impl EncoderControl {
+    async fn set_bitrate(&mut self, target: u32, fps: u32) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            self.input
+                .write_all(format!("rate {target} {fps}\n").as_bytes())
+                .await?;
+            while let Some((rate, applied)) = self.replies.recv().await {
+                if rate == target {
+                    ensure!(applied, "VideoToolbox rejected bitrate");
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("encoder control closed")
+        })
+        .await
+        .context("encoder bitrate acknowledgement timeout")?
+    }
+    async fn keyframe(&mut self) -> Result<()> {
+        self.input.write_all(b"keyframe\n").await?;
+        Ok(())
+    }
+}
 pub struct ScreenSource {
+    control: Option<EncoderControl>,
     child: Option<Child>,
     out: Option<ChildStdout>,
     timed: bool,
@@ -172,7 +199,14 @@ impl ScreenSource {
             &p.codec,
         ]);
         if cfg!(target_os = "macos") && !audio {
-            command.args(["--timed-output", "--encoder-stats", "--capture-timing"]);
+            command
+                .args([
+                    "--timed-output",
+                    "--encoder-stats",
+                    "--capture-timing",
+                    "--encoder-control",
+                ])
+                .stderr(std::process::Stdio::piped());
         }
         if audio {
             command.arg("--audio");
@@ -183,6 +217,24 @@ impl ScreenSource {
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()?;
+        let (ack, replies) = mpsc::channel(8);
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some((rate, ok)) = line
+                        .strip_prefix("RDC1 rate ")
+                        .and_then(|v| v.split_once(' '))
+                    {
+                        if let Ok(rate) = rate.parse::<u32>() {
+                            let _ = ack.try_send((rate, ok == "ok"));
+                        }
+                    } else {
+                        eprintln!("{line}");
+                    }
+                }
+            });
+        }
         let mut out = child.stdout.take().context("screen helper stdout")?;
         let mut magic = [0; 4];
         // The Windows sidecar trials the chosen hardware encoder before emitting
@@ -195,14 +247,22 @@ impl ScreenSource {
             if audio {
                 &magic == b"RDA1"
             } else {
-                matches!(&magic, b"RDS1" | b"RDS2" | b"RDS3" | b"RDS4")
+                matches!(&magic, b"RDS1" | b"RDS2" | b"RDS3" | b"RDS4" | b"RDS5")
             },
             "screen capture unavailable"
         );
         Ok(Self {
             timed: &magic != b"RDS1" && !audio,
-            measured: matches!(&magic, b"RDS3" | b"RDS4"),
-            capture_timing: &magic == b"RDS4",
+            measured: matches!(&magic, b"RDS3" | b"RDS4" | b"RDS5"),
+            capture_timing: matches!(&magic, b"RDS4" | b"RDS5"),
+            control: if &magic == b"RDS5" {
+                Some(EncoderControl {
+                    input: child.stdin.take().context("missing encoder control")?,
+                    replies,
+                })
+            } else {
+                None
+            },
             expected_size: (p.width, p.height),
             reaped: None,
             child: Some(child),
@@ -350,9 +410,65 @@ impl Track {
     }
 }
 
+/// The stock sample writer enqueues every fragment of a large keyframe in one
+/// turn. Pace screen RTP on its own task so control, audio and retransmissions
+/// can take the link between fragments. The packetizer stays alive across an
+/// encoder restart to preserve RTP sequence numbers and timestamps.
+struct VideoPacer {
+    packetizer: Box<dyn rtc::rtp::packetizer::Packetizer>,
+    next: tokio::time::Instant,
+}
+
+impl VideoPacer {
+    fn new(track: &Track, pt: u8) -> Result<Self> {
+        use rtc::rtp::{packetizer::new_packetizer, sequence::new_random_sequencer};
+        Ok(Self {
+            packetizer: Box::new(new_packetizer(
+                Instant::now(),
+                1200,
+                pt,
+                track.ssrc,
+                track.codec.rtp_codec.payloader()?,
+                Box::new(new_random_sequencer()),
+                90000,
+            )),
+            next: tokio::time::Instant::now(),
+        })
+    }
+
+    async fn write(
+        &mut self,
+        track: &Track,
+        data: Vec<u8>,
+        duration: Duration,
+        target: u32,
+    ) -> Result<()> {
+        use webrtc::media_stream::track_local::TrackLocal;
+        let packets = self.packetizer.packetize(
+            Instant::now(),
+            &Bytes::from(data),
+            (duration.as_secs_f64() * 90_000.) as u32,
+        )?;
+        let rate = f64::from(target.max(100_000));
+        for packet in packets {
+            let now = tokio::time::Instant::now();
+            // Bound sub-millisecond scheduling overhead at high rates without
+            // accumulating idle credits or flooding a narrow path after a pause.
+            if self.next > now + Duration::from_millis(1) {
+                tokio::time::sleep_until(self.next).await;
+            }
+            let service = Duration::from_secs_f64((packet.payload.len() + 64) as f64 * 8. / rate);
+            self.next = self.next.max(now) + service;
+            track.track.write_rtp(packet).await?;
+        }
+        Ok(())
+    }
+}
+
 /// The reader owns its length-prefixed pipe. Cancelling a select on the receiver
 /// cannot leave a partially read size or payload in the stream.
 struct LiveScreen {
+    control: Option<EncoderControl>,
     frames: mpsc::Receiver<Result<CapturedFrame>>,
     reader: tokio::task::JoinHandle<()>,
     reaped: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -364,6 +480,7 @@ impl Drop for LiveScreen {
 }
 impl LiveScreen {
     async fn stop(mut self) {
+        drop(self.control.take());
         self.reader.abort();
         let _ = (&mut self.reader).await;
         if let Some(reaped) = self.reaped.take() {
@@ -389,6 +506,7 @@ impl LiveScreen {
                 return Err(error);
             }
         };
+        let control = source.control.take();
         let (out, frames) = mpsc::channel(2);
         let (done, reaped) = tokio::sync::oneshot::channel();
         source.reaped = Some(done);
@@ -412,6 +530,7 @@ impl LiveScreen {
         });
         Ok((
             Self {
+                control,
                 frames,
                 reader,
                 reaped: Some(reaped),
@@ -420,29 +539,65 @@ impl LiveScreen {
         ))
     }
 }
+// Keep the negotiated format. On a persistently constrained path capture fewer
+// source frames, reserving bits for text and leaving room for the data channels.
+fn adaptive_capture_fps(negotiated: u32, bitrate: u32) -> u32 {
+    negotiated.min(match bitrate {
+        0..=160_000 => 6,
+        160_001..=250_000 => 8,
+        250_001..=600_000 => 12,
+        600_001..=1_300_000 => 20,
+        1_300_001..=2_200_000 => 30,
+        _ => negotiated,
+    })
+}
+
 pub async fn send_video(
     track: Track,
     source: &str,
     mut settings: CaptureSettings,
     mut changes: mpsc::Receiver<SwitchCapture>,
+    mut requests: mpsc::Receiver<()>,
     tx: mpsc::Sender<Value>,
 ) -> Result<()> {
     if source != "screen" {
         ensure!(source == "synthetic", "unknown source");
-        return stream_video(track, MotionSource::new()?, tx).await;
+        return stream_video(track, MotionSource::new()?, requests, tx).await;
     }
     let pt = track.payload_type().await?;
     let nominal_frame_time = Duration::from_nanos(1_000_000_000 / u64::from(settings.profile.fps));
-    let (initial, first) = LiveScreen::start(&settings).await?;
-    track.write(pt, first.bytes, nominal_frame_time).await?;
+    let (mut initial, first) = LiveScreen::start(&settings).await?;
+    let initial_rate = settings.profile.bitrate;
+    let mut pacer = VideoPacer::new(&track, pt)?;
+    pacer
+        .write(&track, first.bytes, nominal_frame_time, initial_rate)
+        .await?;
+    if let Some(control) = initial.control.as_mut() {
+        let fps_limit = adaptive_capture_fps(settings.profile.fps, initial_rate);
+        // A successful startup already verified --bitrate. Confirm dynamic
+        // pacing before reporting it, without delaying the first network frame.
+        if fps_limit < settings.profile.fps {
+            control.set_bitrate(initial_rate, fps_limit).await?;
+            let _ = tx.try_send(
+                json!({"event":"encoder_rate","bitrate":initial_rate,"fps_limit":fps_limit}),
+            );
+        }
+    }
     let mut last_sent = Instant::now();
     let mut rate = FrameRateWindow::default();
     rate.record(last_sent);
-    let _ = tx.try_send(json!({"event":"sent.video","count":1,"capture_epoch":0,
+    let _ = tx.try_send(json!({"event":"sent.video","count":1,"capture_epoch":0,"hot_bitrate":initial.control.is_some(),
         "source_sequence":first.source.map(|v|v.0),"source_pts_ns":first.source.map(|v|v.1),
         "pipe_pulled":first.pulled,"encode_ms":first.encode_ms,"capture_delivery_ms":first.capture_delivery_ms,"fps":null,
         "width":first.dimensions.map(|v|v.0),"height":first.dimensions.map(|v|v.1)}));
+    let mut startup_requests = 3u8;
+    let mut startup = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(800),
+        Duration::from_millis(1200),
+    );
+    startup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut active = Some(initial);
+    let mut automatic = true;
     let mut count = 1_u64;
     let mut epoch = 0u32;
     let mut starters = JoinSet::new();
@@ -450,7 +605,27 @@ pub async fn send_video(
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let data = tokio::select! {
+            _ = startup.tick(), if startup_requests > 0 => {
+                startup_requests -= 1;
+                if let Some(control) = active.as_mut().and_then(|s|s.control.as_mut()) { control.keyframe().await?; }
+                continue;
+            }
+            Some(()) = requests.recv() => {
+                if let Some(control) = active.as_mut().and_then(|s|s.control.as_mut()) { control.keyframe().await?; }
+                continue;
+            }
             Some(change) = changes.recv() => {
+                if settings.display == change.settings.display && settings.profile.format() == change.settings.profile.format() {
+                    if let Some(control) = active.as_mut().and_then(|s|s.control.as_mut()) {
+                        let p = &change.settings.profile;
+                        let limit = if change.automatic { adaptive_capture_fps(p.fps,p.bitrate) } else {p.fps};
+                        let result = control.set_bitrate(p.bitrate,limit).await;
+                        if result.is_ok() { let _ = tx.try_send(json!({"event":"encoder_rate","bitrate":p.bitrate,"fps_limit":limit})); }
+                        if result.is_ok() {settings = change.settings;automatic=change.automatic;}
+                        let _ = change.reply.send(result);
+                        continue;
+                    }
+                }
                 // Local selection takes priority over automatic reconnect.
                 starters.shutdown().await;
                 // On macOS two overlapping SCStreams for the same surface may both
@@ -462,14 +637,23 @@ pub async fn send_video(
                     if let Some(previous)=previous {previous.stop().await;}
 
                     let stream = LiveScreen::start(&change.settings).await;
-                    (change.settings, Some(change.reply), stream)
+                    (change.settings,change.automatic,Some(change.reply),stream)
                 });
                 continue;
             }
             Some(complete) = starters.join_next() => {
-                let (next, reply, result) = complete?;
+                let (next, auto, reply, result) = complete?;
                 match result {
-                    Ok((screen, first)) => {
+                    Ok((mut screen, first)) => {
+                        if auto {
+                            if let Some(c)=screen.control.as_mut() {
+                                let limit=adaptive_capture_fps(next.profile.fps,next.profile.bitrate);
+                                if limit < next.profile.fps && c.set_bitrate(next.profile.bitrate,limit).await.is_ok() {
+                                    let _=tx.try_send(json!({"event":"encoder_rate","bitrate":next.profile.bitrate,"fps_limit":limit}));
+                                }
+                            }
+                        }
+                        automatic=auto;
                         // A new helper has delivered a real access unit. Only now
                         // may we replace the old reader, even if the old screen is idle.
                         epoch+=1;
@@ -484,7 +668,7 @@ pub async fn send_video(
                             let _ = reply.send(Err(error));
                             if active.is_none() {
                                 let restore=settings.clone();
-                                starters.spawn(async move {let stream=LiveScreen::start(&restore).await;(restore,None,stream)});
+                                starters.spawn(async move {let stream=LiveScreen::start(&restore).await;(restore,automatic,None,stream)});
                             }
                         }
                         continue;
@@ -507,19 +691,24 @@ pub async fn send_video(
                 let same = settings.clone();
                 starters.spawn(async move {
                     let stream = LiveScreen::start(&same).await;
-                    (same, None, stream)
+                    (same,automatic,None,stream)
                 });
                 continue;
             }
         };
         let next_time = Instant::now();
         let capture_interval_ms = next_time.duration_since(last_sent).as_secs_f64() * 1000.;
-        track
-            .write(pt, data.bytes, next_time.duration_since(last_sent))
+        pacer
+            .write(
+                &track,
+                data.bytes,
+                next_time.duration_since(last_sent),
+                settings.profile.bitrate,
+            )
             .await?;
         last_sent = next_time;
         count += 1;
-        let _ = tx.try_send(json!({"event":"sent.video","count":count,"capture_epoch":epoch,
+        let _ = tx.try_send(json!({"event":"sent.video","count":count,"capture_epoch":epoch,"hot_bitrate":active.as_ref().is_some_and(|s|s.control.is_some()),
             "source_sequence":data.source.map(|v|v.0),"source_pts_ns":data.source.map(|v|v.1),"pipe_pulled":data.pulled,
             "encode_ms":data.encode_ms,"capture_delivery_ms":data.capture_delivery_ms,"fps":rate.record(next_time),"width":data.dimensions.map(|v|v.0),"height":data.dimensions.map(|v|v.1),
             "source_interval_ms":capture_interval_ms,"packetize_send_ms":next_time.elapsed().as_secs_f64()*1000.}));
@@ -528,6 +717,7 @@ pub async fn send_video(
 async fn stream_video(
     track: Track,
     mut source: MotionSource,
+    mut requests: mpsc::Receiver<()>,
     tx: mpsc::Sender<Value>,
 ) -> Result<()> {
     let pt = track.payload_type().await?;
@@ -537,6 +727,9 @@ async fn stream_video(
     let mut rate = FrameRateWindow::default();
     for n in 0.. {
         ticker.tick().await;
+        if requests.try_recv().is_ok() {
+            source.encoder.force_intra_frame();
+        }
         let data = source.frame(n, start.elapsed()).await?;
         if !data.is_empty() {
             track
@@ -796,6 +989,72 @@ fn append_hevc_payload(out: &mut Vec<u8>, payload: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+// The NACK interceptor requests missing RTP every 100 ms. Preserve room for
+// that feedback and one WAN round trip. Ordered packets never pay this delay.
+#[derive(Default)]
+struct VideoReorder {
+    expected: Option<u16>,
+    pending: std::collections::HashMap<u16, (tokio::time::Instant, rtc::rtp::Packet)>,
+    gap_since: Option<tokio::time::Instant>,
+}
+
+impl VideoReorder {
+    const WAIT: Duration = Duration::from_millis(220);
+    const LIMIT: usize = 384;
+
+    fn push(&mut self, packet: rtc::rtp::Packet, now: tokio::time::Instant) {
+        let seq = packet.header.sequence_number;
+        let expected = *self.expected.get_or_insert(seq);
+        if seq.wrapping_sub(expected) < 0x8000 {
+            self.pending.entry(seq).or_insert((now, packet));
+        }
+    }
+
+    fn pop(&mut self, now: tokio::time::Instant) -> Option<rtc::rtp::Packet> {
+        let expected = self.expected?;
+        if self.pending.is_empty() {
+            self.gap_since = None;
+            return None;
+        }
+        let next = if self.pending.contains_key(&expected) {
+            expected
+        } else {
+            let since = *self
+                .gap_since
+                .get_or_insert_with(|| self.pending.values().map(|(at, _)| *at).min().unwrap());
+            if now.duration_since(since) < Self::WAIT && self.pending.len() < Self::LIMIT {
+                return None;
+            }
+            *self
+                .pending
+                .keys()
+                .min_by_key(|seq| seq.wrapping_sub(expected))
+                .unwrap()
+        };
+        self.gap_since = None;
+        self.expected = Some(next.wrapping_add(1));
+        self.pending.remove(&next).map(|(_, p)| p)
+    }
+
+    async fn next(&mut self, track: &dyn TrackRemote) -> Option<rtc::rtp::Packet> {
+        loop {
+            if let Some(p) = self.pop(tokio::time::Instant::now()) {
+                return Some(p);
+            }
+            let event = if let Some(at) = self.gap_since {
+                match tokio::time::timeout_at(at + Self::WAIT, track.poll()).await {
+                    Ok(event) => event?,
+                    Err(_) => continue,
+                }
+            } else {
+                track.poll().await?
+            };
+            if let TrackRemoteEvent::OnRtpPacket(p) = event {
+                self.push(p, tokio::time::Instant::now());
+            }
+        }
+    }
+}
 async fn video_packets(
     track: Arc<dyn TrackRemote>,
     frames: mpsc::Sender<AccessUnit>,
@@ -812,10 +1071,8 @@ async fn video_packets(
     let mut timestamp = None;
     let mut damaged = false;
     let mut wait_for_idr = true;
-    while let Some(event) = track.poll().await {
-        let TrackRemoteEvent::OnRtpPacket(p) = event else {
-            continue;
-        };
+    let mut reorder = VideoReorder::default();
+    while let Some(p) = reorder.next(track.as_ref()).await {
         if stream != Some(p.header.ssrc) {
             ensure!(stream.is_none(), "unexpected video SSRC change");
             let mime = track
@@ -1150,6 +1407,75 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn sender_observes_actual_rtcp_loss_and_keyframe_request() -> Result<()> {
+        use rd_rtc::RtcConfig;
+        use rtc::rtcp::{
+            payload_feedbacks::picture_loss_indication::PictureLossIndication,
+            receiver_report::ReceiverReport, reception_report::ReceptionReport,
+        };
+        let viewer = RtcEngine::new(RtcConfig::local()).await?;
+        viewer.receive_media(false).await?;
+        let offer = viewer.create_offer().await?;
+        let host = RtcEngine::new(RtcConfig::local()).await?;
+        let video = Track::attach(&host, Kind::Video).await?;
+        let answer = host.accept_offer(&offer).await?;
+        viewer.accept_answer(&answer).await?;
+        tokio::try_join!(host.wait_connected(), viewer.wait_connected())?;
+        let pt = video.payload_type().await?;
+        video
+            .write(pt, vec![0, 0, 0, 1, 0x65, 0x12], Duration::from_millis(16))
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let remote = viewer.next_track().await?;
+            while let Some(event) = remote.poll().await {
+                if let TrackRemoteEvent::OnRtpPacket(pkt) = event {
+                    let ssrc = pkt.header.ssrc;
+                    remote
+                        .write_rtcp(vec![
+                            Box::new(ReceiverReport {
+                                ssrc: 222,
+                                reports: vec![ReceptionReport {
+                                    ssrc,
+                                    fraction_lost: 64,
+                                    last_sequence_number: 12345,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            Box::new(PictureLossIndication {
+                                sender_ssrc: 222,
+                                media_ssrc: ssrc,
+                            }),
+                        ])
+                        .await?;
+                    loop {
+                        let path = host.path().await?;
+                        if path["video_pli_count"].as_u64().unwrap_or(0) > 0
+                            && path["video_fraction_lost"] == 0.25
+                            && path["video_rr_highest_seq"] == 12345
+                        {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            anyhow::bail!("track closed")
+        })
+        .await??;
+        tokio::try_join!(host.close(), viewer.close())?;
+        Ok(())
+    }
+    #[test]
+    fn constrained_encoder_keeps_signed_raster_and_caps_only_source_fps() {
+        assert_eq!(adaptive_capture_fps(120, 500_000), 12);
+        assert_eq!(adaptive_capture_fps(60, 1_000_000), 20);
+        assert_eq!(adaptive_capture_fps(60, 1_500_000), 30);
+        assert_eq!(adaptive_capture_fps(8, 1_500_000), 8);
+        assert_eq!(adaptive_capture_fps(144, 12_000_000), 144);
+    }
+
     #[test]
     fn measured_frame_rate_needs_two_recent_samples() {
         let start = Instant::now();
@@ -1206,5 +1532,48 @@ mod tests {
         assert_eq!((width, height), (960, 540));
         assert_eq!(pixels.len(), 960 * 540 * 3);
         assert_eq!(&pixels[..6], &[0, 128, 128, 255, 128, 128]);
+    }
+}
+
+#[cfg(test)]
+mod reorder_tests {
+    use super::*;
+    #[test]
+    fn automatic_frame_budget_honors_user_limit_and_reserves_control_capacity() {
+        assert_eq!(adaptive_capture_fps(144, 120_000), 6);
+        assert_eq!(adaptive_capture_fps(60, 220_000), 8);
+        assert_eq!(adaptive_capture_fps(60, 600_000), 12);
+        assert_eq!(adaptive_capture_fps(30, 18_000_000), 30);
+    }
+    #[test]
+    fn repaired_gap_preserves_frame_order_across_wrap_and_expires_under_real_loss() {
+        let start = tokio::time::Instant::now();
+        let mut r = VideoReorder::default();
+        let p = |n| rtc::rtp::Packet {
+            header: rtc::rtp::header::Header {
+                sequence_number: n,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        r.push(p(65534), start);
+        assert_eq!(r.pop(start).unwrap().header.sequence_number, 65534);
+        r.push(p(0), start);
+        assert!(r.pop(start).is_none());
+        let later = start + Duration::from_millis(150);
+        r.push(p(65535), later);
+        assert_eq!(r.pop(later).unwrap().header.sequence_number, 65535);
+        assert_eq!(r.pop(later).unwrap().header.sequence_number, 0);
+        r.push(p(2), later);
+        assert!(r.pop(later).is_none());
+        assert_eq!(
+            r.pop(later + VideoReorder::WAIT)
+                .unwrap()
+                .header
+                .sequence_number,
+            2
+        );
+        r.push(p(1), later + VideoReorder::WAIT);
+        assert!(r.pending.is_empty());
     }
 }

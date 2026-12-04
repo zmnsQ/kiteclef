@@ -42,11 +42,15 @@ pub use profiles::{bitrate_for_rate, rates_for, MAX_BITRATE, MODES};
 /// Bounds shared by the hardware capture path and both authenticated RTC peers.
 /// A rotated display can be taller than 2160; pixel count bounds decoder memory.
 pub fn native_raster(width: u32, height: u32) -> bool {
-    (180..=4096).contains(&width)
-        && (180..=4096).contains(&height)
-        && width % 2 == 0
-        && height % 2 == 0
-        && u64::from(width) * u64::from(height) <= 3840 * 2160
+    bounded_raster(width, height, 4096, 3840 * 2160)
+}
+
+fn bounded_raster(w: u32, h: u32, side: u32, area: u64) -> bool {
+    (180..=side).contains(&w)
+        && (180..=side).contains(&h)
+        && w % 2 == 0
+        && h % 2 == 0
+        && u64::from(w) * u64::from(h) <= area
 }
 
 pub fn native_rate(width: u32, height: u32, fps: u32) -> bool {
@@ -55,11 +59,19 @@ pub fn native_rate(width: u32, height: u32, fps: u32) -> bool {
         && u64::from(width) * u64::from(height) * u64::from(fps) <= 3840 * 2160 * 144
 }
 
+/// Extra native HEVC sizes require an explicit decoder capability in the signed offer.
+pub fn retina_rate(w: u32, h: u32, fps: u32, codec: &str) -> bool {
+    codec == "hevc"
+        && !native_raster(w, h)
+        && bounded_raster(w, h, 5120, 5120 * 2880)
+        && (24..=60).contains(&fps)
+}
+
 pub fn bitrate_for_size(width: u32, height: u32, fps: u32) -> u32 {
     if MODES.contains(&(width, height)) {
         return bitrate_for_rate(width, fps);
     }
-    if !native_raster(width, height) {
+    if !native_raster(width, height) && !retina_rate(width, height, fps, "hevc") {
         return 0;
     }
     // Preserve text detail at a comparable pixel budget to the existing 4K preset.
@@ -106,7 +118,8 @@ impl Profile {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (rates_for(self.width, self.height).contains(&self.fps)
-                || native_rate(self.width, self.height, self.fps))
+                || native_rate(self.width, self.height, self.fps)
+                || retina_rate(self.width, self.height, self.fps, &self.codec))
                 && matches!(self.codec.as_str(), "h264" | "hevc")
                 && (100_000..=MAX_BITRATE).contains(&self.bitrate),
             "CAPABILITY_UNAVAILABLE: unsupported RTC profile"
@@ -265,6 +278,7 @@ impl CaptureSettings {
     }
 }
 pub struct SwitchCapture {
+    pub automatic: bool,
     pub settings: CaptureSettings,
     pub reply: oneshot::Sender<Result<()>>,
 }

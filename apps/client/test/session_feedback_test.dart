@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:remote_desktop/rpc/node_rpc_client.dart';
 import 'package:remote_desktop/state/desk_controller.dart';
@@ -23,6 +24,80 @@ Future<(DeskController, FakeNode)> connect() async {
 }
 
 void main() {
+  testWidgets(
+    'HUD geometry stays fixed as samples arrive, fades on idle and expands on hover',
+    (t) async {
+      t.view.physicalSize = const Size(1280, 800);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      final (d, n) = await connect();
+      void event(String name, Obj p) => n.stream.add(
+        NodeEvent(name, {
+          'sid': 'session',
+          'role': 'viewer',
+          'generation': 1,
+          ...p,
+        }),
+      );
+      event('session.ready', {
+        'path': <String, dynamic>{},
+        'scopes': ['view', 'input'],
+      });
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: d,
+              builder: (c, _) => SessionPage(d, detached: true),
+            ),
+          ),
+        ),
+      );
+      final surface = find.byKey(const Key('hud-surface'));
+      final measured = t.getRect(surface);
+      for (final ms in [0.1, 123.4, null, 17.0]) {
+        event('session.stats', {
+          'hud': {
+            'path': 'lan',
+            'capture_delivery_ms': ms,
+            'encode_ms': ms,
+            'fps': 60,
+            'width': 5120,
+            'height': 2880,
+          },
+        });
+        await t.pump();
+        expect(t.getRect(surface), measured);
+      }
+      expect(find.textContaining('采集交付', findRichText: true), findsNothing);
+      await t.pump(const Duration(seconds: 4));
+      await t.pump(const Duration(milliseconds: 220));
+      final idle = t.getRect(surface);
+      expect(idle.width, lessThan(measured.width));
+      expect(
+        t.widget<AnimatedOpacity>(find.byKey(const Key('hud-opacity'))).opacity,
+        lessThan(.3),
+      );
+      final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(1, 600));
+      await mouse.moveTo(idle.center);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 220));
+      expect(t.getRect(surface), measured);
+      await t.pump(const Duration(seconds: 4));
+      expect(
+        t.widget<AnimatedOpacity>(find.byKey(const Key('hud-opacity'))).opacity,
+        1,
+      );
+      await mouse.moveTo(const Offset(2, 600));
+      await mouse.removePointer();
+      await t.pumpWidget(const SizedBox.shrink());
+      d.dispose();
+      await t.pump();
+    },
+  );
+
   const screen = '被控端未开启屏幕录制权限，请在被控端授权后重试';
   const input = '被控端未开启辅助功能权限，请在被控端授权后重试';
   const ice = '无法建立点对点连接，请检查网络环境或稍后重试';

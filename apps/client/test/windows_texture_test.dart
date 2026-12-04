@@ -31,6 +31,7 @@ void main() {
     (tester) async {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       final calls = <String>[];
+      var decoded = 0;
       const pipe = r'\\.\pipe\kiteclef-video-example';
       messenger.setMockMethodCallHandler(channel, (call) async {
         calls.add(call.method);
@@ -45,7 +46,7 @@ void main() {
         if (call.method == 'stats') {
           return {
             'video_connected': true,
-            'decoded_frames': 9,
+            'decoded_frames': decoded,
             'codec': 'hevc',
             'render_fps': 57.0,
             'fps': 59.9,
@@ -69,8 +70,17 @@ void main() {
       );
       expect(tester.widget<Texture>(find.byType(Texture)).textureId, 74);
       expect(find.text('正在接收画面'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 9));
+      await tester.pump();
+      expect(find.textContaining('已连接，仍在等待第一帧'), findsOneWidget);
+      expect(find.text('断开连接'), findsOneWidget);
+      expect(d.ready, isTrue);
+      decoded = 9;
       await tester.pump(const Duration(milliseconds: 510));
       await tester.pump();
+      expect(find.textContaining('已连接，仍在等待第一帧'), findsNothing);
+      await tester.tap(find.byKey(const Key('hud-toggle')));
+      await tester.pump(const Duration(milliseconds: 220));
       expect(calls, contains('stats'));
       expect(find.text('Relay'), findsOneWidget);
       for (final field in [
@@ -83,8 +93,6 @@ void main() {
         expect(find.text(field, findRichText: true), findsOneWidget);
       }
       expect(find.text('正在接收画面'), findsNothing);
-      await tester.tap(find.byKey(const Key('hud-toggle')));
-      await tester.pump();
       await tester.tap(find.byKey(const Key('session-display')));
       await tester.pumpAndSettle();
       expect(

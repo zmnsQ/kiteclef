@@ -61,6 +61,7 @@ class PairDesk extends DeskController {
     String? approval,
     String? grantId,
     String? capability,
+    String? platform,
   }) async {
     attempts.add({
       'device': device,

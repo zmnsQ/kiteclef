@@ -67,6 +67,7 @@ class _DisplayNode extends FakeNode {
 Future<(_DisplayNode, DeskController)> _start(
   WidgetTester t, {
   bool legacy = false,
+  bool virtualControls = false,
 }) async {
   final node = _DisplayNode(),
       d = DeskController(
@@ -95,7 +96,12 @@ Future<(_DisplayNode, DeskController)> _start(
       },
     }),
   );
-  await layout(t, ViewerDisplays(d), width: 960, height: 700);
+  await layout(
+    t,
+    ViewerDisplays(d, virtualControls: virtualControls),
+    width: 960,
+    height: 700,
+  );
   return (node, d);
 }
 
@@ -124,63 +130,49 @@ Future<void> tapKey(WidgetTester t, String key) async {
 }
 
 void main() {
-  testWidgets(
-    'Viewer reports the confirmed session codec independently of presets',
-    (t) async {
-      final (n, d) = await _start(t);
-      void engine(String type, Obj payload, {String sid = 'session'}) =>
-          n.stream.add(
-            NodeEvent('engine', {
-              'sid': sid,
-              'generation': 1,
-              'type': type,
-              'payload': payload,
-            }),
-          );
-      engine('start', {
-        'scopes': ['view', 'input'],
-        'format': {'codec': 'h264'},
-      });
-      engine('ready', {
-        'actual_format': {'codec': 'h264'},
-      }, sid: 'stale');
-      await t.pumpAndSettle();
-      expect(find.text('本场编码 · 未上报'), findsOneWidget);
-      engine('ready', {
-        'actual_format': {'codec': 'hevc'},
-      });
-      await t.pumpAndSettle();
-      expect(find.text('本场编码 · HEVC (H.265)'), findsOneWidget);
-      await tapKey(t, 'viewer-profile-apply');
-      expect(
-        n.calls
-            .where((c) => c.$1 == 'media.profile.request')
-            .single
-            .$2
-            .containsKey('codec'),
-        isFalse,
-      );
+  Future<void> choose(WidgetTester t, String group, int w, int h) async {
+    await tapKey(t, 'viewer-profile-size');
+    await tapKey(t, '$group-$w-$h');
+  }
+
+  void readyFormat(_DisplayNode n, Obj format, {String sid = 'session'}) =>
       n.stream.add(
-        const NodeEvent('session.closed', {
-          'sid': 'session',
+        NodeEvent('engine', {
+          'type': 'ready',
+          'sid': sid,
           'generation': 1,
-          'role': 'viewer',
+          'payload': {'actual_format': format},
         }),
       );
-      await t.pump();
-      expect(d.confirmedVideoCodec, isNull);
-      await finish(t, d);
-    },
+  void result(
+    _DisplayNode n,
+    Obj profile, {
+    String sid = 'session',
+    bool manual = false,
+  }) => n.stream.add(
+    NodeEvent('media.profile.result', {
+      'sid': sid,
+      'generation': 1,
+      'applied': true,
+      'profile': profile,
+      'bitrate_mode': manual ? 'manual' : 'auto',
+    }),
   );
 
   testWidgets(
-    'negotiated 2K240 and 4K144 request exact formats and wait for host confirmation',
+    'Quality uses confirmed codec and current raster, then preserves exact session FPS',
     (t) async {
       final (n, d) = await _start(t);
-      await tapKey(t, 'viewer-profile-size');
-      await t.tap(find.text('2K · 2560 × 1440').last);
+      final initial = {...mode(1920, 1080, 240), 'codec': 'hevc'};
+      readyFormat(n, initial, sid: 'expired');
       await t.pumpAndSettle();
-      await tapKey(t, 'viewer-profile-apply');
+      expect(find.text('本场编码 · 未上报'), findsOneWidget);
+      readyFormat(n, initial);
+      await t.pumpAndSettle();
+      expect(find.text('本场编码 · HEVC (H.265)'), findsOneWidget);
+      expect(find.text('1920 × 1080'), findsOneWidget);
+      expect(find.byKey(const Key('viewer-profile-rate')), findsNothing);
+      await choose(t, '常见尺寸', 2560, 1440);
       expect(n.calls.last.$1, 'media.profile.request');
       expect(n.calls.last.$2, {
         'sid': 'session',
@@ -189,108 +181,34 @@ void main() {
         'height': 1440,
         'fps': 240,
       });
-      expect(find.textContaining('主机已应用'), findsNothing);
-      n.stream.add(
-        NodeEvent('media.profile.result', {
-          'sid': 'expired',
-          'generation': 1,
-          'applied': true,
-          'profile': mode(2560, 1440, 240),
-        }),
-      );
+      expect(find.text('等待主机确认…'), findsOneWidget);
+      result(n, mode(2560, 1440, 240), sid: 'expired');
       await t.pump();
       expect(find.textContaining('主机已应用'), findsNothing);
-      n.stream.add(
-        NodeEvent('media.profile.result', {
-          'sid': 'session',
-          'generation': 1,
-          'applied': true,
-          'profile': mode(2560, 1440, 240),
-        }),
-      );
+      result(n, mode(2560, 1440, 240));
       await t.pump();
       expect(find.text('主机已应用 2560 × 1440 · 240 FPS'), findsOneWidget);
-      await tapKey(t, 'viewer-profile-size');
-      await t.tap(find.text('4K · 3840 × 2160').last);
-      await t.pumpAndSettle();
-      await tapKey(t, 'viewer-profile-rate');
-      expect(find.text('240 FPS'), findsNothing);
-      await t.tap(find.text('144 FPS').last);
-      await t.pumpAndSettle();
-      await tapKey(t, 'viewer-profile-apply');
+      await choose(t, '常见尺寸', 3840, 2160);
       expect(n.calls.last.$2['fps'], 144);
-      await finish(t, d);
-    },
-  );
-  testWidgets(
-    'native HiDPI requests the physical pixel mode and displays the host result',
-    (t) async {
-      final (n, d) = await _start(t);
-      void advertise(int width) => n.stream.add(
-        NodeEvent('session.display_capabilities', {
-          'sid': 'session',
-          'generation': 1,
-          'extended_profiles': true,
-          'remote_profiles': true,
-          'native_display_size': {'width': width, 'height': 1964, 'scale': 2},
-          'profile_formats': [..._DisplayNode.modes, mode(3024, 1964, 60)],
-        }),
-      );
-      advertise(3024);
-      await t.pump();
-      await t.tap(find.text('被控端 HiDPI'));
-      await t.pumpAndSettle();
-      expect(find.textContaining('3024 × 1964 · HiDPI 2×'), findsOneWidget);
-      await tapKey(t, 'viewer-profile-native');
-      expect(n.calls.last.$2, {
-        'sid': 'session',
-        'generation': 1,
-        'width': 3024,
-        'height': 1964,
-        'fps': 60,
-      });
-      expect(find.text('等待主机确认…'), findsOneWidget);
-      expect(
-        t
-            .widget<FilledButton>(find.byKey(const Key('viewer-profile-apply')))
-            .onPressed,
-        isNull,
-      );
       n.stream.add(
-        const NodeEvent('media.profile.result', {
+        const NodeEvent('session.closed', {
           'sid': 'session',
           'generation': 1,
-          'applied': false,
-          'reason': 'CONFLICT: profile change in progress',
+          'role': 'viewer',
         }),
       );
       await t.pump();
-      expect(find.textContaining('主机仍在处理上一次切换'), findsOneWidget);
-      expect(find.textContaining('主机已应用'), findsNothing);
-      advertise(3200);
-      await t.pump();
-      expect(find.byKey(const Key('viewer-profile-native')), findsNothing);
-      expect(find.text('本场未协商原生像素档位。'), findsOneWidget);
+      expect(d.negotiatedVideoFormat, isNull);
       await finish(t, d);
     },
   );
+
   testWidgets(
-    'session display selects signed mirror modes and manual bitrate only after local authorization',
+    '5K host native and logical sizes are distinct and changing bitrate preserves the current raster',
     (t) async {
-      const channel = MethodChannel('dev.remotedesktop/session-window');
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        if (call.method != 'screen') return null;
-        expect(call.arguments['sid'], 'session');
-        expect(call.arguments['view_id'], isA<int>());
-        return {'width': 3200, 'height': 2000, 'scale': 2};
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-      t.view.display.size = const Size(3200, 2000);
-      addTearDown(t.view.display.resetSize);
       final (n, d) = await _start(t);
-      void grant(bool allowed) => n.stream.add(
+      final actual = mode(2560, 1440, 60);
+      n.stream.add(
         NodeEvent('session.display_capabilities', {
           'sid': 'session',
           'generation': 1,
@@ -298,125 +216,131 @@ void main() {
           'extended_profiles': true,
           'bitrate_modes': ['manual', 'auto'],
           'max_bitrate': 150000000,
-          'profile_formats': _DisplayNode.modes,
-          'mirror_profiles': [mode(3200, 2000, 75)],
-          'virtual_display_platform': 'macos',
-          'remote_virtual_display': true,
-          'virtual_display_authorized': allowed,
+          'native_display_size': {
+            'width': 5120,
+            'height': 2880,
+            'scale': 2,
+            'capture_sizes': [
+              {'width': 2560, 'height': 1440},
+            ],
+          },
+          'profile_formats': [actual, mode(5120, 2880, 60)],
         }),
       );
-      grant(false);
-      await t.pump();
-      await t.tap(find.text('主控端屏幕'));
       await t.pumpAndSettle();
-      expect(find.textContaining('3200 × 2000'), findsWidgets);
-      expect(find.text('75 FPS'), findsOneWidget);
-      expect(find.byKey(const Key('viewer-profile-apply')), findsNothing);
-      expect(
-        t
-            .widget<OutlinedButton>(
-              find.byKey(const Key('viewer-mirror-apply')),
-            )
-            .onPressed,
-        isNull,
-      );
-      grant(true);
-      await t.pump();
+      expect(find.text('5120 × 2880'), findsOneWidget);
+      readyFormat(n, actual);
+      await t.pumpAndSettle();
       await tapKey(t, 'viewer-profile-bitrate');
       for (final rate in [3, 8, 15, 30, 50, 80, 150]) {
-        expect(find.text('$rate Mbps'), findsWidgets);
+        expect(find.text('$rate Mbps'), findsOneWidget);
       }
-      await t.tap(find.text('150 Mbps').last);
+      await t.tap(find.text('30 Mbps'));
       await t.pumpAndSettle();
-      await tapKey(t, 'viewer-mirror-apply');
-      expect(n.calls.last.$1, 'virtual_display.list');
-      expect(n.calls.last.$2['target'], 'host');
-      expect(n.calls.last.$2['fps'], 75);
-      await t.tap(find.text('确认创建'));
-      await t.pumpAndSettle();
-      final created = n.calls
-          .singleWhere((c) => c.$1 == 'virtual_display.create')
-          .$2;
-      expect(created, {
+      expect(n.calls.last.$2, {
         'sid': 'session',
         'generation': 1,
-        'target': 'host',
-        'width': 3200,
-        'height': 2000,
-        'fps': 75,
-        'select': true,
-        'auto_remove_on_disconnect': true,
-        'mirror': true,
+        'width': 2560,
+        'height': 1440,
+        'fps': 60,
+        'bitrate': 30000000,
       });
-      expect(
-        n.calls
-            .singleWhere((c) => c.$1 == 'media.profile.request')
-            .$2['bitrate'],
-        150000000,
-      );
-      n.stream.add(
-        const NodeEvent('media.profile.result', {
-          'sid': 'session',
-          'generation': 1,
-          'applied': true,
-          'profile': {
-            'width': 3200,
-            'height': 2000,
-            'fps': 75,
-            'bitrate': 150000000,
-          },
-          'bitrate_mode': 'manual',
-        }),
-      );
-      n.stream.add(
-        NodeEvent('session.display_capabilities', {
-          'sid': 'session',
-          'generation': 1,
-          'remote_profiles': true,
-          'extended_profiles': true,
-          'profile_formats': _DisplayNode.modes,
-          'virtual_display_platform': 'macos',
-          'remote_virtual_display': true,
-          'virtual_display_authorized': true,
-          'mirror_profiles': [],
-        }),
-      );
+      result(n, {...actual, 'bitrate': 30000000}, manual: true);
       await t.pumpAndSettle();
-      expect(find.byKey(const Key('viewer-mirror-apply')), findsNothing);
-      await t.ensureVisible(find.text('检查主机是否支持此屏幕尺寸'));
-      await t.tap(find.text('检查主机是否支持此屏幕尺寸'));
+      await choose(t, '被控端屏幕', 5120, 2880);
+      expect(n.calls.last.$2['width'], 5120);
+      expect(n.calls.last.$2['bitrate'], 30000000);
+      result(n, mode(5120, 2880, 60), manual: true);
       await t.pumpAndSettle();
-      expect(find.textContaining('重新连接，将此屏幕加入本场协商'), findsOneWidget);
-      expect(
-        n.calls.where((c) => c.$1 == 'virtual_display.create'),
-        hasLength(1),
-      );
+      await tapKey(t, 'viewer-profile-bitrate');
+      await t.tap(find.text('自动'));
+      await t.pumpAndSettle();
+      expect(n.calls.last.$2.containsKey('bitrate'), isFalse);
       await finish(t, d);
     },
   );
 
-  testWidgets('legacy peer receives supported named preset only', (t) async {
+  for (final windows in [false, true]) {
+    testWidgets(
+      '${windows ? 'Windows' : 'macOS'} routes unsupported resolutions through the approved temporary display',
+      (t) async {
+        const channel = MethodChannel('dev.remotedesktop/session-window');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(
+          channel,
+          (call) async => {'width': 3200, 'height': 2000},
+        );
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        t.view.display.size = const Size(3200, 2000);
+        addTearDown(t.view.display.resetSize);
+        final (n, d) = await _start(t);
+        final target = windows ? mode(1920, 1200, 144) : mode(3200, 2000, 75);
+        void grant(bool allow) => n.stream.add(
+          NodeEvent('session.display_capabilities', {
+            'sid': 'session',
+            'generation': 1,
+            'extended_profiles': true,
+            'remote_profiles': true,
+            'profile_formats': [mode(1920, 1080, 60), target],
+            'remote_virtual_display': true,
+            'virtual_display_authorized': allow,
+            'virtual_display_platform': windows ? 'windows' : 'macos',
+            'native_display_size': {'width': 1920, 'height': 1080},
+            if (!windows) 'mirror_profiles': [target],
+          }),
+        );
+        final group = windows ? '常见尺寸' : '主控端屏幕';
+        grant(false);
+        await t.pumpAndSettle();
+        await tapKey(t, 'viewer-profile-size');
+        final entry = find.byKey(
+          Key('$group-${target['width']}-${target['height']}'),
+        );
+        expect(t.widget<PopupMenuItem>(entry).enabled, isFalse);
+        expect(find.textContaining('需主机授权'), findsWidgets);
+        await t.tapAt(const Offset(5, 5));
+        await t.pumpAndSettle();
+        grant(true);
+        await t.pumpAndSettle();
+        await choose(t, group, target['width'], target['height']);
+        final create = n.calls.singleWhere(
+          (c) => c.$1 == 'virtual_display.create',
+        );
+        expect(create.$2, {
+          'target': 'host',
+          'sid': 'session',
+          'generation': 1,
+          'width': target['width'],
+          'height': target['height'],
+          'fps': target['fps'],
+          'select': true,
+          'auto_remove_on_disconnect': true,
+          if (!windows) 'mirror': true,
+        });
+        expect(n.calls.where((c) => c.$1 == 'media.profile.request'), isEmpty);
+        expect(find.textContaining('主机已应用'), findsOneWidget);
+        await finish(t, d);
+      },
+    );
+  }
+
+  testWidgets('legacy peer receives named preset only', (t) async {
     final (n, d) = await _start(t, legacy: true);
-    await tapKey(t, 'viewer-profile-rate');
-    expect(find.text('240 FPS'), findsNothing);
-    await t.tap(find.text('30 FPS').last);
-    await t.pumpAndSettle();
-    await tapKey(t, 'viewer-profile-apply');
-    expect(n.calls.last.$1, 'media.profile.request');
+    await choose(t, '常见尺寸', 2560, 1440);
     expect(n.calls.last.$2, {
       'sid': 'session',
       'generation': 1,
-      'preset': 'smooth',
+      'preset': 'qhd',
     });
     await finish(t, d);
   });
   testWidgets(
     'VDD is readable before approval and mutations only act on this session lease',
     (t) async {
-      final (n, d) = await _start(t);
+      final (n, d) = await _start(t, virtualControls: true);
       t.view.display.size = const Size(2560, 1600);
       addTearDown(t.view.display.resetSize);
-      await t.tap(find.text('主机虚拟屏'));
       await t.pumpAndSettle();
       expect(n.calls.last.$1, 'virtual_display.list');
       expect(n.calls.last.$2, {

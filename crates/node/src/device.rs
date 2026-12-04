@@ -112,11 +112,7 @@ impl IncomingPolicy {
             && requested.iter().any(|s| s == "view")
             && !requested
                 .iter()
-                .any(|s| matches!(s.as_str(), "terminal" | "seamless"))
-            && !requested.iter().any(|s| {
-                (s.starts_with("file.") || s.starts_with("clipboard."))
-                    && !self.auto_scopes.contains(s)
-            }))
+                .any(|s| matches!(s.as_str(), "terminal" | "seamless")))
         .then(|| {
             requested
                 .iter()
@@ -284,7 +280,12 @@ mod tests {
             policy.automatic(true, false, &requested[..3]).unwrap(),
             ["view", "audio", "input"]
         );
-        assert!(policy.automatic(true, false, &requested).is_none());
+        // Android 0.2.3 sends optional clipboard/file scopes with ordinary
+        // screen invitations. Sign only the local allow-list intersection.
+        assert_eq!(
+            policy.automatic(true, false, &requested).unwrap(),
+            ["view", "audio", "input"]
+        );
         for (same, grant) in [(true, true), (false, true), (false, false)] {
             assert!(policy.automatic(same, grant, &requested[..3]).is_none());
         }

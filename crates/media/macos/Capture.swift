@@ -79,11 +79,16 @@ func nativeRate(_ w: Int32, _ h: Int32, _ fps: Int32) -> Bool {
   nativeRaster(w,h) && (24...240).contains(fps)
     && Int64(w) * Int64(h) * Int64(fps) <= 3840 * 2160 * 144
 }
+func retinaRate(_ w: Int32, _ h: Int32, _ fps: Int32) -> Bool {
+  hevc && !nativeRaster(w,h) && (180...5120).contains(w) && (180...5120).contains(h)
+    && w.isMultiple(of: 2) && h.isMultiple(of: 2)
+    && Int64(w) * Int64(h) <= 5120 * 2880 && (24...60).contains(fps)
+}
 func displayRates(_ w: Int32, _ h: Int32, _ hz: Double) -> [Int32] {
   var rates = Set(profileRates(w,h) + [30,60])
   if (24...240).contains(hz.rounded()) { rates.insert(Int32(hz.rounded())) }
   return rates.filter {
-    nativeRate(w,h,$0) && (hz == 0 || hz + max(0.1, Double($0) / 1000) >= Double($0))
+    (nativeRate(w,h,$0) || retinaRate(w,h,$0)) && (hz == 0 || hz + max(0.1, Double($0) / 1000) >= Double($0))
   }.sorted(by: >)
 }
 func profileRates(_ w: Int32, _ h: Int32) -> [Int32] {
@@ -113,7 +118,8 @@ func videoProperties(_ codec: CMVideoCodecType, _ fps: Int32, _ bps: Int) -> CFD
     kVTCompressionPropertyKey_AllowFrameReordering: false,
     kVTCompressionPropertyKey_ProfileLevel: codec == kCMVideoCodecType_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_Baseline_AutoLevel,
     kVTCompressionPropertyKey_ExpectedFrameRate: fps,
-    kVTCompressionPropertyKey_MaxKeyFrameInterval: (fps + 3) / 4,
+    kVTCompressionPropertyKey_MaxKeyFrameInterval: fps * 2,
+    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2,
     kVTCompressionPropertyKey_AverageBitRate: bps,
   ]
   return properties as CFDictionary
@@ -123,6 +129,14 @@ func copyVTProperty(_ session: VTCompressionSession, _ key: CFString) throws -> 
   var retained: Unmanaged<AnyObject>?
   try checked(VTSessionCopyProperty(session, key:key, allocator:nil, valueOut:&retained))
   return retained?.takeRetainedValue()
+}
+// Bound an individual refresh burst on encoders which expose the optional
+// hard window limit. AverageBitRate alone allows a multi-second IDR burst.
+func limitEncoderBurst(_ session: VTCompressionSession, _ bps: Int) {
+  let window = 0.4
+  let bytes = max(2048, Int(Double(bps) * 1.25 * window / 8))
+  let bounds = [NSNumber(value: bytes), NSNumber(value: window)] as CFArray
+  _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: bounds)
 }
 func encoderSession(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32,
                     _ bps: Int) throws -> VTCompressionSession {
@@ -141,6 +155,7 @@ func encoderSession(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: In
     // Prevent lookahead on hardware that supports this optional control.
     // LowLatencyRateControl forces a High profile, incompatible with our H264 Baseline SDP.
     _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+    limitEncoderBurst(session, bps)
     try checked(VTCompressionSessionPrepareToEncodeFrames(session))
     let actual = try copyVTProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)
     guard (actual as? Bool) == true else { throw Failure.unavailable("hardware encoder not active") }
@@ -482,9 +497,9 @@ let height = Int32(option("--height") ?? "180") ?? 0
 let bitrate = Int(option("--bitrate") ?? "800000") ?? 0
 let frameRate = Int32(option("--fps") ?? "60") ?? 0
 
-let validProfile = nativeRate(width,height,frameRate)
-  && (100_000...150_000_000).contains(bitrate)
 let hevc = option("--codec") == "hevc"
+let validProfile = (nativeRate(width,height,frameRate) || retinaRate(width,height,frameRate))
+  && (100_000...150_000_000).contains(bitrate)
 let codecType = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
 let timedOutput = CommandLine.arguments.contains("--timed-output")
 let encoderStats = timedOutput && CommandLine.arguments.contains("--encoder-stats")
@@ -597,11 +612,65 @@ func isSourceFrame(_ status: SCFrameStatus?, first: Bool) -> Bool {
   status == .complete || (first && status == .started)
 }
 
-final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
+// After setup, mutable capture state and all encoder commands are confined to sampleQueue.
+final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
   var encoder: VTCompressionSession?
   private var sequence: UInt64 = 0
   private var sourceUnavailable = false
   private var cadence = CaptureCadence(fps: frameRate)
+  private var limit = frameRate
+  private var needsKeyframe = true
+  private var recoveryFilter: SCContentFilter?
+  private var recoveryConfig: SCStreamConfiguration?
+  private var snapshotPending = false
+
+  // Accessed only from the stream's sample queue.
+  func setFilter(_ filter: SCContentFilter, config: SCStreamConfiguration) {
+    recoveryFilter = filter
+    recoveryConfig = config
+  }
+
+  func command(_ line: String, queue: DispatchQueue) {
+    if line == "keyframe" {
+      needsKeyframe = true
+      if #available(macOS 14.0, *) {
+        freshSample(queue: queue)
+      }
+      return
+    }
+    let parts = line.split(separator: " ")
+    guard parts.count == 3, parts[0] == "rate", let rate = Int(parts[1]),
+          let fps = Int32(parts[2]), (100_000...150_000_000).contains(rate),
+          fps > 0 && fps <= frameRate, let encoder else { return }
+    let status = VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: rate as CFNumber)
+    let applied = (try? copyVTProperty(encoder, kVTCompressionPropertyKey_AverageBitRate)) as? NSNumber
+    let ok = status == noErr && applied?.intValue == rate
+    if ok { limitEncoderBurst(encoder, rate) }
+    if ok && fps != limit {
+      _ = VTSessionSetProperty(encoder, key:kVTCompressionPropertyKey_ExpectedFrameRate, value:fps as CFNumber)
+      cadence = CaptureCadence(fps: fps)
+      limit = fps
+    }
+    let result = ok ? "ok" : "error"
+    FileHandle.standardError.write(Data("RDC1 rate \(rate) \(result)\n".utf8))
+  }
+
+  @available(macOS 14.0, *)
+  private func freshSample(queue: DispatchQueue) {
+    guard !snapshotPending, !sourceUnavailable, let filter = recoveryFilter,
+          let config = recoveryConfig else { return }
+    let previous = sequence
+    snapshotPending = true
+    SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self] sample, _ in
+      queue.async { [weak self] in
+        guard let self else { return }
+        self.snapshotPending = false
+        guard let sample, self.recoveryFilter === filter, self.sequence == previous,
+              !self.sourceUnavailable else { return }
+        self.encodeVideoSample(sample)
+      }
+    }
+  }
   func initialize() throws {
     encoder = try encoderSession(codecType, width, height, frameRate, bitrate)
   }
@@ -648,15 +717,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   // A static surface may have no damage during a stream handoff. Obtain one
   // real sample from the identical approved filter. Live samples win races.
   @available(macOS 14.0, *)
-  func primeVideo(filter: SCContentFilter, config: SCStreamConfiguration, queue: DispatchQueue) {
-    queue.asyncAfter(deadline: .now() + .milliseconds(850)) { [weak self] in
-      guard let self, self.sequence == 0, !self.sourceUnavailable else { return }
-      SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self] sample, _ in
-        guard let sample else { return }
-        queue.async { [weak self] in
-          guard let self, self.sequence == 0, !self.sourceUnavailable else { return }
-          self.encodeVideoSample(sample)
-        }
+  func primeVideo(queue: DispatchQueue) {
+    for delay in [650, 1600, 3400] {
+      queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+        guard let self, self.sequence == 0 else { return }
+        self.freshSample(queue: queue)
       }
     }
   }
@@ -690,10 +755,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     let captureDelivery = delivery
     let submitted = DispatchTime.now().uptimeNanoseconds
+    let force = needsKeyframe
+    needsKeyframe = false
+    let properties = force ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
     let status = VTCompressionSessionEncodeFrame(
       encoder, imageBuffer: image,
       presentationTimeStamp: pts,
-      duration: CMTime(value: 1, timescale: frameRate), frameProperties: nil,
+      duration: CMTime(value: 1, timescale: limit), frameProperties: properties,
       infoFlagsOut: &flags,
       outputHandler: { status, _, encoded in
         let elapsed = DispatchTime.now().uptimeNanoseconds - submitted
@@ -707,7 +775,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
       })
     if status != noErr { FileHandle.standardError.write(Data("VTCompressionSessionEncodeFrame \(status)\n".utf8)); exit(5) }
     // Startup must not depend on a second content change to release the IDR.
-    if sequence == 1 {
+    if force {
       let flushed = VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: pts)
       if flushed != noErr { FileHandle.standardError.write(Data("VideoToolbox initial frame flush failed\n".utf8)); exit(5) }
     }
@@ -724,7 +792,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     super.viewDidMoveToWindow()
     clock?.cancel()
     clock = nil
-    guard window != nil else { return }
+    guard window != nil, !CommandLine.arguments.contains("--fixture-still") else { return }
     let timer = DispatchSource.makeTimerSource(queue: .main)
     timer.schedule(deadline: .now(), repeating: .nanoseconds(16_666_667), leeway: .microseconds(500))
     timer.setEventHandler { [weak self] in self?.needsDisplay = true }
@@ -876,7 +944,7 @@ struct Main {
         var formats: [[String: Int]] = []
         func add(_ w:Int, _ h:Int, _ fps:Int) {
           let f = ["width":w,"height":h,"fps":fps]
-          guard formats.count < 64, !formats.contains(f), nativeRate(Int32(w),Int32(h),Int32(fps)),
+          guard formats.count < 64, !formats.contains(f), nativeRate(Int32(w),Int32(h),Int32(fps)) || retinaRate(Int32(w),Int32(h),Int32(fps)),
                 hardware(codecType,Int32(w),Int32(h),Int32(fps),probeBitrate(Int32(w),Int32(h),Int32(fps))) else {return}
           formats.append(f)
         }
@@ -900,7 +968,7 @@ struct Main {
           for d in screens {
             let hz = d["refresh_hz"] as? Double ?? 0
             for size in d["capture_sizes"] as? [[String:Int]] ?? [] {
-              guard let w = size["width"], let h = size["height"], nativeRaster(Int32(w),Int32(h)),
+              guard let w = size["width"], let h = size["height"], nativeRaster(Int32(w),Int32(h)) || retinaRate(Int32(w),Int32(h),30),
                     (w == d["width"] as? Int && h == d["height"] as? Int) == nativeOnly else { continue }
               for rate in displayRates(Int32(w),Int32(h),hz) {
                 let fps = Int(rate)
@@ -1000,7 +1068,8 @@ struct Main {
           guard pixelScreen != nil else { throw Failure.unavailable("pixel chart needs a connected display") }
         }
         let window = makeFixtureWindow(wallpaper: photo, pixelScreen: pixelScreen)
-        var result: [String: Any] = ["window_id": window.windowNumber]
+        var result: [String: Any] = ["window_id": window.windowNumber,
+                                    "fixture_still": CommandLine.arguments.contains("--fixture-still")]
         if pixelScreen != nil {
           result["scale"] = window.backingScaleFactor
           result["logical_width"] = Int(window.frame.width)
@@ -1117,19 +1186,28 @@ struct Main {
       if !audio { try capture.initialize() }
       let stream = SCStream(filter: filter, configuration: config, delegate: capture)
       let sampleQueue = DispatchQueue(label: "rd.screen", qos: .userInitiated)
+      capture.setFilter(filter, config: config)
       try stream.addStreamOutput(
         capture, type: audio ? .audio : .screen, sampleHandlerQueue: sampleQueue)
       // The header precedes all media callbacks, including synchronous startup callbacks.
-      let videoHeader = captureTiming ? "RDS4" : (encoderStats ? "RDS3" : (timedOutput ? "RDS2":"RDS1"))
+      let controlled = captureTiming && CommandLine.arguments.contains("--encoder-control")
+      let videoHeader = controlled ? "RDS5" : captureTiming ? "RDS4" : (encoderStats ? "RDS3" : (timedOutput ? "RDS2":"RDS1"))
       try stdout.write(contentsOf: Data((audio ? "RDA1" : videoHeader).utf8))
       try await stream.startCapture()
       if #available(macOS 14.0, *), !audio {
-        capture.primeVideo(filter: filter, config: config, queue: sampleQueue)
+        capture.primeVideo(queue: sampleQueue)
       }
       if CommandLine.arguments.contains("--watch-stdin") {
         Task { @MainActor in
           await withCheckedContinuation { ended in
-            DispatchQueue.global().async { _ = readLine(); ended.resume() }
+            DispatchQueue.global().async {
+              while let line = readLine() {
+                if controlled {
+                  sampleQueue.async { capture.command(line, queue: sampleQueue) }
+                }
+              }
+              ended.resume()
+            }
           }
           try? await stream.stopCapture()
           sampleQueue.sync { capture.stopVideo() }
@@ -1143,7 +1221,9 @@ struct Main {
           if pids != running {
             let latest = try await SCShareableContent.excludingDesktopWindows(
               false, onScreenWindowsOnly: true)
-            try await stream.updateContentFilter(desktopFilter(latest))
+            let nextFilter = try desktopFilter(latest)
+            sampleQueue.sync { capture.setFilter(nextFilter, config: config) }
+            try await stream.updateContentFilter(nextFilter)
             pids = running
           }
         }

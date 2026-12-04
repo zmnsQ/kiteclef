@@ -108,7 +108,12 @@ class _RemoteCardState extends State<_RemoteCard> {
     final name = item['display_name']?.toString() ?? '设备';
     final open = widget.onDetails;
     void wakeDevice() => action(context, () => d.wake(item['device_id']));
-    final label = online ? '远程控制' : '远程开机';
+    final mobile = isMobileShareHost(os);
+    final label = online
+        ? shareActionLabel(os)
+        : mobile
+        ? '设备离线'
+        : '远程开机';
     return MouseRegion(
       onEnter: (_) => setState(() => hover = true),
       onExit: (_) => setState(() => hover = false),
@@ -182,7 +187,7 @@ class _RemoteCardState extends State<_RemoteCard> {
                           ),
                           const SizedBox(height: 3),
                           Text(
-                            wake == null
+                            wake == null || mobile
                                 ? osName(os)
                                 : '${osName(os)} · ${wakeLabel(wake)}',
                             maxLines: 1,
@@ -230,10 +235,14 @@ class _RemoteCardState extends State<_RemoteCard> {
                           ),
                           onPressed: online
                               ? () => showPair(context, d, item)
+                              : mobile
+                              ? null
                               : wakeDevice,
                           icon: Icon(
                             online
                                 ? Icons.cast_rounded
+                                : mobile
+                                ? Icons.smartphone
                                 : Icons.power_settings_new_rounded,
                             size: 15,
                           ),
@@ -245,7 +254,7 @@ class _RemoteCardState extends State<_RemoteCard> {
                         ),
                       ),
                     ),
-                    if (online)
+                    if (online && !mobile)
                       IconButton(
                         tooltip: '传文件',
                         onPressed: () =>
@@ -270,9 +279,16 @@ class _RemoteCardState extends State<_RemoteCard> {
                       ),
                       onSelected: (value) =>
                           value == 'details' ? open() : wakeDevice(),
-                      itemBuilder: (_) => const [
-                        PopupMenuItem(value: 'details', child: Text('设备详情')),
-                        PopupMenuItem(value: 'wake', child: Text('远程开机')),
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(
+                          value: 'details',
+                          child: Text('设备详情'),
+                        ),
+                        if (!mobile)
+                          const PopupMenuItem(
+                            value: 'wake',
+                            child: Text('远程开机'),
+                          ),
                       ],
                     ),
                   ],

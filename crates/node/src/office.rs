@@ -51,6 +51,7 @@ pub(super) struct Office {
     pub(super) capture: CaptureSettings,
     pub(super) formats: Vec<Value>,
     pending_select: Option<Uuid>,
+    retired_selections: std::collections::VecDeque<Uuid>,
     pub(super) remote_profiles: bool,
     pub(super) telemetry: crate::telemetry::Telemetry,
     pub(super) bitrate: crate::profiles::AdaptiveBitrate,
@@ -87,6 +88,7 @@ impl Office {
             capture: Default::default(),
             formats: vec![],
             pending_select: None,
+            retired_selections: Default::default(),
             remote_profiles: false,
             telemetry: Default::default(),
             requested_profile: None,
@@ -620,15 +622,38 @@ impl Office {
                 .await?,
         );
         // Other reliable controls may precede the matching acknowledgment on SCTP.
-        tokio::time::timeout(Duration::from_secs(6), async {
+        let result=tokio::time::timeout(Duration::from_secs(6), async {
             while self.pending_select.is_some() {
-                let raw = pc.recv_text(CTRL, Duration::from_secs(6)).await?;
-                self.control(pc, &raw, CTRL).await?;
+                tokio::select!{
+                    raw=pc.recv_text(CTRL,Duration::from_secs(3600))=>self.control(pc,&raw?,CTRL).await?,
+                    raw=pc.recv_text(MOTION,Duration::from_secs(3600))=>self.motion(&raw?).await?,
+                }
             }
             Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("media.confirm timed out")??;
+        }).await.context("media.confirm timed out").and_then(|r|r);
+        if result.is_err() {
+            self.retire_selection();
+        }
+        result
+    }
+    fn retire_selection(&mut self) {
+        if let Some(id) = self.pending_select.take() {
+            if self.retired_selections.len() == 16 {
+                self.retired_selections.pop_front();
+            }
+            self.retired_selections.push_back(id);
+        }
+    }
+    fn acknowledge_selection(&mut self, id: Uuid) -> Result<()> {
+        if let Some(index) = self.retired_selections.iter().position(|v| *v == id) {
+            self.retired_selections.remove(index);
+            return Ok(());
+        }
+        ensure!(
+            self.pending_select == Some(id),
+            "unexpected format confirmation"
+        );
+        self.pending_select = None;
         Ok(())
     }
     pub(super) fn can_switch(&self) -> bool {
@@ -722,10 +747,7 @@ impl Office {
                     .await?;
             }
             "media.confirm" if self.host => {
-                ensure!(
-                    self.pending_select.take() == Some(id(p, "select_id")?),
-                    "unexpected format confirmation"
-                );
+                self.acknowledge_selection(id(p, "select_id")?)?;
             }
             "input.absolute" | "input.wheel" | "input.key" | "input.button" | "input.state" => {
                 self.apply_input(t, p).await?
@@ -936,5 +958,27 @@ mod input_degradation_tests {
                 json!(scopes)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn expired_format_request_releases_switch_and_late_confirmation_cannot_complete_the_next_one() {
+        let mut office = Office::new(Uuid::new_v4(), true, PathBuf::new(), vec!["view".into()]);
+        let old = Uuid::new_v4();
+        let current = Uuid::new_v4();
+        office.pending_select = Some(old);
+        office.retire_selection();
+        assert!(office.can_switch());
+        office.pending_select = Some(current);
+        office.acknowledge_selection(old).unwrap();
+        assert_eq!(office.pending_select, Some(current));
+        assert!(office.acknowledge_selection(Uuid::new_v4()).is_err());
+        assert_eq!(office.pending_select, Some(current));
+        office.acknowledge_selection(current).unwrap();
+        assert!(office.can_switch());
     }
 }

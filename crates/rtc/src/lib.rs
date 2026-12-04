@@ -650,9 +650,45 @@ impl RtcEngine {
             }
             _ => "p2p",
         };
-        Ok(
-            serde_json::json!({"kind":kind,"badge":badge,"local_type":lt,"remote_type":rt,"local_address":l.address,"remote_address":r.address,"rtt_ms":rtt}),
-        )
+        let mut path = serde_json::json!({"kind":kind,"badge":badge,"local_type":lt,"remote_type":rt,"local_address":l.address,"remote_address":r.address,"rtt_ms":rtt});
+        if let Some(estimate) = report
+            .candidate_pairs()
+            .find(|s| s.local_candidate_id == l.id && s.remote_candidate_id == r.id)
+            .map(|s| s.available_outgoing_bitrate)
+            .filter(|v| v.is_finite() && *v > 0.)
+        {
+            path["estimated_available_bps"] = estimate.into();
+        }
+        // Use only our outgoing video SSRC. An audio receiver report or a
+        // default-initialized statistic is not an observation of the picture.
+        if let Some(outbound) = report
+            .outbound_rtp_streams()
+            .find(|v| v.sent_rtp_stream_stats.rtp_stream_stats.kind == RtpCodecKind::Video)
+        {
+            path["video_pli_count"] = outbound.pli_count.into();
+            path["video_fir_count"] = outbound.fir_count.into();
+            path["video_nack_count"] = outbound.nack_count.into();
+            path["video_sent_packets"] = outbound.sent_rtp_stream_stats.packets_sent.into();
+            path["video_sent_bytes"] = outbound.sent_rtp_stream_stats.bytes_sent.into();
+            let ssrc = outbound.sent_rtp_stream_stats.rtp_stream_stats.ssrc;
+            for entry in report.iter() {
+                if let rtc::statistics::report::RTCStatsReportEntry::RemoteInboundRtp(remote) =
+                    entry
+                {
+                    if remote.received_rtp_stream_stats.rtp_stream_stats.ssrc == ssrc
+                        && remote.round_trip_time_measurements > 0
+                    {
+                        path["video_rr_count"] = remote.round_trip_time_measurements.into();
+                        path["video_fraction_lost"] = remote.fraction_lost.into();
+                        // This webrtc-rs field contains the RR block's extended highest RTP sequence.
+                        path["video_rr_highest_seq"] =
+                            remote.received_rtp_stream_stats.packets_received.into();
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(path)
     }
     /// Create an offer and wait for ICE gathering to complete.
     /// Creates rd.ctrl.v1/rd.motion.v1/rd.file.v1 first if they do not exist.

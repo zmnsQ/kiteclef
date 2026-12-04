@@ -333,7 +333,16 @@ void main() {
       final limitedId = await login(limitedHost, 'Read-only workstation');
       final limited = await host.call('connect', {
         'peer_id': limitedId['device_id'],
-        'scopes': ['view', 'audio', 'input'],
+        // The released Android 0.2.3 viewer requests these optional scopes.
+        'scopes': [
+          'view',
+          'audio',
+          'input',
+          'clipboard.read',
+          'clipboard.write',
+          'file.read',
+          'file.write',
+        ],
       });
       bool limitedSession(Obj event) => event['sid'] == limited['sid'];
       final automatic = await limitedHost.event(
@@ -341,6 +350,10 @@ void main() {
         limitedSession,
       );
       expect(automatic['approval_policy'], 'auto');
+      expect(
+        automatic['granted_scopes'],
+        unorderedEquals(['view', 'audio', 'input']),
+      );
       for (final end in [host, limitedHost]) {
         await end.event('session.ready', limitedSession);
         final lost = await end.event('session.input_degraded', limitedSession);
@@ -660,7 +673,9 @@ void main() {
         await tester.tap(find.byKey(const Key('hud-toggle')));
         await tester.pump();
       }
-      await tester.tap(find.byKey(const Key('disconnect')));
+      final disconnect = find.byKey(const Key('disconnect')).hitTestable();
+      await waitFor(() => disconnect.evaluate().isNotEmpty, '展开远控工具栏的断开按钮');
+      await tester.tap(disconnect);
       await host.event('session.closed', (p) => p['sid'] == sid);
       await waitFor(() => d.sid == null && !d.connecting, '返回设备页');
 
