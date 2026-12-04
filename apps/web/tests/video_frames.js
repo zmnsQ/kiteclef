@@ -2,7 +2,7 @@
 // real peer connections; the sender initially has no video source.
 async ({ zeroFrames, fallback }) => {
   const {Session, fingerprint} = await import("/assets/session.js");
-  const {identityFor, id, hashBytes} = await import("/assets/identity.js");
+  const {identityFor, id, hashBytes, sign} = await import("/assets/identity.js");
   const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
   const until = async (predicate) => {
     for (let n = 0; n < 500; n++) {
@@ -29,7 +29,16 @@ async ({ zeroFrames, fallback }) => {
     const timeout = window.setTimeout;
     if (zeroFrames) window.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 65000 ? 15000 : ms, ...args);
     try { await session.start(); } finally { window.setTimeout = timeout; }
-    session.grants = ["view"];
+    // Use a signed acceptance; the test negotiates its paired transports below.
+    session.offer = async () => {};
+    const accept = {v: 1, id: id(), sid: session.sid, generation: 1, key_version: 1,
+      from: hostId.id, to: identity.id, type: "session.accept", payload: {
+        invite_hash: session.inviteHash, mode: "builtin.rtc", granted: ["view"],
+        expires_at: new Date(Date.now() + 120000).toISOString().replace(/\.\d{3}Z$/, "Z"),
+      }};
+    session.receive({...accept, sig: await sign(hostId, "signal", accept)});
+    await session.inbound;
+    if (!session.acceptHash) throw Error("Signed acceptance not applied");
     const offered = messages[0].payload.formats;
 
     viewer.ontrack = e => session.stream.addTrack(e.track);
@@ -91,6 +100,10 @@ async ({ zeroFrames, fallback }) => {
     track = canvas.captureStream(25).getVideoTracks()[0];
     await sender.replaceTrack(track);
     await until(() => session.active);
+    const beforeOffline = await decoded();
+    session.presence({device_id: hostId.id, state: "offline"});
+    await session.inbound;
+    await until(async () => await decoded() > beforeOffline);
     const second = send("media.select", {format: offered.at(-1)});
     await until(() => confirms.length === 2);
     const count = await decoded();
