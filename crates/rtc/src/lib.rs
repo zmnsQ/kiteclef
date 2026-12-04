@@ -35,7 +35,9 @@ use webrtc::runtime::default_runtime;
 pub const CTRL: &str = "rd.ctrl.v1";
 pub const MOTION: &str = "rd.motion.v1";
 pub const FILE: &str = "rd.file.v1";
+pub const PROJECTION: &str = "rd.projection.jpeg.v1";
 pub const EXTENSION_CHANNELS: &[&str] = &[
+    PROJECTION,
     "rd.fs.v1",
     "rd.fs.data.v1",
     "rd.ports.v1",
@@ -126,7 +128,7 @@ impl RtcConfig {
 }
 
 fn requires_ready(label: &str) -> bool {
-    matches!(label, "rd.term.v1" | "rd.seamless.v1")
+    matches!(label, "rd.term.v1" | "rd.seamless.v1" | PROJECTION)
 }
 
 #[derive(Default)]
@@ -218,6 +220,8 @@ impl PeerConnectionEventHandler for Handler {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoLevels {
     Legacy,
+    /// Android WebView may expose only level 3.1 constrained baseline.
+    MobileReceive,
     /// Receiver can decode both payload types. Legacy remains first for older hosts.
     OfferBoth,
     /// Sender selected the high-level encoding after checking the peer's offer.
@@ -488,6 +492,16 @@ impl RtcEngine {
         let rtc_config = config.configuration(credentials.as_ref());
         let mut media = MediaEngine::default();
         for &hevc in codecs {
+            if video_levels == VideoLevels::MobileReceive {
+                if !hevc {
+                    let mut mobile = codec_for(RtpCodecKind::Video, false);
+                    mobile.rtp_codec.sdp_fmtp_line =
+                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                            .into();
+                    media.register_codec(mobile, RtpCodecKind::Video)?;
+                }
+                continue;
+            }
             if video_levels != VideoLevels::High {
                 media.register_codec(codec_for(RtpCodecKind::Video, hevc), RtpCodecKind::Video)?;
             }

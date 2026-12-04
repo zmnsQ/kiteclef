@@ -412,6 +412,7 @@ class DeskController extends ChangeNotifier {
   Obj? appliedRemoteProfile, nativeDisplaySize;
   Obj? negotiatedVideoFormat;
   VideoCodec? get confirmedVideoCodec {
+    if (androidProjectionFrames) return null;
     final profile = isSessionHost ? capture['profile'] : appliedRemoteProfile;
     return (profile is Map ? VideoCodec.fromWire(profile['codec']) : null) ??
         VideoCodec.fromWire(negotiatedVideoFormat?['codec']);
@@ -742,6 +743,7 @@ class DeskController extends ChangeNotifier {
     _ => {},
   };
   bool? nativeVideoActive;
+  bool androidProjectionFrames = false;
   Obj stats = {}, path = {}, proof = {}, wakeJobs = {}, inputEcho = {};
   Obj lastSessionPath = {};
   final transfers = <String, Obj>{};
@@ -861,6 +863,7 @@ class DeskController extends ChangeNotifier {
     terminalStatus = {};
     preview.value = null;
     nativeVideoActive = null;
+    androidProjectionFrames = false;
     stats = {};
     if (path['badge'] case final String badge
         when const {'LAN', 'IPv6', 'P2P', 'RELAY'}.contains(badge)) {
@@ -2012,6 +2015,8 @@ class DeskController extends ChangeNotifier {
       case 'media.renderer':
         if (!ready || p['kind'] != 'video' || p['active'] is! bool) return;
         nativeVideoActive = p['active'] as bool;
+        androidProjectionFrames =
+            p['transport'] == 'rd.projection.jpeg.v1' && p['active'] == false;
         break;
       case 'media.preview':
         if (ready && !isSessionHost) {

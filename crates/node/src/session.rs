@@ -506,6 +506,8 @@ impl Peer {
             } else {
                 VideoLevels::Legacy
             }
+        } else if tool.is_none() && self.opts.peer_platform == "android" {
+            VideoLevels::MobileReceive
         } else {
             VideoLevels::OfferBoth
         };
@@ -724,6 +726,9 @@ impl Peer {
         #[cfg(feature = "interop-tests")]
         let live_permissions = live_permissions && !fault("legacy-permissions");
         let mut extensions = rd_session::extensions::advertised(&office.scopes);
+        if self.opts.host || self.opts.peer_platform != "android" || !office.allowed("view") {
+            extensions.retain(|label| *label != rd_rtc::PROJECTION);
+        }
         if let Some(tool) = tool {
             extensions.retain(|name| *name == tool.extension());
         }
@@ -1498,20 +1503,26 @@ impl Peer {
             }
         }
         if !self.opts.host {
-            tasks.spawn(rd_media::receive(
+            tasks.spawn(rd_media::receive_tracks(
                 pc.clone(),
                 tx.clone(),
-                self.opts.remote_source == "synthetic",
                 office.allowed("audio"),
                 started,
-                office.formats.iter().all(|f| f["codec"] == "hevc"),
-                office
-                    .formats
-                    .iter()
-                    .filter_map(|f| {
-                        Some((f["width"].as_u64()? as u32, f["height"].as_u64()? as u32))
-                    })
-                    .collect(),
+                rd_media::ReceiveVideo {
+                    synthetic: self.opts.remote_source == "synthetic",
+                    projection_negotiated: office
+                        .extensions
+                        .iter()
+                        .any(|s| s == rd_rtc::PROJECTION),
+                    hevc: office.formats.iter().all(|f| f["codec"] == "hevc"),
+                    dimensions: office
+                        .formats
+                        .iter()
+                        .filter_map(|f| {
+                            Some((f["width"].as_u64()? as u32, f["height"].as_u64()? as u32))
+                        })
+                        .collect(),
+                },
             ));
         }
         let features = crate::features::Features::launch(

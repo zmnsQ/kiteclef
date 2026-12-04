@@ -1,5 +1,6 @@
 //! One H.264 access unit per video sample and one 20 ms Opus packet per audio sample.
 pub mod desktop;
+mod projection;
 pub use rtc::rtp_transceiver::rtp_sender::RtpCodecKind as Kind;
 #[cfg(any(unix, windows))]
 mod native;
@@ -780,6 +781,13 @@ pub async fn send_audio(track: Track, screen: bool, tx: mpsc::Sender<Value>) -> 
     }
     Ok(())
 }
+pub struct ReceiveVideo {
+    pub synthetic: bool,
+    pub hevc: bool,
+    pub projection_negotiated: bool,
+    pub dimensions: Vec<(u32, u32)>,
+}
+
 pub async fn receive(
     pc: Arc<RtcEngine>,
     tx: mpsc::Sender<Value>,
@@ -787,18 +795,65 @@ pub async fn receive(
     audio_allowed: bool,
     start: Instant,
     hevc: bool,
-    mut dimensions: Vec<(u32, u32)>,
+    dimensions: Vec<(u32, u32)>,
 ) -> Result<()> {
+    receive_tracks(
+        pc,
+        tx,
+        audio_allowed,
+        start,
+        ReceiveVideo {
+            synthetic,
+            hevc,
+            dimensions,
+            projection_negotiated: false,
+        },
+    )
+    .await
+}
+
+pub async fn receive_tracks(
+    pc: Arc<RtcEngine>,
+    tx: mpsc::Sender<Value>,
+    audio_allowed: bool,
+    start: Instant,
+    video: ReceiveVideo,
+) -> Result<()> {
+    let ReceiveVideo {
+        synthetic,
+        hevc,
+        mut dimensions,
+        projection_negotiated,
+    } = video;
     dimensions.retain(|&(w, h)| desktop::native_raster(w, h));
     ensure!(!dimensions.is_empty(), "no negotiated video dimensions");
     let dimensions = Arc::new(dimensions);
     let mut readers = JoinSet::new();
+    let gate = Arc::new(projection::Gate::default());
+    if projection_negotiated {
+        let pc = pc.clone();
+        let tx = tx.clone();
+        let gate = gate.clone();
+        readers.spawn(async move {
+            let result = projection::receive(pc, gate.clone(), tx.clone(), start).await;
+            if gate.jpeg_active() {
+                return result;
+            }
+            // If an optional channel was unavailable or abandoned while ordinary
+            // RTP was running, its lifecycle must not terminate that video track.
+            if let Err(error) = result {
+                let _ = tx
+                    .try_send(json!({"event":"projection_unavailable","detail":error.to_string()}));
+            }
+            std::future::pending().await
+        });
+    }
     loop {
         tokio::select! {
             incoming=pc.next_track()=>{
                 let track=incoming?;
                 ensure!(audio_allowed || track.kind().await!=RtpCodecKind::Audio,"unexpected audio track");
-                readers.spawn(read_track(track,tx.clone(),synthetic,start, dimensions.clone(),hevc));
+                readers.spawn(read_track(track,tx.clone(),synthetic,start, dimensions.clone(),hevc,gate.clone()));
             }
             Some(done)=readers.join_next()=>{done??;anyhow::bail!("RTP track ended");}
         }
@@ -811,6 +866,7 @@ async fn read_track(
     start: Instant,
     dimensions: Arc<Vec<(u32, u32)>>,
     hevc: bool,
+    gate: Arc<projection::Gate>,
 ) -> Result<()> {
     if track.kind().await == RtpCodecKind::Audio {
         return read_audio(track, tx).await;
@@ -826,6 +882,7 @@ async fn read_track(
     let mut workers = JoinSet::new();
     let stats = tx.clone();
     let remote = track.clone();
+    let render_gate = gate.clone();
     let pli_count = submitted.clone();
     workers.spawn(async move {
         use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
@@ -849,7 +906,7 @@ async fn read_track(
         #[cfg(any(unix, windows))] let mut input=input;
         #[cfg(any(unix, windows))] match native::connect(if hevc{2}else{1}).await {
             Ok(Some(socket))=>{
-                let _=stats.try_send(json!({"event":"renderer","kind":"video","active":true,"transport":native::TRANSPORT}));
+                if !render_gate.jpeg_active() {let _=stats.try_send(json!({"event":"renderer","kind":"video","active":true,"transport":native::TRANSPORT}));}
                 let result=native::video(socket,&mut input,&stats,start,&dimensions,hevc).await;
                 let _=stats.try_send(json!({"event":"renderer","kind":"video","active":false,"reason":"native renderer disconnected"}));
                 if hevc {return result;}
@@ -863,7 +920,7 @@ async fn read_track(
     });
     workers.spawn_blocking(move || encode_previews(work, tx));
     tokio::select! {
-        result=video_packets(track,frames,feedback,submitted,hevc)=>result,
+        result=video_packets(track,frames,feedback,submitted,hevc,gate)=>result,
         Some(done)=workers.join_next()=>{done??;anyhow::bail!("video worker ended")}
     }
 }
@@ -1061,6 +1118,7 @@ async fn video_packets(
     feedback: mpsc::Sender<u32>,
     submitted: Arc<std::sync::atomic::AtomicU64>,
     hevc: bool,
+    gate: Arc<projection::Gate>,
 ) -> Result<()> {
     let mut stats = TransportStats::default();
     let mut unpack = H264Packet::default();
@@ -1073,6 +1131,9 @@ async fn video_packets(
     let mut wait_for_idr = true;
     let mut reorder = VideoReorder::default();
     while let Some(p) = reorder.next(track.as_ref()).await {
+        if gate.jpeg_active() {
+            continue;
+        }
         if stream != Some(p.header.ssrc) {
             ensure!(stream.is_none(), "unexpected video SSRC change");
             let mime = track
@@ -1142,6 +1203,9 @@ async fn video_packets(
         if wait_for_idr && !idr {
             let _ = feedback.try_send(p.header.ssrc);
             stats.recovery_drops += 1;
+            continue;
+        }
+        if !gate.use_rtp() {
             continue;
         }
         stats.pli_requests = submitted.load(std::sync::atomic::Ordering::Relaxed);

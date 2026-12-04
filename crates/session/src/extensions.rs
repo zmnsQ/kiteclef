@@ -2,8 +2,9 @@
 use anyhow::{ensure, Result};
 use serde_json::Value;
 
-const EXTENSIONS: [(&str, Option<&str>); 7] = [
+const EXTENSIONS: [(&str, Option<&str>); 8] = [
     ("media.telemetry", Some("view")),
+    ("rd.projection.jpeg.v1", Some("view")),
     ("files", None),
     ("ports", None),
     ("avinput", None),
@@ -71,6 +72,30 @@ pub fn negotiate(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn projection_requires_view_both_ready_and_current_answer() {
+        let h = "a".repeat(64);
+        let ok = json!({"answer_hash":h,"extensions":["rd.projection.jpeg.v1"]});
+        assert_eq!(
+            negotiate(&h, &["view".into()], &ok, &ok).unwrap(),
+            ["rd.projection.jpeg.v1"]
+        );
+        assert!(negotiate(&h, &["input".into()], &ok, &ok)
+            .unwrap()
+            .is_empty());
+        assert!(
+            negotiate(&h, &["view".into()], &ok, &json!({"answer_hash":h}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(negotiate(
+            &h,
+            &["view".into()],
+            &ok,
+            &json!({"answer_hash":"b".repeat(64),"extensions":["rd.projection.jpeg.v1"]})
+        )
+        .is_err());
+    }
     #[test]
     fn telemetry_requires_view_and_both_announcements() {
         let h = "a".repeat(64);

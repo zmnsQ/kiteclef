@@ -540,7 +540,7 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
       if (d.appliedRemoteProfile != null && active != null)
         Text('主机已应用 ${active.width} × ${active.height} · ${active.fps} FPS'),
       Text(
-        '本场编码 · ${d.confirmedVideoCodec?.label ?? '未上报'}',
+        '本场编码 · ${d.androidProjectionFrames ? 'JPEG 屏幕共享' : d.confirmedVideoCodec?.label ?? '未上报'}',
         style: const TextStyle(color: muted),
       ),
       if (widget.renderInfo != null)

@@ -339,7 +339,11 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
     if (!texture && (preview == null || preview.sid != d.sid)) return '正在等待首帧';
     final width = texture ? nativeStats['width'] : preview!.width;
     final height = texture ? nativeStats['height'] : preview!.height;
-    final path = texture ? '原生纹理' : 'JPEG 兼容预览';
+    final path = texture
+        ? '原生纹理'
+        : d.androidProjectionFrames
+        ? '安卓屏幕共享 · JPEG'
+        : 'JPEG 兼容预览';
     if (width is! int || height is! int || width <= 0 || height <= 0) {
       return path;
     }

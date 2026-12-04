@@ -2316,6 +2316,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "webrtc",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
