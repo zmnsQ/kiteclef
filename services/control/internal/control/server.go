@@ -27,22 +27,23 @@ import (
 
 type M = map[string]any
 type Options struct {
-	EmailSender        CodeSender
-	LoginEmailSender   CodeSender
-	LatestRelease      M
-	LatestMacOSRelease M
-	EmailCodeKey       []byte
-	RegistrationMode   string
-	InviteCodes        []string
-	AdminToken         string
-	MonthlyRelayQuota  *int
-	RelayNodes         []RelayNode
-	STUNURLs           []string
-	TrustedProxy       string
-	Key                []byte
-	TURNSecret         string
-	TURNURLs           []string
-	Now                func() time.Time
+	EmailSender          CodeSender
+	LoginEmailSender     CodeSender
+	LatestRelease        M
+	LatestMacOSRelease   M
+	LatestAndroidRelease M
+	EmailCodeKey         []byte
+	RegistrationMode     string
+	InviteCodes          []string
+	AdminToken           string
+	MonthlyRelayQuota    *int
+	RelayNodes           []RelayNode
+	STUNURLs             []string
+	TrustedProxy         string
+	Key                  []byte
+	TURNSecret           string
+	TURNURLs             []string
+	Now                  func() time.Time
 }
 type Server struct {
 	relayHealth   map[string]nodeHealth
@@ -89,7 +90,7 @@ func New(st Store, c Options) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	for name, release := range map[string]M{"latest release": c.LatestRelease, "latest macOS release": c.LatestMacOSRelease} {
+	for name, release := range map[string]M{"latest release": c.LatestRelease, "latest macOS release": c.LatestMacOSRelease, "latest Android release": c.LatestAndroidRelease} {
 		if release != nil {
 			if e := w.Schemas["LatestRelease"].Validate(release); e != nil {
 				return nil, fmt.Errorf("invalid %s: %w", name, e)
@@ -298,6 +299,10 @@ type cached struct {
 	Until  int64
 }
 
+// The original mobile Instance decoder rejects additional properties. Its HTTP
+// client sends this default Dart SDK user agent and no platform selector.
+var dartIOUserAgent = regexp.MustCompile(`^Dart/[0-9]+\.[0-9]+(\.[0-9]+)? \(dart:io\)$`)
+
 func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operation) {
 	o := call{op: op, dev: r.PathValue("device_id"), wake: r.PathValue("wake_id"), sid: r.PathValue("session_id"), limit: 100, trustID: r.PathValue("id")}
 	o.source = s.requestSource(r)
@@ -314,6 +319,10 @@ func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operat
 		return
 	}
 	query := r.URL.Query()
+	legacyMobile := op.ID == "instance" && !query.Has("platform") && dartIOUserAgent.MatchString(r.UserAgent())
+	if legacyMobile {
+		o.platform = "android"
+	}
 	for k, v := range query {
 		if op.ID == "instance" && k == "platform" && len(v) == 1 && len(v[0]) <= 64 {
 			o.platform = v[0]
@@ -451,6 +460,12 @@ func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operat
 	}
 	if out.code == "" {
 		out.status = op.Status
+	}
+	if op.ID == "instance" {
+		w.Header().Add("Vary", "User-Agent")
+		if body, ok := out.body.(M); ok && legacyMobile {
+			delete(body, "max_invite_ttl_seconds")
+		}
 	}
 	s.writeSessionCookies(w, r, o, out)
 	s.sendHTTP(w, out)

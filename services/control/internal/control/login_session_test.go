@@ -8,9 +8,11 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -303,6 +305,65 @@ func TestLoginEmailVerificationAtomicUse(t *testing.T) {
 	a, bstatus := <-result, <-result
 	if !(a == 200 && bstatus == 401 || a == 401 && bstatus == 200) {
 		t.Fatal("duplicate exchange", a, bstatus)
+	}
+}
+
+func TestInstanceLegacyDartRepresentation(t *testing.T) {
+	downloads := M{}
+	for _, key := range []string{"macos_arm64", "windows_x64", "windows_arm64", "android_arm64", "android_universal"} {
+		downloads[key] = "https://example.test/download/" + key
+	}
+	release := M{"version": "0.2.3", "tag": "v0.2.3", "release_url": "https://example.test/releases/v0.2.3", "notes": "update", "downloads": downloads}
+	android := maps.Clone(release)
+	android["version"], android["tag"] = "0.2.5", "v0.2.5"
+	l := newLabWith(t, NewMemory(), Options{LatestRelease: release, LatestAndroidRelease: android, LoginEmailSender: &codeInbox{}})
+	standard := l.req("GET", "/instance", "", nil, "", 200)
+	if integer(standard, "max_invite_ttl_seconds") != 300 || standard["latest_release"] == nil || standard["login_email_2fa"] != true {
+		t.Fatal("missing standard instance fields")
+	}
+	for _, test := range []struct {
+		name, userAgent, query string
+		legacy                 bool
+	}{
+		{"default Dart mobile", "Dart/3.14 (dart:io)", "", true},
+		{"earlier Dart SDK", "Dart/3.12 (dart:io)", "", true},
+		{"explicit platform", "Dart/3.14 (dart:io)", "?platform=android", false},
+		{"desktop updater", "Kiteclef-Desktop/0.2.2", "", false},
+		{"native node", "", "", false},
+		{"explicit Windows", "Dart/3.14 (dart:io)", "?platform=windows", false},
+		{"explicit empty platform", "Dart/3.14 (dart:io)", "?platform=", false},
+		{"custom Dart product", "Dart/3.14 (dart:io) MyApp", "", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req, err := http.NewRequest("GET", l.h.URL+"/v1/instance"+test.query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("User-Agent", test.userAgent)
+			req.Header.Set("Accept", "application/json")
+			res, err := l.h.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			var body M
+			if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if res.StatusCode != http.StatusOK || res.Header.Get("Vary") != "User-Agent" {
+				t.Fatalf("status %d, Vary %q", res.StatusCode, res.Header.Get("Vary"))
+			}
+			want := maps.Clone(standard)
+			if test.legacy {
+				delete(want, "max_invite_ttl_seconds")
+			}
+			if test.legacy || test.query == "?platform=android" {
+				want["latest_release"] = android
+			}
+			if !reflect.DeepEqual(body, want) {
+				t.Fatalf("got %v, want %v", body, want)
+			}
+		})
 	}
 }
 

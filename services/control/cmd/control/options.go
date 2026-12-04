@@ -27,8 +27,9 @@ func loadOptions(get func(string) string) (control.Options, error) {
 		TURNSecret: get("TURN_SECRET"), TURNURLs: csv(get("TURN_URLS")), STUNURLs: csv(get("STUN_URLS")), TrustedProxy: get("TRUSTED_PROXY_IP"),
 	}
 	for name, dest := range map[string]*control.M{
-		"RD_LATEST_RELEASE_JSON":       &c.LatestRelease,
-		"RD_LATEST_MACOS_RELEASE_JSON": &c.LatestMacOSRelease,
+		"RD_LATEST_RELEASE_JSON":         &c.LatestRelease,
+		"RD_LATEST_MACOS_RELEASE_JSON":   &c.LatestMacOSRelease,
+		"RD_LATEST_ANDROID_RELEASE_JSON": &c.LatestAndroidRelease,
 	} {
 		if raw := get(name); raw != "" {
 			if len(raw) > 65536 || json.Unmarshal([]byte(raw), dest) != nil || *dest == nil {

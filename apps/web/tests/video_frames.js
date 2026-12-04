@@ -31,7 +31,7 @@ async ({ zeroFrames, fallback }) => {
     try { await session.start(); } finally { window.setTimeout = timeout; }
     session.grants = ["view"];
     const offered = messages[0].payload.formats;
-    
+
     viewer.ontrack = e => session.stream.addTrack(e.track);
     viewer.addTransceiver("video", {direction: "recvonly"});
     let ctrl, seq = 0;

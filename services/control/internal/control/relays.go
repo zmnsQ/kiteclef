@@ -233,6 +233,8 @@ func (s *Server) instance(u *unit, platform string) M {
 	release := s.cfg.LatestRelease
 	if platform == "macos" && s.cfg.LatestMacOSRelease != nil {
 		release = s.cfg.LatestMacOSRelease
+	} else if platform == "android" && s.cfg.LatestAndroidRelease != nil {
+		release = s.cfg.LatestAndroidRelease
 	}
 	if release != nil {
 		v["latest_release"] = release
