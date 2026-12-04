@@ -19,8 +19,8 @@
     <header class="mast">
       <img src="/assets/mark.png" alt="" /><span
         >筝序 <small>Kiteclef</small></span
-      ><a class="site-link" href="/#downloads">官网下载</a
-      ><button id="logout" hidden>退出账号</button>
+      ><a class="site-link" href="/#downloads">官网下载</a>
+      <button id="logout" hidden>退出账号</button>
     </header>
     <main>
       <section id="auth">
@@ -83,8 +83,12 @@
       <section id="home" hidden>
         <div class="heading">
           <h1>我的设备</h1>
-          <div class="account-tools"><button id="openAccountSettings" aria-haspopup="dialog">账号设置</button><button id="refresh">刷新</button></div>
+          <div class="account-tools">
+            <button id="refresh" type="button">刷新</button>
+            <button id="openAccountSettings" type="button" aria-haspopup="dialog">账号设置</button>
+          </div>
         </div>
+        <a class="assist-shortcut" href="#assist">使用协助码连接 <span aria-hidden="true">↗</span></a>
         <div id="devices"></div>
         <dialog id="accountSettings" aria-labelledby="settingsTitle">
           <div class="heading"><h2 id="settingsTitle">账号与设备</h2>
@@ -94,6 +98,7 @@
           <label class="check-row"><input type="checkbox" id="forgetOnLogout" />退出时忘记此设备</label>
           <button id="drawerLogout">退出账号</button>
         </dialog>
+
         <form id="assist" class="panel">
           <h2>远程协助</h2>
           <label
@@ -108,42 +113,42 @@
           ><button class="primary">发起协助</button>
         </form>
       </section>
-      <section id="remote" hidden>
-        <div class="heading">
-          <div>
-            <small>远程会话</small>
-            <h1 id="peer"></h1>
-          </div>
-          <button id="disconnect">断开</button>
-        </div>
-        <p id="verification" hidden></p>
+      <section id="remote" aria-labelledby="peer" hidden>
         <div class="screen">
-          <video
-            tabindex="0"
-            aria-label="远程画面与触控区"
-            id="video"
-            playsinline
-            autoplay
-            muted
-          ></video
-          ><span id="stage">等待授权</span>
+          <video id="video" tabindex="0" aria-label="远程画面与触控区"
+            playsinline autoplay muted disablepictureinpicture></video>
+          <span id="touchCursor" aria-hidden="true" hidden></span>
+          <span id="stage" role="status">等待授权</span>
         </div>
-        <div class="tools">
-          <button id="sound">开启声音</button><button id="keyboard">键盘</button
-          ><button id="fullscreen">全屏</button>
-        </div>
-        <textarea
-          id="typing"
-          aria-label="远程键盘"
-          autocapitalize="off"
-          spellcheck="false"
-          autocomplete="off"
-          hidden
-        ></textarea>
-        <section class="panel metrics">
-          <h2>连接状态</h2>
-          <dl id="hud"></dl>
+        <header class="session-bar">
+          <h1 id="peer"></h1>
+          <div class="session-actions">
+            <button id="toolsToggle" type="button" aria-expanded="false" aria-controls="sessionTools">工具</button>
+            <button id="disconnect" type="button">断开</button>
+          </div>
+        </header>
+        <p id="verification" hidden></p>
+        <section id="sessionTools" aria-label="会话工具" hidden>
+          <fieldset class="input-mode">
+            <legend>触控方式</legend>
+            <div class="mode-options">
+              <button id="modeDirect" type="button" aria-pressed="true">直接触控</button>
+              <button id="modeTrackpad" type="button" aria-pressed="false">触控板</button>
+            </div>
+          </fieldset>
+          <div class="media-actions">
+            <button id="sound" type="button">开启声音</button>
+            <button id="keyboard" type="button" aria-controls="typing">键盘</button>
+            <button id="fullscreen" type="button">全屏</button>
+          </div>
+          <details id="hudDetails" class="metrics">
+            <summary>连接状态</summary>
+            <dl id="hud"></dl>
+          </details>
         </section>
+        <textarea id="typing" aria-label="远程键盘" placeholder="输入远程文字"
+          rows="1" autocapitalize="off" spellcheck="false" autocomplete="off" hidden></textarea>
+        <p id="remoteNotice" role="status" aria-live="polite"></p>
       </section>
       <aside id="install" hidden>
         <button id="dismiss" aria-label="关闭安装引导">×</button

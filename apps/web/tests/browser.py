@@ -93,6 +93,8 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
             RD_INBOX=str(work / "inbox"),
             RD_STUN_URL="",
         ),
+        input_backend="echo",
+        node_dir=Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "debug",
     )
     host.rpc(
         "login",
@@ -149,6 +151,22 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
             page.wait_for_timeout(100)
         raise AssertionError(expression)
 
+    def tools(opened):
+        toggle = page.locator("#toolsToggle")
+        if (toggle.get_attribute("aria-expanded") == "true") != opened:
+            toggle.tap()
+        assert page.locator("#sessionTools").is_visible() == opened
+
+    def assert_stage():
+        assert page.evaluate("""() => {
+          const v = visualViewport;
+          const stage = document.querySelector('#video').getBoundingClientRect();
+          const edge = document.querySelector('#disconnect').getBoundingClientRect();
+          return stage.width >= v.width - 2 && stage.height >= v.height * .8 &&
+            edge.left >= 0 && edge.top >= 0 && edge.right <= v.width + 1 &&
+            edge.bottom <= v.height + 1 && document.documentElement.scrollWidth <= innerWidth;
+        }""")
+
     def login(account):
         page.locator("[name=email]").fill(account)
         page.locator("[name=password]").fill(password)
@@ -178,7 +196,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
             raise AssertionError(
                 (
                     info,
-                    page.locator("#notice").inner_text(),
+                    page.locator("#remoteNotice").inner_text(),
                     page.locator("#stage").inner_text(),
                     host.history[-8:],
                 )
@@ -219,6 +237,17 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
         "['path','encode','network','decode','fps','size'].every(k=>document.querySelector('#hud-'+k).textContent!=='—')",
         timeout=12000,
     )
+    wait_js("document.querySelector('#remote').classList.contains('immersive')")
+    assert_stage()
+    assert not page.locator("#sessionTools").is_visible()
+    tools(True)
+    assert page.locator("#modeDirect").get_attribute("aria-pressed") == "true"
+    page.locator("#fullscreen").tap()
+    wait_js("!document.querySelector('#remote').classList.contains('immersive')")
+    tools(True)
+    page.locator("#fullscreen").tap()
+    wait_js("document.querySelector('#remote').classList.contains('immersive')")
+    tools(True)
     if force_relay:
         assert page.locator("#hud-path").inner_text() == "Relay"
     page.locator("#sound").click()
@@ -228,6 +257,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
     )
     wait_js("""async()=>[...(await globalThis.testPeer.getStats()).values()].some(s=>
       s.type==='inbound-rtp' && (s.kind || s.mediaType)==='audio' && s.packetsReceived>0 && s.bytesReceived>0)""")
+    tools(False)
     page.locator("#video").tap()
     host.event("input.absolute")
     host.event("input.state", lambda p: p["state"]["buttons"] == ["left"])
@@ -252,28 +282,75 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
         touch("touchMove", [dict(p, y=middle - 25) for p in pts])
         touch("touchEnd", [])
         host.event("input.wheel", lambda p: p["payload"]["dy"] > 0)
+        tools(True)
+        page.locator("#modeTrackpad").tap()
+        assert page.locator("#modeTrackpad").get_attribute("aria-pressed") == "true"
+        tools(False)
+        # The entire mobile screen acts as a trackpad, including the unobstructed
+        # letterbox below a landscape picture on a portrait phone.
+        x, y = page.locator("#video").evaluate("""video => {
+          const r = video.getBoundingClientRect();
+          const pictureHeight = video.videoHeight * Math.min(
+            r.width / video.videoWidth, r.height / video.videoHeight);
+          if (r.height - pictureHeight < 50) throw Error("fixture needs letterboxing");
+          return [r.x + r.width / 2, r.bottom - (r.height - pictureHeight) / 4];
+        }""")
+        touch("touchStart", [dict(x=x, y=y, id=1)])
+        touch("touchMove", [dict(x=x + 36, y=y + 18, id=1)])
+        touch("touchEnd", [])
+        delta = host.event("input.motion", lambda p: p["dx"] > 0 and p["dy"] > 0)
+        # A trackpad tap clicks the remote pointer in place, without warping it
+        # to the tap position or emitting an absolute record from the letterbox.
+        absolute_count = sum(event == "input.absolute" for event, _ in host.history)
+        touch("touchStart", [dict(x=x, y=y, id=2)])
+        touch("touchEnd", [])
+        host.event("input.state", lambda p: p["state"]["buttons"] == ["left"])
+        assert sum(event == "input.absolute" for event, _ in host.history) == absolute_count
+        host.event("input.state", lambda p: not p["state"]["buttons"])
+        tools(True)
+        page.locator("#modeDirect").tap()
+        assert page.locator("#modeDirect").get_attribute("aria-pressed") == "true"
+        tools(False)
+        page.locator("#video").tap()
+        host.event("input.absolute")
+        print("Touchpad motion on Host:", delta["dx"], delta["dy"], flush=True)
         devtools.detach()
+    tools(True)
     page.locator("#keyboard").click()
     page.keyboard.insert_text("b")
     host.event("input.state", lambda p: p["state"]["keys"] == [5])
     page.locator("#typing").press("a")
     host.event("input.state", lambda p: p["state"]["keys"] == [4])
-    page.locator("#keyboard").click()
+    if page.locator("#typing").is_visible():
+        tools(True)
+        page.locator("#keyboard").click()
+    tools(True)
+    page.locator("#hudDetails summary").click()
     page.wait_for_timeout(1200)
     if screenshots:
         page.screenshot(path=ROOT / "apps/web/docs/remote.png")
     print(
         "Browser HUD:", page.locator("#hud").inner_text().replace("\n", " "), flush=True
     )
+    tools(False)
     page.set_viewport_size({"width": 844, "height": 390})
+    assert_stage()
     assert page.evaluate(
         "document.documentElement.scrollWidth<=innerWidth && document.querySelector('video').videoWidth>0"
     )
     page.set_viewport_size({"width": 390, "height": 844})
     host.rpc("session.permissions.set", {"input": False})
     wait_js("document.querySelector('#keyboard').disabled")
+    tools(True)
+    assert all(page.locator(button).is_disabled() for button in ["#modeTrackpad", "#modeDirect"])
+    tools(False)
+    count = sum(event in ("input.absolute", "input.motion") for event, _ in host.history)
+    page.locator("#video").tap()
     page.locator("#disconnect").click()
     host.event("session.closed")
+    assert sum(event in ("input.absolute", "input.motion") for event, _ in host.history) == count
+    assert not page.locator("#remote").is_visible()
+    assert not page.locator("#remote").evaluate("r => r.classList.contains('immersive')")
     page.locator("#logout").click()
     page.locator("#switchAuth").click()
     login("visitor@example.test")

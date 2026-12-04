@@ -13,7 +13,9 @@ const el = (tag, text, cls) => {
   return n;
 };
 const note = (text) => {
-  $("notice").textContent = signup ? "" : (text ?? "");
+  const remote = !$("remote").hidden;
+  $("notice").textContent = signup || remote ? "" : (text ?? "");
+  $("remoteNotice").textContent = remote ? (text ?? "") : "";
   $("registrationNotice").textContent = signup ? (text ?? "") : "";
 };
 let api,
@@ -52,10 +54,13 @@ $("dismiss").onclick = () => {
   updateInstall();
 };
 function page(name) {
-  if (name !== "remote" && document.fullscreenElement === $("remote"))
-    document.exitFullscreen().catch(() => {});
+  if (name !== "remote") leaveImmersive();
+  setTools(false);
+  $("hudDetails").open = false;
+  $("remoteNotice").textContent = "";
   for (const id of ["auth", "home", "remote"]) $(id).hidden = id !== name;
   $("logout").hidden = name !== "home";
+  if (name === "remote" && matchMedia("(pointer: coarse)").matches) showImmersive(true);
   updateInstall();
   window.scrollTo(0, 0);
 }
@@ -98,13 +103,44 @@ function hud(s = {}) {
     $("hud-" + id).textContent = value;
 }
 function permissions(enabled) {
-  $("keyboard").disabled = !enabled;
+  for (const id of ["keyboard", "modeTrackpad", "modeDirect"]) $(id).disabled = !enabled;
   if (!enabled) {
+    release();
     $("typing").blur();
     $("typing").hidden = true;
   }
 }
-const release = bindInput($("video"), $("typing"), () => current, note);
+function showContact(point) {
+  const cursor = $("touchCursor");
+  cursor.hidden = !point;
+  if (point) {
+    const box = cursor.parentElement.getBoundingClientRect();
+    cursor.style.left = (point.x - box.left) + "px";
+    cursor.style.top = (point.y - box.top) + "px";
+  }
+}
+const {release, setMode} = bindInput($("video"), $("typing"), () => current, note, {onContact: showContact});
+function chooseMode(mode, remember = true) {
+  setMode(mode);
+  $("modeDirect").setAttribute("aria-pressed", String(mode === "direct"));
+  $("modeTrackpad").setAttribute("aria-pressed", String(mode === "trackpad"));
+  if (remember) {
+    try { localStorage.setItem("kiteclef-touch-mode", mode); } catch {}
+    setTools(false);
+  }
+}
+let preferredMode = "direct";
+try {
+  if (localStorage.getItem("kiteclef-touch-mode") === "trackpad") preferredMode = "trackpad";
+} catch {}
+chooseMode(preferredMode, false);
+$("modeDirect").onclick = () => chooseMode("direct");
+$("modeTrackpad").onclick = () => chooseMode("trackpad");
+function setTools(open) {
+  $("toolsToggle").setAttribute("aria-expanded", String(open));
+  $("sessionTools").hidden = !open;
+}
+$("toolsToggle").onclick = () => setTools($("sessionTools").hidden);
 async function connect(device, grant) {
   if (current || !api?.tokens || connecting) return;
   connecting = true;
@@ -158,7 +194,6 @@ async function connect(device, grant) {
       end: (text) => {
         if (current !== s) return;
         current = null;
-        $("remote").classList.remove("expanded");
         release();
         hud();
         permissions(false);
@@ -484,15 +519,49 @@ $("sound").onclick = guarded(async () => {
 $("keyboard").onclick = () => {
   const t = $("typing");
   t.hidden = !t.hidden;
-  if (!t.hidden) t.focus();
+  if (!t.hidden) { setTools(false); t.focus(); }
   else t.blur();
 };
-$("fullscreen").onclick = guarded(async () => {
-  const r = $("remote");
-  if (document.fullscreenElement) await document.exitFullscreen();
-  else if (r.requestFullscreen) await r.requestFullscreen();
-  else r.classList.toggle("expanded");
-});
+// Keep the video inline: input and disconnect must share the fullscreen element.
+const remote = $("remote");
+function fullscreenOwner() {
+  return document.fullscreenElement || document.webkitFullscreenElement;
+}
+function updateViewport() {
+  if (remote.classList.contains("immersive") && window.visualViewport) {
+    remote.style.setProperty("--session-height", window.visualViewport.height + "px");
+  } else remote.style.removeProperty("--session-height");
+}
+function showImmersive(value) {
+  remote.classList.toggle("immersive", value);
+  document.documentElement.classList.toggle("remote-immersive", value);
+  $("fullscreen").setAttribute("aria-pressed", String(value));
+  $("fullscreen").textContent = value ? "退出全屏" : "全屏";
+  updateViewport();
+}
+function leaveImmersive() {
+  showImmersive(false);
+  if (fullscreenOwner() === remote) {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit) Promise.resolve(exit.call(document)).catch(() => {});
+  }
+}
+window.visualViewport?.addEventListener("resize", updateViewport);
+for (const event of ["fullscreenchange", "webkitfullscreenchange"]) {
+  document.addEventListener(event, () => {
+    if (fullscreenOwner() === remote && remote.hidden) leaveImmersive();
+    else showImmersive(fullscreenOwner() === remote);
+  });
+}
+$("fullscreen").onclick = () => {
+  setTools(false);
+  if (remote.classList.contains("immersive")) return leaveImmersive();
+  showImmersive(true);
+  const request = remote.requestFullscreen || remote.webkitRequestFullscreen;
+  if (request) {
+    try { Promise.resolve(request.call(remote)).catch(() => {}); } catch {}
+  }
+};
 $("video").addEventListener("playing", () => {
   if (current?.active) $("stage").hidden = true;
 });

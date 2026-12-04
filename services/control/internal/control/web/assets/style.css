@@ -317,134 +317,295 @@ p {
 #registrationNotice:empty {
   display: none;
 }
-.screen {
-  position: relative;
-  aspect-ratio: 16/10;
-  background: #0f172a;
-  border-radius: 14px;
+/* The session surface owns its viewport. Only the actual controls take touches. */
+html.remote-immersive,
+html.remote-immersive body {
   overflow: hidden;
-  display: grid;
-  place-items: center;
+  overscroll-behavior: none;
 }
-video {
+html.remote-immersive .mast {
+  display: none;
+}
+#remote {
+  --gutter: 12px;
+  --top: max(var(--gutter), env(safe-area-inset-top));
+  --right: max(var(--gutter), env(safe-area-inset-right));
+  --bottom: max(var(--gutter), env(safe-area-inset-bottom));
+  --left: max(var(--gutter), env(safe-area-inset-left));
+  --bar-height: 46px;
+  --chrome: #20262e;
+  --edge: rgb(255 255 255 / 18%);
+  position: relative;
+  isolation: isolate;
+  color-scheme: dark;
+  color: #fafbfc;
+  background: #101215;
+  height: 75vh;
+  height: 75dvh;
+  border-radius: 16px;
+  overflow: hidden;
+}
+#remote.immersive,
+#remote.expanded,
+#remote:fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
   width: 100%;
   height: 100%;
-  display: block;
-  object-fit: contain;
+  height: var(--session-height, 100dvh);
+  border-radius: 0;
+}
+.screen,
+#video {
   position: absolute;
   inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.screen {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #090a0c;
+}
+#video {
+  display: block;
+  object-fit: contain;
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
 }
-#stage {
+#touchCursor {
+  position: absolute;
+  left: 50%;
+  top: 50%;
   z-index: 1;
+  width: 24px;
+  height: 24px;
+  border: 1.5px solid white;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 14%);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 55%);
+  transform: translate(-50%, -50%);
   pointer-events: none;
-  color: white;
-  background: rgba(15, 23, 42, 0.72);
-  padding: 7px 13px;
-  border-radius: 6px;
+}
+#stage {
+  position: relative;
+  pointer-events: none;
+  max-width: min(80%, 28rem);
+  overflow-wrap: anywhere;
+  text-align: center;
+  background: #252a32;
+  padding: 8px 15px;
+  border-radius: 20px;
   font-size: 14px;
 }
-.tools {
+.session-bar {
+  position: absolute;
+  z-index: 2;
+  top: var(--top);
+  right: var(--right);
+  left: var(--left);
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  pointer-events: none;
 }
-.tools button {
-  flex: 1;
+#peer {
+  min-width: 0;
+  max-width: min(48vw, 18rem);
+  padding: 7px 12px;
+  border-radius: 20px;
+  background: rgb(17 20 24 / 86%);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  border: 1px solid var(--edge);
+  border-radius: 26px;
+  background: var(--chrome);
+  overflow: hidden;
+  pointer-events: auto;
+}
+#remote button {
+  min-height: 44px;
+  color: inherit;
+  background: #353d47;
+  border-color: transparent;
   font-size: 14px;
 }
-.metrics h2 {
-  font-size: 17px;
+#remote .session-actions button {
+  border: 0;
+  border-radius: 24px;
+  padding-inline: 15px;
+  background: transparent;
+}
+#remote :focus-visible {
+  outline: 2px solid #ffd5cb;
+  outline-offset: -3px;
+}
+#remote #toolsToggle[aria-expanded="true"] {
+  background: #48515d;
+}
+#remote #disconnect {
+  color: #ffb3a3;
+}
+#sessionTools {
+  position: absolute;
+  z-index: 3;
+  top: calc(var(--top) + var(--bar-height) + 7px);
+  right: var(--right);
+  width: min(19rem, calc(100% - var(--left) - var(--right)));
+  max-height: calc(100% - var(--top) - var(--bottom) - var(--bar-height) - 7px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--edge);
+  border-radius: 16px;
+  padding: 14px;
+  background: var(--chrome);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 30%);
+}
+.input-mode {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.input-mode legend {
+  padding: 0 0 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #d1d6dd;
+}
+.mode-options,
+.media-actions {
+  display: grid;
+  gap: 5px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.mode-options {
+  background: #12161b;
+  padding: 3px;
+  border-radius: 12px;
+}
+#remote .mode-options button {
+  padding: 5px;
+  color: #c1c8d1;
+  background: transparent;
+}
+#remote .mode-options button[aria-pressed="true"] {
+  color: #fff;
+  background: #414b58;
+}
+.media-actions {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 10px 0;
+}
+#remote .media-actions button {
+  padding-inline: 3px;
+}
+.metrics {
+  padding: 0;
+  color: #e6e9ed;
+  border-color: var(--edge);
+}
+.metrics summary {
+  display: list-item;
+  padding-block: 13px 8px;
+  min-height: 44px;
+  font-size: 14px;
+  font-weight: 600;
 }
 .metrics dl {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-top: 16px;
-  gap: 18px 6px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 9px;
+  margin: 4px 0 3px;
 }
 .metrics dt {
+  color: #bcc4ce;
   font-size: 12px;
-  color: var(--muted);
 }
 .metrics dd {
-  font-size: clamp(14px, 3.5vw, 19px);
-  font-weight: 650;
-  white-space: nowrap;
-  margin-top: 4px;
+  font-size: 14px;
+  font-weight: 600;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
 }
-.expanded,
-#remote:fullscreen {
-  background: var(--bg);
-  padding: 16px;
-  overflow: auto;
-}
-.expanded {
-  position: fixed;
-  inset: 0;
+#typing, #verification, #remoteNotice {
+  position: absolute;
   z-index: 2;
-  padding-top: max(16px, env(safe-area-inset-top));
+  bottom: var(--bottom);
+  left: var(--left);
+  right: var(--right);
+  width: fit-content;
+  max-width: min(36rem, calc(100% - var(--left) - var(--right)));
+  margin-inline: auto;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--chrome);
+  color: #fff;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
 }
 #typing {
-  height: 48px;
+  z-index: 4;
+  width: calc(100% - var(--left) - var(--right));
+  min-height: 44px;
+  font-size: 16px;
+  resize: none;
 }
-@media (orientation: landscape) and (max-height: 600px) {
-  main {
-    padding-top: 10px;
-  }
-  .mast {
-    min-height: 44px;
-    padding-top: 4px;
-    padding-bottom: 4px;
-  }
-  #remote:not([hidden]) {
-    display: grid;
-    grid-template-columns: minmax(0, 2fr) minmax(214px, 1fr);
-    gap: 8px 14px;
-  }
-  #remote .heading {
-    grid-column: 1/-1;
-    margin: 0;
-  }
-  #remote .heading h1 {
-    font-size: 21px;
-  }
-  #remote .heading small {
-    display: none;
-  }
-  .screen {
-    grid-row: 2/5;
-    aspect-ratio: auto;
-    min-height: 180px;
-    height: min(56vh, 400px);
-  }
-  .tools,
-  .metrics {
-    margin: 0;
-  }
-  .tools {
-    gap: 4px;
-  }
-  .tools button {
-    padding: 4px;
-    font-size: 12px;
-  }
-  .metrics {
-    padding: 10px;
-  }
-  .metrics dl {
-    grid-template-columns: repeat(2, 1fr);
-    gap: 6px;
-  }
-  .metrics dd {
-    font-size: 13px;
-  }
-  .metrics h2 {
-    font-size: 14px;
-  }
+#remoteNotice:empty {
+  display: none;
+}
+#remoteNotice:not(:empty) {
+  z-index: 3;
+  pointer-events: none;
+}
+#remote:has(#typing:not([hidden])) #remoteNotice {
+  bottom: calc(var(--bottom) + 49px);
+}
+.assist-shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  margin: -7px 0 7px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--red-ink);
+  text-decoration: none;
+}
+#assist { scroll-margin-top: 12px; }
+@media (max-width: 600px) {
+  main { padding-top: 16px; }
+  .mast { gap: 6px; padding-inline: max(14px, env(safe-area-inset-left)) max(14px, env(safe-area-inset-right)); }
+  .mast img { width: 30px; height: 30px; }
+  .mast > span { font-size: 18px; }
+  .mast small, .mast button, .mast .site-link { font-size: 13px; }
+  .mast button { padding-inline: 4px; }
+  .heading { flex-wrap: wrap; }
+  .account-tools button { padding-inline: 10px; }
+  #devices { gap: 10px; }
+  #remote { --gutter: 8px; }
+  .art { height: clamp(76px, 13vh, 115px); }
+  .deviceText h2 { font-size: 16px; }
+  .deviceText { padding: 10px 12px; }
+}
+@media (orientation: landscape) and (max-height: 550px) {
+  #remote { --gutter: 6px; }
+  .hero { display: none; }
+  main { padding-top: 12px; }
 }
 .check-row { display: flex; align-items: center; gap: .6rem; }
 .check-row input { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--red); }

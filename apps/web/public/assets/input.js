@@ -70,127 +70,250 @@ function usage(code) {
   if (/^F([1-9]|1[0-2])$/.test(code)) return 57 + Number(code.slice(1));
   return codes[code];
 }
-export function bindInput(video, field, getSession, message) {
+export function bindInput(
+  video,
+  field,
+  getSession,
+  message,
+  { onContact } = {},
+) {
   const points = new Map(),
-    keys = new Set();
-  const emit = (type, p) => getSession()?.input("input." + type, p);
-  const position = (x, y) => {
-    const p = point(
+    keys = new Set(),
+    mouseButtons = new Set();
+  const buttons = ["left", "middle", "right", "back", "forward"];
+  let mode = "direct",
+    owner,
+    epoch,
+    mousePointer = null;
+  let start, last, multi, moved, cancelled, drag, tapPosition;
+  let validTap = true;
+  const fingerStarts = new Map();
+  let wheelX = 0,
+    wheelY = 0,
+    contactVisible = false;
+  function contact(p) {
+    if (p || contactVisible) onContact?.(p);
+    contactVisible = !!p;
+  }
+  function clearContacts() {
+    points.clear();
+    fingerStarts.clear();
+    keys.clear();
+    mouseButtons.clear();
+    mousePointer = null;
+    start = last = tapPosition = null;
+    multi = moved = cancelled = drag = false;
+    wheelX = wheelY = 0;
+    field.value = "";
+    contact(null);
+  }
+  function session() {
+    const next = getSession();
+    if (
+      next !== owner ||
+      next?.epoch !== epoch ||
+      !next?.active ||
+      !next.canInput ||
+      next.ended
+    ) {
+      clearContacts();
+      owner = next;
+      epoch = next?.epoch;
+    }
+    return next?.active && next.canInput && !next.ended ? next : null;
+  }
+  const emit = (type, p) => session()?.input("input." + type, p);
+  function release() {
+    const previous = owner,
+      generation = epoch,
+      current = session();
+    clearContacts();
+    if (current && previous === current && generation === current.epoch)
+      current.input("input.state", { keys: [], buttons: [] });
+  }
+  function setMode(next) {
+    if (next !== "direct" && next !== "trackpad")
+      throw new RangeError("Invalid touch mode");
+    if (mode !== next) {
+      release();
+      mode = next;
+    }
+  }
+  const hit = (p) =>
+    point(
       video.getBoundingClientRect(),
       video.videoWidth,
       video.videoHeight,
-      x,
-      y,
+      p.x,
+      p.y,
     );
-    if (p) emit("absolute", p);
-    return !!p;
+  const xy = (e) => ({ x: e.clientX, y: e.clientY });
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const button = (name, down) => emit("button", { button: name, down });
+  function mouseState(mask) {
+    // Pointer Events report extra buttons in a chord via pointermove.
+    for (const [index, bit] of [1, 4, 2, 8, 16].entries()) {
+      const name = buttons[index],
+        pressed = (mask & bit) !== 0;
+      if (mouseButtons.has(name) === pressed) continue;
+      if (pressed) mouseButtons.add(name);
+      else mouseButtons.delete(name);
+      button(name, pressed);
+    }
+  }
+  const absolute = (p) => {
+    const pos = hit(p);
+    if (pos) emit("absolute", pos);
+    return !!pos;
   };
-  let start,
-    multi = false,
-    moved = false,
-    previous,
-    mouseDown;
-  const center = () => {
-    const ps = [...points.values()];
-    return {
-      x: ps.reduce((n, p) => n + p.x, 0) / ps.length,
-      y: ps.reduce((n, p) => n + p.y, 0) / ps.length,
-    };
-  };
-  const wheel = (dx, dy) =>
-    emit(
-      "wheel",
-      Object.fromEntries(
-        Object.entries({ dx, dy }).map(([k, v]) => [
-          k,
-          Math.max(-120, Math.min(120, Math.round(v))),
-        ]),
-      ),
-    );
+  function center() {
+    const [a, b] = points.values();
+    return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  }
+  function wheel(dx, dy) {
+    // The host expects whole scroll lines. Preserve sub-line gestures.
+    wheelX += dx;
+    wheelY += dy;
+    const lines = (v) => Math.max(-120, Math.min(120, Math.trunc(v)));
+    const x = lines(wheelX),
+      y = lines(wheelY);
+    wheelX -= Math.trunc(wheelX);
+    wheelY -= Math.trunc(wheelY);
+    if (x || y) emit("wheel", { dx: x, dy: y });
+  }
   video.addEventListener("contextmenu", (e) => e.preventDefault());
   video.addEventListener(
     "wheel",
     (e) => {
+      if (!session()) return;
       e.preventDefault();
-      wheel(e.deltaX, e.deltaY);
+      const units = e.deltaMode === 1 ? 1 : e.deltaMode === 2 ? 20 : 1 / 24;
+      wheel(e.deltaX * units, e.deltaY * units);
     },
     { passive: false },
   );
   video.onpointerdown = (e) => {
     if (!getSession()?.active) return;
-    video.focus({ preventScroll: true });
+    // Safari can require a user gesture to begin playback even for view-only sessions.
     video.play().catch(() => {});
+    if (!session()) return;
+    const p = xy(e);
+    if (mode === "direct" && !hit(p)) return;
+    video.focus({ preventScroll: true });
     e.preventDefault();
     video.setPointerCapture(e.pointerId);
     if (e.pointerType === "mouse") {
-      if (position(e.clientX, e.clientY)) {
-        mouseDown = e.button === 2 ? "right" : "left";
-        emit("button", { button: mouseDown, down: true });
+      if (absolute(p)) {
+        mousePointer = e.pointerId;
+        mouseState(e.buttons);
       }
       return;
     }
-    if (!points.size) {
-      start = { x: e.clientX, y: e.clientY };
-      moved = false;
-      multi = false;
-    }
-    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (points.size === 2) {
+    points.set(e.pointerId, p);
+    fingerStarts.set(e.pointerId, p);
+    if (points.size === 1) {
+      start = last = tapPosition = p;
+      if (mode === "trackpad") contact(p);
+      multi = moved = cancelled = drag = false;
+      validTap = true;
+    } else if (points.size === 2 && !multi) {
+      contact(null);
+      if (drag) button("left", false);
+      drag = false;
       multi = true;
-      previous = center();
-      start = previous;
+      // A second finger after a drag must not turn the drag into a right click.
+      start = last = tapPosition = center();
+      wheelX = wheelY = 0;
+    } else {
+      cancelled = true;
     }
-    if (points.size > 2) moved = true;
   };
   video.onpointermove = (e) => {
+    const current = session();
+    if (!current) return;
+    const p = xy(e);
     if (e.pointerType === "mouse") {
-      if (getSession()?.active) position(e.clientX, e.clientY);
+      absolute(p);
+      if (e.pointerId === mousePointer) mouseState(e.buttons);
+      return;
+    }
+    const previous = points.get(e.pointerId);
+    if (!previous || cancelled) return;
+    if (distance(fingerStarts.get(e.pointerId), p) > 6) validTap = false;
+    points.set(e.pointerId, p);
+    if (!multi && mode === "trackpad") contact(p);
+    if (multi && points.size !== 2) return;
+    const now = multi ? center() : p;
+    if (!moved && distance(start, now) <= 6) return;
+    moved = true;
+    if (multi) {
+      wheel((last.x - now.x) / 24, (last.y - now.y) / 24);
+    } else if (mode === "direct") {
+      if (!drag && absolute(start)) {
+        drag = true;
+        button("left", true);
+      }
+      absolute(now);
+    } else {
+      const box = video.getBoundingClientRect();
+      const scale = Math.min(
+        box.width / video.videoWidth,
+        box.height / video.videoHeight,
+      );
+      if (Number.isFinite(scale) && scale > 0) {
+        current.move((now.x - last.x) / scale, (now.y - last.y) / scale);
+      }
+    }
+    last = now;
+  };
+  video.onpointerup = (e) => {
+    if (!session()) return;
+    if (e.pointerType === "mouse") {
+      if (e.pointerId === mousePointer) {
+        mouseState(0);
+        mousePointer = null;
+      }
       return;
     }
     if (!points.has(e.pointerId)) return;
-    points.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (multi && points.size !== 2) return;
-    const now = center();
-    if (Math.hypot(now.x - start.x, now.y - start.y) > 6) moved = true;
-    if (moved && multi) wheel(previous.x - now.x, previous.y - now.y);
-    if (moved && !multi) position(now.x, now.y);
-    previous = now;
-  };
-  video.onpointerup = (e) => {
-    if (e.pointerType === "mouse") {
-      if (mouseDown) emit("button", { button: mouseDown, down: false });
-      mouseDown = null;
-      return;
+    // Some browsers coalesce the final move into pointerup.
+    if (!multi && !cancelled && distance(points.get(e.pointerId), xy(e)) > 0) {
+      video.onpointermove(e);
     }
-    if (!points.delete(e.pointerId) || points.size) return;
-    if (!moved && position(start.x, start.y)) {
-      const button = multi ? "right" : "left";
-      emit("button", { button, down: true });
-      emit("button", { button, down: false });
+    if (distance(fingerStarts.get(e.pointerId), xy(e)) > 6) validTap = false;
+    fingerStarts.delete(e.pointerId);
+    points.delete(e.pointerId);
+    contact(null);
+    if (points.size) return;
+    if (drag) button("left", false);
+    else if (
+      !cancelled &&
+      validTap &&
+      !moved &&
+      (mode === "trackpad" || absolute(multi ? tapPosition : xy(e)))
+    ) {
+      const name = multi ? "right" : "left";
+      button(name, true);
+      button(name, false);
     }
+    drag = false;
   };
-  const release = () => {
-    points.clear();
-    keys.clear();
-    mouseDown = null;
-    emit("state", { keys: [], buttons: [] });
+  video.onpointercancel = (e) => {
+    if (points.has(e.pointerId) || e.pointerId === mousePointer) release();
   };
-  video.onpointercancel = release;
+  video.addEventListener("lostpointercapture", (e) => {
+    // Normal touch pointerup also releases capture. Keep the other finger alive.
+    if (points.has(e.pointerId) || e.pointerId === mousePointer) release();
+  });
   window.addEventListener("blur", release);
+  window.addEventListener("pagehide", release);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) release();
   });
   const key = (usage, down) => emit("key", { usage, down });
   for (const type of ["keydown", "keyup"])
     window.addEventListener(type, (e) => {
-      if (
-        !getSession()?.active ||
-        !getSession().canInput ||
-        e.isComposing ||
-        e.keyCode === 229 ||
-        !e.code
-      )
-        return;
+      if (!session() || e.isComposing || e.keyCode === 229 || !e.code) return;
       if (e.target !== field && e.target.closest?.("button,input,textarea"))
         return;
       const u = usage(e.code);
@@ -203,10 +326,12 @@ export function bindInput(video, field, getSession, message) {
       if (type === "keyup" && keys.delete(u)) key(u, false);
     });
   video.addEventListener("blur", () => {
-    if (keys.size) release();
+    if (keys.size || mouseButtons.size || points.size) release();
   });
+  field.addEventListener("focus", session);
   field.addEventListener("blur", release);
   field.addEventListener("beforeinput", (e) => {
+    if (!session()) return;
     const special = {
       deleteContentBackward: 42,
       deleteContentForward: 76,
@@ -220,6 +345,7 @@ export function bindInput(video, field, getSession, message) {
     }
   });
   function typeText() {
+    if (!session()) return;
     const chars = Array.from(field.value);
     field.value = "";
     if (chars.length > 1024 || chars.some((c) => !keyFor(c))) {
@@ -237,6 +363,12 @@ export function bindInput(video, field, getSession, message) {
   field.oninput = (e) => {
     if (!e.isComposing) typeText();
   };
-  field.oncompositionend = () => queueMicrotask(typeText);
-  return release;
+  field.oncompositionend = () => {
+    const current = session(),
+      grant = epoch;
+    queueMicrotask(() => {
+      if (current && session() === current && grant === epoch) typeText();
+    });
+  };
+  return { release, setMode };
 }

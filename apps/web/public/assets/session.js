@@ -84,6 +84,8 @@ export class Session {
       events,
       sid: id(),
       epoch: 0,
+      motionX: 0,
+      motionY: 0,
       seen: new Set(),
       localIce: [],
       remoteIce: [],
@@ -455,6 +457,9 @@ export class Session {
         this.epoch++;
         this.canInput = p.input;
         this.events.permissions(p.input);
+        // The host consumes the first motion packet after revocation as a new
+        // baseline. Use the existing generation totals across permission changes.
+        if (p.input) this.move(0, 0);
       }
       this.wire("session.permissions.ack", { file_epoch: 0 });
     }
@@ -478,6 +483,24 @@ export class Session {
           : {}),
       }),
     );
+  }
+  move(dx, dy) {
+    if (
+      !this.active ||
+      this.ended ||
+      !this.canInput ||
+      Date.now() >= this.expires ||
+      !Number.isFinite(dx) ||
+      !Number.isFinite(dy)
+    )
+      return;
+    const bound = (n) => Math.max(-2147483648, Math.min(2147483647, n));
+    this.motionX = bound(this.motionX + dx);
+    this.motionY = bound(this.motionY + dy);
+    this.input("input.motion", {
+      x_total: Math.round(this.motionX),
+      y_total: Math.round(this.motionY),
+    });
   }
   input(type, payload) {
     if (
