@@ -4,9 +4,9 @@ from urllib.parse import urlparse
 
 RELEASE = "https://github.com/zmnsQ/kiteclef/releases"
 TAG = "v0.2.3"
+MAC_TAG = "v0.2.4"
 ASSETS = {
     f"{RELEASE}/download/{TAG}/{name}" for name in (
-        "Kiteclef-0.2.3-macos-universal.dmg",
         "Kiteclef-0.2.3-windows-x64-setup.exe",
         "Kiteclef-0.2.3-windows-x64-portable.zip",
         "Kiteclef-0.2.3-windows-arm64-setup.exe",
@@ -15,6 +15,9 @@ ASSETS = {
         "Kiteclef-0.2.3-android-universal-release.apk",
         "SHA256SUMS.txt",
     )
+} | {
+    f"{RELEASE}/download/{MAC_TAG}/Kiteclef-0.2.4-macos-universal.dmg",
+    f"{RELEASE}/download/{MAC_TAG}/SHA256SUMS.txt",
 }
 
 
@@ -29,7 +32,10 @@ def check_home(browser, mobile, origin, output=None):
         hrefs = desktop.locator("a").evaluate_all("(links) => links.map(a => a.href)")
         assert {u for u in hrefs if "/releases/download/" in u} == ASSETS
         assert RELEASE in hrefs and f"{RELEASE}/tag/{TAG}" in hrefs
-        assert desktop.locator(".platform-card h3 small").all_text_contents() == [TAG] * 4
+        for platform in ("macos", "windows-x64", "windows-arm64", "android"):
+            badge = desktop.locator(f"#download-{platform} h3 small")
+            assert badge.inner_text() == (MAC_TAG if platform == "macos" else TAG)
+        assert hrefs.count(f"{RELEASE}/download/{MAC_TAG}/SHA256SUMS.txt") == 1
         assert hrefs.count(f"{RELEASE}/download/{TAG}/SHA256SUMS.txt") == 1
         assert desktop.locator("#site-nav").is_visible()
         assert desktop.evaluate("document.documentElement.scrollWidth===innerWidth")
