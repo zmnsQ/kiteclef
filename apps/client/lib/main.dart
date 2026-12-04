@@ -7,6 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import 'state/desk_controller.dart';
 import 'state/tray_bridge.dart';
 import 'state/update_checker.dart';
+import 'state/mac_update.dart';
+import 'ui/update_dialog.dart';
 import 'rpc/input_diagnostic.dart';
 
 import 'ui/design.dart';
@@ -52,6 +54,11 @@ class _DeskAppState extends State<DeskApp> {
   late final d = widget.controller ?? DeskController();
   final tray = TrayBridge();
   late final updater = widget.updateChecker ?? UpdateChecker();
+  late final MacUpdate? macUpdate = updater.platform.startsWith('macos_')
+      ? MacUpdate()
+      : null;
+  DesktopRelease? available;
+  (String, String)? availableSource;
   Future<UpdateResult>? checking;
   (String, String)? checkingSource;
   bool updateDialogOpen = false, showCheckResult = false;
@@ -59,6 +66,11 @@ class _DeskAppState extends State<DeskApp> {
   Future<void> checkUpdates({bool silent = false}) async {
     final server = d.config.server, ca = d.config.ca;
     final source = (server, ca);
+    final pending = macUpdate?.pending;
+    if (!silent && pending != null) {
+      await openUpdate(pending);
+      return;
+    }
     if (checking != null && checkingSource == source) {
       if (!silent) showCheckResult = true;
       return;
@@ -80,6 +92,12 @@ class _DeskAppState extends State<DeskApp> {
       return;
     }
     final release = result.release;
+    if (result.status != UpdateStatus.unavailable) {
+      setState(() {
+        available = release;
+        availableSource = source;
+      });
+    }
     if (release == null) {
       if (showCheckResult) {
         messages.currentState?.showSnackBar(
@@ -94,46 +112,23 @@ class _DeskAppState extends State<DeskApp> {
       }
       return;
     }
+    if (showCheckResult) await openUpdate(release);
+  }
+
+  Future<void> openUpdate(DesktopRelease release) async {
+    final ctx = nav.currentState?.overlay?.context;
+    if (ctx == null || !ctx.mounted || exiting || updateDialogOpen) return;
     updateDialogOpen = true;
     try {
       await showDialog<void>(
         context: ctx,
-        builder: (dialog) => AlertDialog(
-          title: const Text('发现新版本'),
-          content: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 420),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('${updater.currentVersion} → ${release.version}'),
-                if (release.notes.isNotEmpty) ...[
-                  const SizedBox(height: 12),
-                  Text(
-                    release.notes,
-                    maxLines: 6,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialog),
-              child: const Text('关闭'),
-            ),
-            if (release.sums case final uri?)
-              TextButton(
-                onPressed: () => action(dialog, () => tray.openLink(uri)),
-                child: const Text('SHA256SUMS.txt'),
-              ),
-            if ((release.download ?? release.page) case final uri?)
-              FilledButton(
-                onPressed: () => action(dialog, () => tray.openLink(uri)),
-                child: Text(release.download != null ? '下载安装包' : '查看发布页'),
-              ),
-          ],
+        builder: (dialog) => UpdateDialog(
+          release: release,
+          currentVersion: updater.currentVersion,
+          mac: release.supportsMacInstallation ? macUpdate : null,
+          sessions: d,
+          hasSession: () => d.sid != null || d.invite != null || d.connecting,
+          openLink: (uri) => action(dialog, () => tray.openLink(uri)),
         ),
       );
     } finally {
@@ -181,16 +176,64 @@ class _DeskAppState extends State<DeskApp> {
     final who = d.identity;
     final choice = await showDialog<String>(
       context: ctx,
-      builder: (dialog) => SimpleDialog(
-        title: Text(d.config.email.isEmpty ? '我的账号' : d.config.email),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(dialog, 'identity'),
-            child: const Text('本机信息'),
+      builder: (dialog) => AlertDialog(
+        key: const Key('account-profile-dialog'),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        titlePadding: const EdgeInsets.fromLTRB(22, 22, 18, 8),
+        contentPadding: const EdgeInsets.fromLTRB(22, 8, 22, 12),
+        actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+        title: Row(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: const Color(0xffc23e2e).withValues(alpha: .09),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              alignment: Alignment.center,
+              child: const Icon(Icons.person_outline_rounded, color: primary),
+            ),
+            const SizedBox(width: 13),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('筝序账号', style: TextStyle(fontSize: 17)),
+                  const SizedBox(height: 3),
+                  Text(
+                    d.config.email.isEmpty ? '已登录' : d.config.email,
+                    style: const TextStyle(fontSize: 12, color: muted),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Divider(height: 18),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.devices_other_rounded, color: muted),
+              title: const Text('本机信息'),
+              subtitle: Text(d.config.name.isEmpty ? '这台设备' : d.config.name),
+              trailing: const Icon(Icons.chevron_right_rounded, color: muted),
+              onTap: () => Navigator.pop(dialog, 'identity'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialog),
+            child: const Text('完成'),
           ),
-          SimpleDialogOption(
+          FilledButton.tonalIcon(
+            key: const Key('account-logout'),
             onPressed: () => Navigator.pop(dialog, 'logout'),
-            child: const Text('退出登录'),
+            icon: const Icon(Icons.logout_rounded, size: 17),
+            label: const Text('退出登录'),
           ),
         ],
       ),
@@ -339,6 +382,7 @@ class _DeskAppState extends State<DeskApp> {
 
   @override
   void dispose() {
+    macUpdate?.dispose();
     lifecycle.dispose();
     notes.cancel();
     d.removeListener(prompt);
@@ -391,7 +435,6 @@ class _DeskAppState extends State<DeskApp> {
         });
         final tools = WorkspaceToolbar(
           onAssist: assist,
-          onAccount: account,
           onSettings: settings,
           onIncoming: d.authenticated && !d.busy && !d.changingIncoming
               ? incoming
@@ -428,6 +471,21 @@ class _DeskAppState extends State<DeskApp> {
                   Expanded(
                     child: Column(
                       children: [
+                        if (available != null &&
+                            availableSource == (d.config.server, d.config.ca))
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                              ),
+                              child: UpdateBadge(
+                                release: available!,
+                                mac: macUpdate,
+                                open: openUpdate,
+                              ),
+                            ),
+                          ),
                         if (outbound &&
                             (tab != _WorkspacePage.devices ||
                                 selected?['device_id'] != d.peer))

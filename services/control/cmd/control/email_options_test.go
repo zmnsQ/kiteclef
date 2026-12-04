@@ -49,4 +49,14 @@ func TestIndependentLoginMailAndReleaseMetadata(t *testing.T) {
 	if _, err := loadOptions(get); err == nil {
 		t.Fatal("invalid release JSON")
 	}
+	delete(env, "RD_LATEST_RELEASE_JSON")
+	env["RD_LATEST_MACOS_RELEASE_JSON"] = "null"
+	if _, err := loadOptions(get); err == nil {
+		t.Fatal("invalid macOS release JSON")
+	}
+	env["RD_LATEST_MACOS_RELEASE_JSON"] = `{"tag":"v1.0.1"}`
+	options, err = loadOptions(get)
+	if err != nil || options.LatestMacOSRelease["tag"] != "v1.0.1" || options.LatestRelease != nil {
+		t.Fatal("independent macOS release", err)
+	}
 }

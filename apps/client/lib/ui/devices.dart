@@ -672,7 +672,6 @@ class _DeviceDetails extends StatelessWidget {
           Icons.phonelink_lock_outlined,
           d.changingIncoming ? null : onIncoming,
         ),
-        DeviceStageAction('账号', Icons.account_circle_outlined, onAccount),
         DeviceStageAction(
           '系统设置',
           Icons.tune_rounded,

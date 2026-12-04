@@ -458,8 +458,14 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(12);
+    // Winsock may take over two seconds to report refusal for a closed loopback port.
+    const REFUSAL_TIMEOUT: Duration = Duration::from_secs(30);
 
     async fn port() -> u16 {
         TcpListener::bind("127.0.0.1:0")
@@ -505,19 +511,58 @@ mod tests {
         }
     }
 
+    async fn assert_listener_released(addr: SocketAddr) {
+        #[cfg(not(unix))]
+        let connect = TcpStream::connect(addr);
+        // A concurrently forked Unix child can retain the backlog until exec.
+        #[cfg(unix)]
+        let connect = async {
+            let mut probe = TcpStream::connect(addr).await;
+            while let Ok(mut stale) = probe {
+                let read = timeout(Duration::from_secs(2), stale.read(&mut [0]))
+                    .await
+                    .expect("socket accepted after stop did not close")
+                    .map_err(|error| error.kind());
+                assert!(
+                    matches!(
+                        read,
+                        Ok(0) | Err(ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)
+                    ),
+                    "expected EOF or reset after stop, got {read:?}"
+                );
+                tokio::task::yield_now().await;
+                probe = TcpStream::connect(addr).await;
+            }
+            probe
+        };
+        let error = timeout(REFUSAL_TIMEOUT, connect)
+            .await
+            .expect("kernel did not report a connection result after stop")
+            .expect_err("stopped listener accepted a connection");
+        assert_eq!(
+            error.kind(),
+            ErrorKind::ConnectionRefused,
+            "{addr}: {error}"
+        );
+        TcpListener::bind(addr)
+            .await
+            .expect("stopped rule still holds its listening port");
+    }
+
     #[tokio::test]
     async fn both_directions_need_local_approval_and_forward_exact_tcp_bytes() {
-        tokio::time::timeout(Duration::from_secs(12), async {
-            let mut pair = Pair::new();
-            for direction in ["local_to_remote", "remote_to_local"] {
-                let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let target = service.local_addr().unwrap().port();
-                let listen = port().await;
-                let (here, there) = if direction == "local_to_remote" {
-                    (listen, target)
-                } else {
-                    (target, listen)
-                };
+        let mut pair = Pair::new();
+        for direction in ["local_to_remote", "remote_to_local"] {
+            let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = service.local_addr().unwrap().port();
+            let listen = port().await;
+            let addr = SocketAddr::from(([127, 0, 0, 1], listen));
+            let (here, there) = if direction == "local_to_remote" {
+                (listen, target)
+            } else {
+                (target, listen)
+            };
+            let (id, attempt) = timeout(PROTOCOL_TIMEOUT, async {
                 let offer = pair
                     .a
                     .command(
@@ -531,7 +576,21 @@ mod tests {
                 let id = offer.rule_id.clone();
                 let attempt = offer.attempt;
                 pair.send_from_a(offer).await;
-                assert!(TcpStream::connect(("127.0.0.1", listen)).await.is_err());
+                (id, attempt)
+            })
+            .await
+            .expect("creating the port offer timed out");
+            let error = timeout(REFUSAL_TIMEOUT, TcpStream::connect(addr))
+                .await
+                .expect("kernel did not report a connection result before approval")
+                .expect_err("unapproved listener accepted a connection");
+            assert_eq!(
+                error.kind(),
+                ErrorKind::ConnectionRefused,
+                "{addr}: {error}"
+            );
+            let payload: Vec<u8> = (0..24577).map(|i| (i % 251) as u8).collect();
+            timeout(PROTOCOL_TIMEOUT, async {
                 // A message from the peer cannot synthesize local approval.
                 pair.send_from_a(Frame {
                     rule_id: id.clone(),
@@ -551,7 +610,6 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 pair.send_from_b(approval).await;
-                let payload: Vec<u8> = (0..24577).map(|i| (i % 251) as u8).collect();
                 let expected: Vec<_> = payload.iter().rev().copied().collect();
                 let task = tokio::spawn(async move {
                     let (mut s, _) = service.accept().await.unwrap();
@@ -561,13 +619,17 @@ mod tests {
                     s.write_all(&buf).await.unwrap();
                     s.shutdown().await.unwrap();
                 });
-                let mut client = TcpStream::connect(("127.0.0.1", listen)).await.unwrap();
+                let mut client = TcpStream::connect(addr).await.unwrap();
                 client.write_all(&payload).await.unwrap();
                 client.shutdown().await.unwrap();
                 let mut result = vec![];
                 client.read_to_end(&mut result).await.unwrap();
                 assert_eq!(result, expected);
                 task.await.unwrap();
+            })
+            .await
+            .expect("approval or bidirectional TCP transfer timed out");
+            timeout(PROTOCOL_TIMEOUT, async {
                 let stop = pair
                     .b
                     .command(&pair.right, "ports.stop", &json!({"rule_id":id}))
@@ -575,24 +637,18 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 pair.send_from_b(stop).await;
-                // A process fork concurrent with close may briefly retain the
-                // kernel listen backlog until exec. No such socket may deliver
-                // data, and the listener itself must disappear.
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while let Ok(mut stale) = TcpStream::connect(("127.0.0.1", listen)).await {
-                        let mut byte = [0];
-                        assert!(!matches!(stale.read(&mut byte).await, Ok(1..)));
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("stopped listener still accepts connections");
-                for b in [&pair.a, &pair.b] {
-                    let e = &b.rules[&id];
-                    assert_eq!(e.counters().uploaded, payload.len() as u64);
-                    assert_eq!(e.counters().downloaded, payload.len() as u64);
-                    assert_eq!(e.counters().active, 0);
-                }
+            })
+            .await
+            .expect("stopping the rule on both peers timed out");
+            assert_listener_released(addr).await;
+            for b in [&pair.a, &pair.b] {
+                let e = &b.rules[&id];
+                assert!(e.phase == Phase::Stopped && e.handle.is_none());
+                assert_eq!(e.counters().uploaded, payload.len() as u64);
+                assert_eq!(e.counters().downloaded, payload.len() as u64);
+                assert_eq!(e.counters().active, 0);
+            }
+            timeout(PROTOCOL_TIMEOUT, async {
                 let restart = pair
                     .a
                     .command(&pair.left, "ports.start", &json!({"rule_id":id}))
@@ -615,10 +671,10 @@ mod tests {
                     .unwrap();
                 pair.send_from_b(remove).await;
                 assert!(pair.a.rules.is_empty() && pair.b.rules.is_empty());
-            }
-        })
-        .await
-        .unwrap();
+            })
+            .await
+            .expect("restarting or removing the port rule timed out");
+        }
     }
 
     #[tokio::test]

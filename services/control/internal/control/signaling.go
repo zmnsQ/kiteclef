@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const invitationWindow = 5 * time.Minute
+
 type pending struct {
 	from, mid, ufrag string
 	raw              []byte
@@ -51,7 +53,9 @@ func (s *Server) invite(u *unit, p *peer, dest string, f M, sid, digest string) 
 		return nil, "FORBIDDEN"
 	}
 	body := f["payload"].(M)
-	until, ok := expiry(str(body, "expires_at"), u.now, time.Minute)
+	// Keep a pending invitation alive long enough for the recipient to review
+	// the requested capabilities and complete any OS permission prompts.
+	until, ok := expiry(str(body, "expires_at"), u.now, invitationWindow)
 	if !ok {
 		return nil, "EXPIRED"
 	}

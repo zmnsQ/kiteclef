@@ -35,4 +35,4 @@ tempfile.workspace = true
 reqwest.workspace = true
 
 [features]
-interop-tests = []
+interop-tests = ["rd-usbip/interop-tests"]

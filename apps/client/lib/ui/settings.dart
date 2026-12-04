@@ -500,8 +500,71 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     return ListView(
       padding: const EdgeInsets.all(28),
       children: [
-        const PageTitle('系统设置', subtitle: '管理本机权限、连接和使用偏好'),
-        const SizedBox(height: 24),
+        Container(
+          padding: const EdgeInsets.fromLTRB(22, 20, 24, 20),
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: [const Color(0xffc23e2e).withValues(alpha: .08), panel],
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+            ),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: line.withValues(alpha: .7)),
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(
+                  color: const Color(0xffc23e2e).withValues(alpha: .1),
+                  borderRadius: BorderRadius.circular(15),
+                ),
+                child: const Icon(Icons.tune_rounded, color: primary, size: 23),
+              ),
+              const SizedBox(width: 15),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '系统设置',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.w700,
+                        color: ink,
+                      ),
+                    ),
+                    SizedBox(height: 4),
+                    Text(
+                      '权限、连接质量与本机使用偏好',
+                      style: TextStyle(color: muted, fontSize: 13),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 7,
+                ),
+                decoration: BoxDecoration(
+                  color: d.authenticated ? success.withValues(alpha: .1) : bg,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Text(
+                  d.authenticated ? '服务已连接' : '访客模式',
+                  style: TextStyle(
+                    color: d.authenticated ? success : muted,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 21),
         if (widget.checkUpdates != null) ...[
           group('应用更新', Icons.system_update_alt, [
             ListTile(

@@ -4,7 +4,14 @@ import FlutterMacOS
 @main
 enum RunnerMain {
   @MainActor static func main() {
-    if CommandLine.arguments.dropFirst().contains("--permission-status") {
+    let arguments = CommandLine.arguments
+    if arguments.count == 6 && arguments[1] == "--finish-bundle-update" {
+      do {
+        try MacUpdateInstaller.finishRelaunch(target: URL(fileURLWithPath: arguments[2]), version: arguments[3], oldID: arguments[4], newID: arguments[5])
+      } catch { exit(EXIT_FAILURE) }
+      return
+    }
+    if arguments.dropFirst().contains("--permission-status") {
       do {
         let json = try JSONSerialization.data(
           withJSONObject: HostPermissions.status(), options: .sortedKeys)

@@ -41,12 +41,21 @@ void main() {
   );
 
   const server = 'https://desk.example/v1/';
-  for (final platform in ['macos_arm64', 'windows_arm64', 'windows_x64']) {
+  for (final platform in [
+    'macos_arm64',
+    'macos_x64',
+    'windows_arm64',
+    'windows_x64',
+  ]) {
     test('instance release and checksum for $platform', () async {
       final checker = UpdateChecker(
         platform: platform,
         read: (uri) async {
-          expect(uri.toString(), 'https://desk.example/v1/instance');
+          expect(uri.path, '/v1/instance');
+          expect(
+            uri.queryParameters,
+            platform.startsWith('macos_') ? {'platform': 'macos'} : isEmpty,
+          );
           return {
             'latest_release': {
               'version': 'v0.3.1',
@@ -100,12 +109,43 @@ void main() {
         expect(result.release?.download?.path, '/Kiteclef-${entry.value}');
         expect(result.release?.sums?.path, '/SHA256SUMS.txt');
         expect(requests, [
-          Uri.parse('https://desk.example/v1/instance'),
+          Uri.parse(
+            entry.key == 'macos_arm64'
+                ? 'https://desk.example/v1/instance?platform=macos'
+                : 'https://desk.example/v1/instance',
+          ),
           githubLatest,
         ]);
       }
     },
   );
+
+  for (final code in [400, 404, 503]) {
+    test('Mac instance HTTP $code uses only the applicable fallback', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final requests = <String>[];
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        requests.add(request.uri.toString());
+        if (request.uri.hasQuery) {
+          request.response.statusCode = code;
+        } else {
+          request.response.write('{"latest_release":{"version":"9.0.0"}}');
+        }
+        await request.response.close();
+      });
+      final result = await UpdateChecker(platform: 'macos_arm64')
+          .check('http://127.0.0.1:${server.port}/v1');
+      expect(requests, [
+        '/v1/instance?platform=macos',
+        if (code != 503) '/v1/instance',
+      ]);
+      expect(
+        result.status,
+        code == 503 ? UpdateStatus.unavailable : UpdateStatus.available,
+      );
+    });
+  }
 
   test('current, earlier and unreachable versions produce no offer', () async {
     for (final version in [desktopVersion, '0.1.9']) {

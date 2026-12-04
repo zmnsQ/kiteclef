@@ -153,6 +153,51 @@ void main() {
     },
   );
 
+  testWidgets('device dock routes each feature with its own grant and target', (
+    t,
+  ) async {
+    final d = _RoutingDesk();
+    await layout(t, DevicesPage(d, selectedDeviceId: peerId, onAssist: () {}));
+
+    Future<void> choose(String key, String tool, Set<String> scopes) async {
+      await t.tap(find.byKey(Key('device-$key')));
+      await t.pumpAndSettle();
+      expect(d.openToolOnConnect, tool, reason: '$key opens its own feature');
+      expect(d.attempts.last['device'], peerId);
+      expect(
+        d.attempts.last['scopes'],
+        scopes,
+        reason: '$key requests minimum grants',
+      );
+    }
+
+    await choose('terminal', 'terminal', {'view', 'terminal'});
+    await choose('ports', 'ports', {'view'});
+    await t.tap(find.byTooltip('更多设备功能'));
+    await t.pumpAndSettle();
+    await choose('usb', 'usb', {'view'});
+    await t.tap(find.byTooltip('更多设备功能'));
+    await t.pumpAndSettle();
+    await choose('avinput', 'avinput', {'view', 'audio', 'input'});
+    await t.tap(find.byTooltip('更多设备功能'));
+    await t.pumpAndSettle();
+    await choose('gaming', 'gaming', {'view'});
+
+    // The specialized seamless request is explicit and still opens the
+    // seamless workspace after the session is approved.
+    await t.tap(find.byKey(const Key('device-seamless')));
+    await t.pumpAndSettle();
+    expect(find.text('申请融合桌面'), findsOneWidget);
+    await t.tap(find.text('发送请求'));
+    await t.pumpAndSettle();
+    expect(d.openToolOnConnect, 'seamless');
+    expect(d.attempts.last['scopes'], {'view', 'seamless'});
+    expect(d.attempts.length, 6);
+
+    await t.pumpWidget(const SizedBox.shrink());
+    d.dispose();
+  });
+
   testWidgets(
     'offline devices only wake their own ID and guest mode hides the cached directory',
     (t) async {

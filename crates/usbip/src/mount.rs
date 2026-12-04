@@ -265,13 +265,16 @@ impl Session {
         daemon: SocketAddr,
     ) -> io::Result<()> {
         loopback(daemon)?;
-        self.bridge(
-            peer,
-            TcpStream::connect(daemon),
-            Mapping::LocalToRemote,
-            Some(daemon),
-        )
-        .await
+        #[cfg(feature = "interop-tests")]
+        eprintln!("USB interop: connecting to local export daemon {daemon}");
+        let backend = async {
+            let socket = TcpStream::connect(daemon).await?;
+            #[cfg(feature = "interop-tests")]
+            eprintln!("USB interop: connected to local export daemon {daemon}");
+            Ok(socket)
+        };
+        self.bridge(peer, backend, Mapping::LocalToRemote, Some(daemon))
+            .await
     }
 
     /// Serve a connected local kernel/usbip CLI socket using one authenticated peer stream.
@@ -282,6 +285,8 @@ impl Session {
     ) -> io::Result<()> {
         loopback(driver.local_addr()?)?;
         loopback(driver.peer_addr()?)?;
+        #[cfg(feature = "interop-tests")]
+        eprintln!("USB interop: local importer bridge started");
         self.bridge(driver, ready(Ok(peer)), Mapping::RemoteToLocal, None)
             .await
     }
@@ -299,7 +304,12 @@ impl Session {
         F: Future<Output = io::Result<B>>,
     {
         let request = async {
-            match deadline(Management::read(&mut front)).await? {
+            #[cfg(feature = "interop-tests")]
+            eprintln!("USB interop: waiting for USB/IP management header");
+            let management = deadline(Management::read(&mut front)).await?;
+            #[cfg(feature = "interop-tests")]
+            eprintln!("USB interop: received USB/IP management request: {management:?}");
+            match management {
                 Management::List => {
                     deadline(async {
                         let allowed = self.permissions(dir).lock().unwrap().clone();
@@ -329,6 +339,8 @@ impl Session {
                     .await
                 }
                 Management::Import(id) => {
+                    #[cfg(feature = "interop-tests")]
+                    eprintln!("USB interop: import negotiation for {id}");
                     let Some(lease) = self.acquire(dir, &id) else {
                         return deadline(Management::ImportError(1).write(&mut front)).await;
                     };
@@ -353,8 +365,12 @@ impl Session {
                                 }
                             }
                             let mut back = connect.await?;
+                            #[cfg(feature = "interop-tests")]
+                            eprintln!("USB interop: import connection ready on {dir:?}");
                             Management::Import(id.clone()).write(&mut back).await?;
                             let reply = Management::read(&mut back).await?;
+                            #[cfg(feature = "interop-tests")]
+                            eprintln!("USB interop: received backend import response");
                             let devid = match &reply {
                                 Management::Imported(d)
                                     if d.bus_id == id
@@ -375,6 +391,8 @@ impl Session {
                                 }
                             };
                             reply.write(&mut front).await?;
+                            #[cfg(feature = "interop-tests")]
+                            eprintln!("USB interop: forwarded import response to driver");
                             Ok(devid.map(|id| (back, id)))
                         })
                         .await?;

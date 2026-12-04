@@ -26,9 +26,14 @@ func loadOptions(get func(string) string) (control.Options, error) {
 		RegistrationMode: get("REGISTRATION_MODE"), InviteCodes: csv(get("REGISTRATION_INVITE_CODES")), AdminToken: get("ADMIN_TOKEN"),
 		TURNSecret: get("TURN_SECRET"), TURNURLs: csv(get("TURN_URLS")), STUNURLs: csv(get("STUN_URLS")), TrustedProxy: get("TRUSTED_PROXY_IP"),
 	}
-	if raw := get("RD_LATEST_RELEASE_JSON"); raw != "" {
-		if len(raw) > 65536 || json.Unmarshal([]byte(raw), &c.LatestRelease) != nil || c.LatestRelease == nil {
-			return c, errors.New("invalid RD_LATEST_RELEASE_JSON")
+	for name, dest := range map[string]*control.M{
+		"RD_LATEST_RELEASE_JSON":       &c.LatestRelease,
+		"RD_LATEST_MACOS_RELEASE_JSON": &c.LatestMacOSRelease,
+	} {
+		if raw := get(name); raw != "" {
+			if len(raw) > 65536 || json.Unmarshal([]byte(raw), dest) != nil || *dest == nil {
+				return c, errors.New("invalid " + name)
+			}
 		}
 	}
 	if err := emailOptions(&c, get); err != nil {

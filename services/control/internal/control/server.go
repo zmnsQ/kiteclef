@@ -27,21 +27,22 @@ import (
 
 type M = map[string]any
 type Options struct {
-	EmailSender       CodeSender
-	LoginEmailSender  CodeSender
-	LatestRelease     M
-	EmailCodeKey      []byte
-	RegistrationMode  string
-	InviteCodes       []string
-	AdminToken        string
-	MonthlyRelayQuota *int
-	RelayNodes        []RelayNode
-	STUNURLs          []string
-	TrustedProxy      string
-	Key               []byte
-	TURNSecret        string
-	TURNURLs          []string
-	Now               func() time.Time
+	EmailSender        CodeSender
+	LoginEmailSender   CodeSender
+	LatestRelease      M
+	LatestMacOSRelease M
+	EmailCodeKey       []byte
+	RegistrationMode   string
+	InviteCodes        []string
+	AdminToken         string
+	MonthlyRelayQuota  *int
+	RelayNodes         []RelayNode
+	STUNURLs           []string
+	TrustedProxy       string
+	Key                []byte
+	TURNSecret         string
+	TURNURLs           []string
+	Now                func() time.Time
 }
 type Server struct {
 	relayHealth   map[string]nodeHealth
@@ -88,9 +89,11 @@ func New(st Store, c Options) (*Server, error) {
 	if e != nil {
 		return nil, e
 	}
-	if c.LatestRelease != nil {
-		if e := w.Schemas["LatestRelease"].Validate(c.LatestRelease); e != nil {
-			return nil, fmt.Errorf("invalid latest release: %w", e)
+	for name, release := range map[string]M{"latest release": c.LatestRelease, "latest macOS release": c.LatestMacOSRelease} {
+		if release != nil {
+			if e := w.Schemas["LatestRelease"].Validate(release); e != nil {
+				return nil, fmt.Errorf("invalid %s: %w", name, e)
+			}
 		}
 	}
 	s := &Server{
@@ -285,6 +288,7 @@ type call struct {
 	client                        string
 	trustCookie, trustID          string
 	cursor                        string
+	platform                      string
 	limit                         int
 }
 type cached struct {
@@ -311,6 +315,10 @@ func (s *Server) http(w http.ResponseWriter, r *http.Request, op contract.Operat
 	}
 	query := r.URL.Query()
 	for k, v := range query {
+		if op.ID == "instance" && k == "platform" && len(v) == 1 && len(v[0]) <= 64 {
+			o.platform = v[0]
+			continue
+		}
 		if (op.ID != "listDevices" && op.ID != "listAudit") || (k != "limit" && k != "cursor") || len(v) != 1 {
 			bad()
 			return

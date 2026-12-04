@@ -11,12 +11,11 @@ class WorkspaceToolbar extends StatelessWidget {
   const WorkspaceToolbar({
     super.key,
     required this.onAssist,
-    required this.onAccount,
     required this.onSettings,
     required this.onIncoming,
     required this.incoming,
   });
-  final VoidCallback onAssist, onAccount, onSettings;
+  final VoidCallback onAssist, onSettings;
   final VoidCallback? onIncoming;
   final bool incoming;
   @override
@@ -38,7 +37,6 @@ class WorkspaceToolbar extends StatelessWidget {
               Icons.phonelink_lock_outlined,
               onIncoming,
             ),
-            ('账号', Icons.account_circle_outlined, onAccount),
             ('系统设置', Icons.tune_rounded, onSettings),
           ])
             IconButton(

@@ -71,6 +71,8 @@ where
             accepted = local.accept(), if pending.is_none() && jobs.len() < MAX_STREAMS => {
                 let (driver, addr) = accepted?;
                 loopback(addr)?;
+                #[cfg(feature = "interop-tests")]
+                eprintln!("USB interop: local driver accepted from {addr}");
                 pending = Some(driver);
             }
             event = next => {
@@ -78,9 +80,20 @@ where
                 match event.map_err(io::Error::other)? {
                     Some(NextStream::Local(stream)) => {
                         let driver = pending.take().expect("outbound stream requested by a local driver");
-                        jobs.spawn(async move { owner.import(driver, stream.compat()).await });
+                        #[cfg(feature = "interop-tests")]
+                        eprintln!("USB interop: opened Yamux local stream");
+                        jobs.spawn(async move {
+                            #[cfg(feature = "interop-tests")]
+                            eprintln!("USB interop: starting local USB/IP bridge");
+                            let result = owner.import(driver, stream.compat()).await;
+                            #[cfg(feature = "interop-tests")]
+                            eprintln!("USB interop: local USB/IP bridge ended: {result:?}");
+                            result
+                        });
                     }
                     Some(NextStream::Peer(stream)) => {
+                        #[cfg(feature = "interop-tests")]
+                        eprintln!("USB interop: accepted Yamux peer stream");
                         jobs.spawn(async move { owner.export(stream.compat(), daemon).await });
                     }
                     None => break,
@@ -88,6 +101,8 @@ where
             }
             Some(result) = jobs.join_next(), if !jobs.is_empty() => {
                 if let Err(error) = result.map_err(io::Error::other)? {
+                    #[cfg(feature = "interop-tests")]
+                    eprintln!("USB interop: Yamux stream job failed: {error}");
                     stream_error(error);
                 }
             }

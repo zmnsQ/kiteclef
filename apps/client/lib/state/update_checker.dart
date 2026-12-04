@@ -6,7 +6,7 @@ import 'dart:io';
 typedef Json = Map<String, dynamic>;
 typedef ReleaseReader = Future<Json> Function(Uri url);
 
-const desktopVersion = '0.2.0';
+const desktopVersion = '0.2.2';
 final githubLatest = Uri.https(
   'api.github.com',
   '/repos/zmnsQ/kiteclef/releases/latest',
@@ -76,11 +76,23 @@ class DesktopRelease {
   );
   final String version, notes;
   final Uri? page, download, sums;
+
+  bool get supportsMacInstallation {
+    final number = version.replaceFirst(RegExp(r'^v'), '');
+    return RegExp(r'^\d+\.\d+\.\d+$').hasMatch(number) &&
+        download?.toString() ==
+            'https://github.com/zmnsQ/kiteclef/releases/download/v$number/Kiteclef-$number-macos-universal.dmg';
+  }
 }
 
 enum UpdateStatus { available, current, unavailable }
 
 typedef UpdateResult = ({UpdateStatus status, DesktopRelease? release});
+
+class _ReleaseHttpError implements Exception {
+  const _ReleaseHttpError(this.statusCode);
+  final int statusCode;
+}
 
 class UpdateChecker {
   UpdateChecker({
@@ -91,6 +103,7 @@ class UpdateChecker {
            platform ??
            switch (Abi.current()) {
              Abi.macosArm64 => 'macos_arm64',
+             Abi.macosX64 => 'macos_x64',
              Abi.windowsArm64 => 'windows_arm64',
              Abi.windowsX64 => 'windows_x64',
              _ => '',
@@ -114,7 +127,7 @@ class UpdateChecker {
       request.headers.set('Accept', 'application/json');
       final response = await request.close();
       if (response.statusCode != HttpStatus.ok) {
-        throw HttpException('HTTP ${response.statusCode}');
+        throw _ReleaseHttpError(response.statusCode);
       }
       final bytes = <int>[];
       await for (final chunk in response) {
@@ -133,10 +146,29 @@ class UpdateChecker {
     }
   }
 
+  Future<Json> _readInstance(Uri uri, String ca) async {
+    if (platform != 'macos_arm64' && platform != 'macos_x64') {
+      return _read(uri, ca);
+    }
+    final scopedUri = uri.replace(
+      queryParameters: {...uri.queryParameters, 'platform': 'macos'},
+    );
+    try {
+      return await _read(scopedUri, ca);
+    } on _ReleaseHttpError catch (e) {
+      if (e.statusCode != HttpStatus.badRequest &&
+          e.statusCode != HttpStatus.notFound) {
+        rethrow;
+      }
+      // Older self-hosted control planes reject the platform selector.
+      return _read(uri, ca);
+    }
+  }
+
   Future<UpdateResult> check(String server, {String ca = ''}) async {
     try {
       final base = Uri.parse(server.trim().replaceFirst(RegExp(r'/+$'), ''));
-      final instance = await _read(
+      final instance = await _readInstance(
         base.replace(path: '${base.path}/instance'),
         ca,
       );
@@ -156,7 +188,16 @@ class UpdateChecker {
   }
 
   DesktopRelease _instance(Json raw) {
-    final download = releaseLink((raw['downloads'] as Map? ?? {})[platform]);
+    final downloads = raw['downloads'] as Map? ?? {};
+    final legacy = releaseLink(downloads['macos_arm64']);
+    final universal =
+        releaseLink(downloads['macos_universal']) ??
+        (legacy != null && legacy.path.toLowerCase().endsWith('-universal.dmg')
+            ? legacy
+            : null);
+    final download =
+        (platform.startsWith('macos_') ? universal : null) ??
+        releaseLink(downloads[platform]);
     return DesktopRelease(
       raw['version'] as String,
       raw['notes'] as String? ?? '',
@@ -178,6 +219,9 @@ class UpdateChecker {
       'macos_arm64' => RegExp(
         r'(?:^|[-_.])(?:arm64|aarch64|apple[-_.]?silicon|universal)(?=[-_.]).*\.dmg$',
       ),
+      'macos_x64' => RegExp(
+        r'(?:^|[-_.])(?:x64|x86_64|intel|universal)(?=[-_.]).*\.dmg$',
+      ),
       'windows_arm64' => RegExp(
         r'(?:^|[-_.])(?:arm64|aarch64)(?=[-_.]).*\.exe$',
       ),
@@ -186,12 +230,20 @@ class UpdateChecker {
       ),
       _ => null,
     };
-    final file = pattern == null
-        ? null
-        : files.entries
-              .where((f) => pattern.hasMatch(f.key))
+    final universal = platform.startsWith('macos_')
+        ? files.entries
+              .where((f) => f.key.endsWith('-universal.dmg'))
               .firstOrNull
-              ?.value;
+              ?.value
+        : null;
+    final file =
+        universal ??
+        (pattern == null
+            ? null
+            : files.entries
+                  .where((f) => pattern.hasMatch(f.key))
+                  .firstOrNull
+                  ?.value);
     return DesktopRelease(
       raw['tag_name'] as String,
       raw['body'] as String? ?? '',

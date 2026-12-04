@@ -222,16 +222,20 @@ func (s *Server) regions(now time.Time) []M {
 	}
 	return regions
 }
-func (s *Server) instance(u *unit) M {
-	v := M{"registration_mode": s.registrationMode(u), "version": "v1", "stun_urls": append([]string{}, s.cfg.STUNURLs...), "relay_regions": s.regions(u.now)}
+func (s *Server) instance(u *unit, platform string) M {
+	v := M{"registration_mode": s.registrationMode(u), "version": "v1", "max_invite_ttl_seconds": int(invitationWindow / time.Second), "stun_urls": append([]string{}, s.cfg.STUNURLs...), "relay_regions": s.regions(u.now)}
 	if s.cfg.EmailSender != nil {
 		v["registration_email_verification"] = true
 	}
 	if s.cfg.LoginEmailSender != nil {
 		v["login_email_2fa"] = true
 	}
-	if s.cfg.LatestRelease != nil {
-		v["latest_release"] = s.cfg.LatestRelease
+	release := s.cfg.LatestRelease
+	if platform == "macos" && s.cfg.LatestMacOSRelease != nil {
+		release = s.cfg.LatestMacOSRelease
+	}
+	if release != nil {
+		v["latest_release"] = release
 	}
 	return v
 }

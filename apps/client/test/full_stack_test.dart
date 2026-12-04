@@ -57,6 +57,31 @@ class Peer {
     await sub.cancel();
     await rpc.close();
   }
+
+  Future<Obj> call(String method, [Obj params = const {}]) async {
+    try {
+      return await rpc.call(method, params);
+    } catch (error) {
+      if (error is! RpcFailure || error.code != 'CLOSED') rethrow;
+      final exitCode = await rpc.processExitCode;
+      final stderr = rpc.diagnostics
+          .map((line) {
+            var redacted = line;
+            for (final value in params.values.whereType<String>()) {
+              if (value.isNotEmpty) {
+                redacted = redacted.replaceAll(value, '[redacted]');
+              }
+            }
+            return redacted;
+          })
+          .join('\n');
+      throw TestFailure(
+        'RPC $method failed: $error; process exit: '
+        '${exitCode == null ? 'still running or unavailable' : '0x${exitCode.toRadixString(16)} ($exitCode)'}; '
+        'node stderr:\n$stderr',
+      );
+    }
+  }
 }
 
 void main() {
@@ -158,11 +183,15 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      Future<void> waitFor(bool Function() condition, String label) async {
+      Future<void> waitFor(
+        bool Function() condition,
+        String label, {
+        String Function()? details,
+      }) async {
         final elapsed = Stopwatch()..start();
         while (!condition()) {
           if (elapsed.elapsed > const Duration(seconds: 15)) {
-            fail('等待 $label 超时');
+            fail('等待 $label 超时${details == null ? '' : '\n${details()}'}');
           }
           await tester.pump(const Duration(milliseconds: 35));
         }
@@ -170,7 +199,31 @@ void main() {
 
       final binaries =
           Platform.environment['CARGO_TARGET_DIR'] ?? '${root.path}/target';
+      final registrationEvents = <NodeEvent>[];
+      final registrationEventSubscriptions = <StreamSubscription<NodeEvent>>[];
+      Future<NodeTransport> startRegistrationNode(NodeConfig config) async {
+        final node = await NodeRpcClient.start(config);
+        registrationEventSubscriptions.add(
+          node.events.listen((event) {
+            if ({
+              'session.invited',
+              'session.ready',
+              'session.closed',
+              'dtls.verified',
+              'engine',
+            }.contains(event.method)) {
+              registrationEvents.add(event);
+              if (registrationEvents.length > 40) {
+                registrationEvents.removeAt(0);
+              }
+            }
+          }),
+        );
+        return node;
+      }
+
       final registration = DeskController(
+        starter: startRegistrationNode,
         initial: NodeConfig(
           bidirectional: true,
           name: 'Flutter Viewer',
@@ -180,10 +233,16 @@ void main() {
           environment: {
             'RD_IDENTITY_DIR': '${temp.path}/registration/identity',
             'RD_INBOX': '${temp.path}/registration/inbox',
+            'RD_LOOPBACK_ICE': '1',
           },
         ),
       );
       addTearDown(registration.dispose);
+      addTearDown(() async {
+        for (final subscription in registrationEventSubscriptions) {
+          await subscription.cancel();
+        }
+      });
       await tester.pumpWidget(
         DeskApp(key: const Key('register-account'), controller: registration),
       );
@@ -255,7 +314,7 @@ void main() {
       }
 
       final host = await node('studio'), viewer = await node('desk');
-      Future<Obj> login(Peer peer, String name) => peer.rpc.call('login', {
+      Future<Obj> login(Peer peer, String name) => peer.call('login', {
         'server': 'https://127.0.0.1:$port/v1',
         'email': email,
         'password': password,
@@ -263,12 +322,12 @@ void main() {
       });
       final hi = await login(host, 'Flutter Host');
       expect(hi['mode'], 'bidirectional');
-      expect((await host.rpc.call('incoming.get'))['enabled'], true);
+      expect((await host.call('incoming.get'))['enabled'], true);
 
       // A guest has no account credentials. The signed-in caller still needs
       // both the assistance grant and a local click on the incoming prompt.
       final helper = await node('guest-helper');
-      final helperId = await helper.rpc.call('login', {
+      final helperId = await helper.call('login', {
         'server': 'https://127.0.0.1:$port/v1',
         'name': 'Guest Support',
         'email': 'seed@example.test',
@@ -296,10 +355,8 @@ void main() {
         }),
         throwsA(isA<RpcFailure>()),
       );
-      final grant = await helper.rpc.call('assist.redeem', {
-        'code': help['code'],
-      });
-      final guestVisit = await helper.rpc.call('connect', {
+      final grant = await helper.call('assist.redeem', {'code': help['code']});
+      final guestVisit = await helper.call('connect', {
         'peer_id': guestDevice,
         'grant_id': grant['grant']['grant_id'],
         'scopes': ['view'],
@@ -315,6 +372,16 @@ void main() {
       await waitFor(
         () => registration.ready && registration.isSessionHost,
         '免登录被控端完成手工审批',
+        details: () =>
+            'host state: sid=${registration.sid}, role=${registration.sessionRole}, '
+            'ready=${registration.ready}, connecting=${registration.connecting}, '
+            'invite=${registration.invite == null ? 'cleared' : 'pending'}, '
+            'error=${registration.error ?? 'none'}; '
+            'host events=${registrationEvents.map((e) => e.method).join(',')}; '
+            'host session markers=${registrationEvents.map((e) => '${e.method} '
+                'sid=${e.data['sid'] ?? '-'} gen=${e.data['generation'] ?? '-'} '
+                'role=${e.data['role'] ?? '-'} reason=${e.data['reason'] ?? '-'}').join(' | ')}; '
+            'requester events=${helper.queue.map((e) => e.method).toSet().join(',')}',
       );
       await helper.event('media.preview', (p) => p['sid'] == guestVisit['sid']);
       expect(registration.signedIn, isFalse);
@@ -351,7 +418,7 @@ void main() {
         '真实设备列表',
       );
       await expectLater(
-        host.rpc.call('assist.redeem', {'code': beforeLogin['code']}),
+        host.call('assist.redeem', {'code': beforeLogin['code']}),
         throwsA(isA<RpcFailure>()),
       );
       expect(d.signedIn, isTrue);
@@ -360,9 +427,7 @@ void main() {
       expect(d.allowIncoming, true);
       await d.setAllowIncoming(false);
       expect(hi['public_key'], isNot(vi['public_key']));
-      final issued = await host.rpc.call('assist.create', {
-        'scopes': allScopes,
-      });
+      final issued = await host.call('assist.create', {'scopes': allScopes});
       final code = issued['code'] as String;
       expect(code, matches(RegExp(r'^[0-9]{8}$')));
       await tester.tap(find.byKey(const Key('open-assist')));
@@ -373,7 +438,7 @@ void main() {
       await waitFor(() => d.sid != null, '输入协助码直接发出请求');
       expect(find.byKey(const Key('pair-submit')), findsNothing);
       await expectLater(
-        viewer.rpc.call('assist.redeem', {'code': code}),
+        viewer.call('assist.redeem', {'code': code}),
         throwsA(isA<RpcFailure>()),
       );
       final sid = d.sid;
@@ -383,7 +448,7 @@ void main() {
       expect(invite['approval_policy'], 'ask');
       expect(invite['peer_key'], vi['public_key']);
       expect(invite['peer_id'], vi['device_id']);
-      await host.rpc.call('approve', {
+      await host.call('approve', {
         'sid': sid,
         'peer_id': vi['device_id'],
         'pinned_key': vi['public_key'],
@@ -396,7 +461,7 @@ void main() {
         expect(ready['role'], end == host ? 'host' : 'viewer');
       }
       Future<Obj> command(Peer end, String m, [Obj param = const {}]) =>
-          end.rpc.call(m, {'sid': sid, 'generation': 1, ...param});
+          end.call(m, {'sid': sid, 'generation': 1, ...param});
       FeatureRpc endpoint(Peer peer) =>
           (String m, [Obj p = const {}]) => command(peer, m, p);
       final hostFeature = endpoint(host), viewerFeature = endpoint(viewer);
@@ -415,10 +480,17 @@ void main() {
       await exercisePorts(hostFeature, viewerFeature, temp);
       await exerciseFiles(hostFeature, viewerFeature, temp);
       await exerciseAvInput(hostFeature, viewerFeature, temp);
-      await exerciseUsb(hostFeature, viewerFeature, usbHost, usbViewer);
-      final config = await viewer.rpc.call('config.get');
+      try {
+        await exerciseUsb(hostFeature, viewerFeature, usbHost, usbViewer);
+      } catch (error) {
+        fail(
+          '$error\nHost node diagnostics:\n${host.rpc.diagnostics.join('\n')}\n'
+          'Viewer node diagnostics:\n${viewer.rpc.diagnostics.join('\n')}',
+        );
+      }
+      final config = await viewer.call('config.get');
       final revision = config['revision'];
-      final updated = await viewer.rpc.call('config.put', {
+      final updated = await viewer.call('config.put', {
         'expected_revision': revision,
         'preferences': {
           ...config['preferences'],
@@ -427,19 +499,19 @@ void main() {
       });
       expect(updated['revision'], revision + 1);
       expect(
-        (await viewer.rpc.call(
+        (await viewer.call(
           'config.get',
         ))['preferences']['desktop_settings']['quality'],
         'qhd',
       );
       await expectLater(
-        viewer.rpc.call('config.put', {
+        viewer.call('config.put', {
           'expected_revision': revision,
           'preferences': {},
         }),
         throwsA(isA<RpcFailure>()),
       );
-      final diagnostic = await viewer.rpc.call('network.diagnose');
+      final diagnostic = await viewer.call('network.diagnose');
       expect(diagnostic['control_ok'], isTrue);
       // A viewer cannot mutate the host topology. Synthetic and echo hosts also
       // reject OS actions before any native display or input helper is started.
@@ -567,7 +639,7 @@ void main() {
       // the fresh signed scopes, including on same-account reconnection.
       Future<String> workbench({String? code}) async {
         const scopes = ['view', 'input', 'terminal', 'seamless'];
-        final request = await viewer.rpc.call('connect', {
+        final request = await viewer.call('connect', {
           'peer_id': hi['device_id'],
           'scopes': scopes,
           'grant_id': ?code,
@@ -578,7 +650,7 @@ void main() {
           (p) => p['sid'] == wsid,
         );
         expect(invitation['approval_policy'], 'ask');
-        await host.rpc.call('approve', {
+        await host.call('approve', {
           'sid': wsid,
           'peer_id': vi['device_id'],
           'scopes': scopes,
@@ -601,13 +673,10 @@ void main() {
       }
 
       FeatureRpc workbenchRpc(Peer end, String forSession) =>
-          (String method, [Obj args = const {}]) => end.rpc.call(method, {
-            'sid': forSession,
-            'generation': 1,
-            ...args,
-          });
+          (String method, [Obj args = const {}]) =>
+              end.call(method, {'sid': forSession, 'generation': 1, ...args});
       Future<void> closeWorkbench(String wsid) async {
-        await viewer.rpc.call('disconnect', {'sid': wsid, 'generation': 1});
+        await viewer.call('disconnect', {'sid': wsid, 'generation': 1});
         for (final end in [viewer, host]) {
           await end.event('session.closed', (p) => p['sid'] == wsid);
         }
@@ -628,10 +697,10 @@ void main() {
         },
       );
       if (!disconnectedWithOpenWindow) await closeWorkbench(desk);
-      final oneOff = await host.rpc.call('assist.create', {
+      final oneOff = await host.call('assist.create', {
         'scopes': ['view', 'input', 'terminal', 'seamless'],
       });
-      final temporary = await viewer.rpc.call('assist.redeem', {
+      final temporary = await viewer.call('assist.redeem', {
         'code': oneOff['code'],
       });
       final guestDesk = await workbench(
@@ -657,7 +726,7 @@ void main() {
       };
       // The first caller has kept incoming access off throughout the session.
       // The same signed-in device rejects the opposite direction before approval.
-      final denied = await host.rpc.call('connect', reverse);
+      final denied = await host.call('connect', reverse);
       expect(denied['role'], 'viewer');
       await host.event('session.closed', (p) => p['sid'] == denied['sid']);
       expect(d.invite, isNull);
@@ -666,8 +735,8 @@ void main() {
       // Both original processes and WSS connections remain alive. Reverse the
       // invitation; same-account access uses local policy and can be stopped at any time.
       await d.setAllowIncoming(true);
-      await host.rpc.call('incoming.set', {'enabled': false});
-      final back = await host.rpc.call('connect', reverse);
+      await host.call('incoming.set', {'enabled': false});
+      final back = await host.call('connect', reverse);
       expect(back['sid'], isNot(sid));
       await waitFor(
         () => d.sid == back['sid'] && d.ready && d.isSessionHost,
@@ -684,7 +753,7 @@ void main() {
         (p) => p['sid'] == back['sid'],
       );
       expect(returned['mime'], 'image/jpeg');
-      await host.rpc.call('input.key', {
+      await host.call('input.key', {
         'sid': back['sid'],
         'generation': 1,
         'usage': 5,
@@ -694,7 +763,7 @@ void main() {
         'input.state',
         (p) => p['sid'] == back['sid'] && p['state']['keys'].contains(5),
       );
-      await host.rpc.call('input.state', {
+      await host.call('input.state', {
         'sid': back['sid'],
         'generation': 1,
         'keys': [],
@@ -708,7 +777,7 @@ void main() {
       await host.event('session.closed', (p) => p['sid'] == back['sid']);
       await waitFor(() => !d.ready && d.sid == null, '关闭本机被控并退出入站会话');
       final guest = await node('guest');
-      final outsider = await guest.rpc.call('login', {
+      final outsider = await guest.call('login', {
         'server': 'https://127.0.0.1:$port/v1',
         'email': 'seed@example.test',
         'password': guestPassword,
@@ -721,7 +790,7 @@ void main() {
         isNot(contains(outsider['device_id'])),
       );
       await expectLater(
-        guest.rpc.call('connect', {
+        guest.call('connect', {
           'peer_id': vi['device_id'],
           'scopes': ['view'],
         }),
@@ -730,10 +799,10 @@ void main() {
       final shared = await d.call('assist.create', {
         'scopes': ['view', 'file.read', 'file.write'],
       });
-      final redeemed = await guest.rpc.call('assist.redeem', {
+      final redeemed = await guest.call('assist.redeem', {
         'code': shared['code'],
       });
-      final assisted = await guest.rpc.call('connect', {
+      final assisted = await guest.call('connect', {
         'peer_id': vi['device_id'],
         'grant_id': redeemed['grant']['grant_id'],
         'scopes': ['view', 'file.read', 'file.write'],
@@ -763,7 +832,7 @@ void main() {
       expect(find.byKey(const Key('incoming-panel')), findsOneWidget);
       final activeSid = assisted['sid'];
       Future<Obj> guestCommand(String method, Obj args) =>
-          guest.rpc.call(method, {'sid': activeSid, 'generation': 1, ...args});
+          guest.call(method, {'sid': activeSid, 'generation': 1, ...args});
       final incomingTools = find
           .byKey(const Key('incoming-tools'))
           .hitTestable();
@@ -817,12 +886,12 @@ void main() {
       await guest.event('session.closed', (p) => p['sid'] == assisted['sid']);
       await waitFor(() => d.sid == null, '外账号退出');
       expect(d.identity!['device_id'], vi['device_id']);
-      final directory = await host.rpc.call('devices.list');
+      final directory = await host.call('devices.list');
       final ids = (directory['devices'] as List).map(
         (item) => item['device_id'],
       );
       expect(ids, unorderedEquals([vi['device_id'], hi['device_id']]));
-      expect((await host.rpc.call('incoming.get'))['enabled'], false);
+      expect((await host.call('incoming.get'))['enabled'], false);
       await tester.pumpWidget(const SizedBox.shrink());
       await d.logout();
       d.dispose();
@@ -831,7 +900,7 @@ void main() {
       expect(afterRestart['device_id'], vi['device_id']);
       expect(afterRestart['public_key'], vi['public_key']);
       expect(afterRestart['incoming_enabled'], false);
-      final paired = await restarted.rpc.call('pairings.list');
+      final paired = await restarted.call('pairings.list');
       expect(
         paired['pairings'],
         contains(

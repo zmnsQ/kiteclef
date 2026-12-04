@@ -106,6 +106,10 @@ impl FeatureContext {
                         if n == 0 {
                             return Ok(());
                         }
+                        #[cfg(feature = "interop-tests")]
+                        if label == "rd.usb.data.v1" {
+                            eprintln!("USB interop: byte stream TX {n} bytes");
+                        }
                         pc.send_binary(label, &data[..n]).await?;
                     }
                 };
@@ -116,6 +120,10 @@ impl FeatureContext {
                             !data.is_empty() && data.len() <= 12 * 1024,
                             "invalid stream packet"
                         );
+                        #[cfg(feature = "interop-tests")]
+                        if label == "rd.usb.data.v1" {
+                            eprintln!("USB interop: byte stream RX {} bytes", data.len());
+                        }
                         write.write_all(&data).await?;
                     }
                 };

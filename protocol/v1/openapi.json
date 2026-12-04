@@ -870,6 +870,18 @@
     "/instance": {
       "get": {
         "operationId": "instance",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "platform",
+            "required": false,
+            "description": "macos selects the macOS-specific latest_release when configured. All other values and omission use the default release.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          }
+        ],
         "summary": "Read public instance and relay capabilities",
         "security": [],
         "responses": {
@@ -2521,6 +2533,12 @@
               "$ref": "#/components/schemas/RelayRegion"
             },
             "maxItems": 64
+          },
+          "max_invite_ttl_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 300,
+            "description": "Maximum remaining validity for a signed session.invite. Legacy instances omit this field and may enforce 60 seconds."
           },
           "registration_email_verification": {
             "type": "boolean",

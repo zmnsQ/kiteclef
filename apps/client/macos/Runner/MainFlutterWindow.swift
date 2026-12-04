@@ -26,6 +26,7 @@ private final class WindowDragRegion: NSView {
 }
 
 class MainFlutterWindow: NSWindow {
+  private var updater: AppUpdater?
   private var tray: TrayController?
 
   override func close() {
@@ -91,6 +92,7 @@ class MainFlutterWindow: NSWindow {
       }
     }
     RegisterGeneratedPlugins(registry: controller)
+    updater = AppUpdater(messenger: controller.engine.binaryMessenger)
     tray = TrayController(window: self, messenger: controller.engine.binaryMessenger)
     inboundPanel = InboundPanel(messenger: controller.engine.binaryMessenger, owner: self)
     permissions = FlutterMethodChannel(
@@ -146,6 +148,7 @@ class MainFlutterWindow: NSWindow {
       default: reply(FlutterMethodNotImplemented)
       }
     }
+    MacUpdateInstaller.acknowledgeRelaunch()
   }
 
   private func play(_ data: Data) throws {

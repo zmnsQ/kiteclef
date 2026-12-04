@@ -128,9 +128,7 @@ class NodeConfig {
         // Fall back to the in-process preflight below.
       }
     }
-    return await permissionChannel.invokeMapMethod<String, dynamic>(
-          'status',
-        ) ??
+    return await permissionChannel.invokeMapMethod<String, dynamic>('status') ??
         {};
   }
 
@@ -340,6 +338,14 @@ class NodeRpcClient implements NodeTransport {
 
   final Process _process;
   final Duration timeout;
+  Future<int?> get processExitCode async {
+    try {
+      return await _process.exitCode.timeout(const Duration(seconds: 2));
+    } on TimeoutException {
+      return null;
+    }
+  }
+
   late final StreamSubscription<String> _out, _err;
   final _events = StreamController<NodeEvent>.broadcast();
   final _pending = <String, Completer<Obj>>{};

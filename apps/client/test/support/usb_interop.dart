@@ -41,6 +41,7 @@ class UsbFixture {
   final peers = <Socket>{};
   final errors = <Object>[];
   final exchanges = <int>[];
+  final trace = <String>[];
   static Future<UsbFixture> start(String bus, int n) async {
     final f = UsbFixture._(
       await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
@@ -49,10 +50,12 @@ class UsbFixture {
     );
     f.server.listen((s) async {
       f.peers.add(s);
+      f.trace.add('accepted');
       try {
         await f._handle(s);
       } catch (e) {
         f.errors.add(e);
+        f.trace.add('error: $e');
       } finally {
         f.peers.remove(s);
         s.destroy();
@@ -81,10 +84,12 @@ class UsbFixture {
   Future<void> _handle(Socket s) async {
     final r = _Reader(s);
     final h = ByteData.sublistView(await r.read(8));
+    trace.add('request ${h.getUint16(2).toRadixString(16)}');
     expect(h.getUint16(0), 0x0111);
     if (h.getUint16(2) == 0x8005) {
       s.add([..._header(5), 0, 0, 0, 1, ..._device]);
       await s.flush();
+      trace.add('list-replied');
       return;
     }
     expect(h.getUint16(2), 0x8003);
@@ -94,6 +99,7 @@ class UsbFixture {
     expect(id, bus);
     s.add([..._header(3), ..._device]);
     await s.flush();
+    trace.add('device-replied');
     final request = ByteData.sublistView(await r.read(48));
     expect(request.getUint32(0), 1);
     final size = request.getUint32(24);
@@ -105,6 +111,7 @@ class UsbFixture {
       ..setInt32(32, -1);
     s.add([...reply.buffer.asUint8List(), number, 15, 23, 255]);
     await s.flush();
+    trace.add('import-replied');
     exchanges.add(number);
     // The local test next withdraws the bus while the device remains attached.
     while (await r.it.moveNext()) {}
@@ -190,7 +197,22 @@ Future<void> exerciseUsb(
       final bus = Uint8List(32)..setAll(0, ascii.encode(fixture.bus));
       driver.add([..._header(0x8003), ...bus]);
       await driver.flush();
-      expect(await r.read(8), _header(3));
+      Uint8List importHeader;
+      try {
+        importHeader = await r.read(8);
+      } catch (error) {
+        final localStatus = await client('usb.status')
+            .catchError((Object e) => <String, dynamic>{'status_error': '$e'});
+        final remoteStatus = await owner('usb.status')
+            .catchError((Object e) => <String, dynamic>{'status_error': '$e'});
+        fail(
+          'USB/IP import response timeout (${fixture.bus}): $error; '
+          'fixture peers=${fixture.peers.length}, trace=${fixture.trace}, '
+          'errors=${fixture.errors}, exchanges=${fixture.exchanges}; '
+          'local usb.status=$localStatus; remote usb.status=$remoteStatus',
+        );
+      }
+      expect(importHeader, _header(3));
       await r.read(312);
       final urb = ByteData(48)
         ..setUint32(0, 1)

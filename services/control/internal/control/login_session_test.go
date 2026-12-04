@@ -309,6 +309,9 @@ func TestLoginEmailVerificationAtomicUse(t *testing.T) {
 func TestInstanceLoginAndRelease(t *testing.T) {
 	l := newLab(t, NewMemory())
 	instance := l.req("GET", "/instance", "", nil, "", 200)
+	if integer(instance, "max_invite_ttl_seconds") != 300 {
+		t.Fatal("unexpected advertised invitation lifetime")
+	}
 	if instance["login_email_2fa"] != nil || instance["latest_release"] != nil {
 		t.Fatal("legacy defaults")
 	}
@@ -323,9 +326,25 @@ func TestInstanceLoginAndRelease(t *testing.T) {
 	if instance["login_email_2fa"] != true || instance["registration_email_verification"] != nil || instance["latest_release"].(M)["notes"] != "测试发行说明" {
 		t.Fatal("instance metadata")
 	}
+	if got := l.req("GET", "/instance?platform=macos", "", nil, "", 200)["latest_release"].(M)["version"]; got != "1.0.0" {
+		t.Fatal("missing macOS release should use default", got)
+	}
+	macRelease := M{"version": "1.0.1", "tag": "v1.0.1", "notes": "macOS", "release_url": "https://example.test/releases/v1.0.1", "downloads": downloads}
+	opts.LatestMacOSRelease = macRelease
+	l = newLabWith(t, NewMemory(), opts)
+	for path, want := range map[string]string{"/instance?platform=macos": "1.0.1", "/instance": "1.0.0", "/instance?platform=windows": "1.0.0", "/instance?platform=android": "1.0.0"} {
+		if got := l.req("GET", path, "", nil, "", 200)["latest_release"].(M)["version"]; got != want {
+			t.Errorf("%s: got %v, want %s", path, got, want)
+		}
+	}
+	l.req("GET", "/instance?platform=macos&platform=windows", "", nil, "", 400)
 	invalid := M{"version": "1.0.0", "tag": "v1.0.0", "notes": "", "release_url": "file:///tmp/release", "downloads": downloads}
 	if bad, e := New(NewMemory(), Options{LatestRelease: invalid}); e == nil {
 		bad.Close()
 		t.Fatal("accepted a non-HTTPS release URL")
+	}
+	if bad, e := New(NewMemory(), Options{LatestMacOSRelease: invalid}); e == nil {
+		bad.Close()
+		t.Fatal("accepted a non-HTTPS macOS release URL")
 	}
 }

@@ -81,6 +81,7 @@ struct Login {
     pairings: Arc<pairings::Pairings>,
     control: ControlClient,
     stun: Vec<String>,
+    invite_ttl_seconds: i64,
     id: Uuid,
     key: DeviceKeypair,
     wire: mpsc::Sender<Value>,
@@ -329,21 +330,23 @@ impl Node {
         let me = dev.device_id;
         let override_url = std::env::var("RD_STUN_URL").ok();
         let mut stun = Vec::new();
+        let instance = tokio::time::timeout(Duration::from_secs(1), c.instance())
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .unwrap_or(Value::Null);
+        let invite_ttl_seconds = session::invite_ttl(&instance);
         if override_url.is_none() {
-            if let Ok(Ok(instance)) =
-                tokio::time::timeout(Duration::from_secs(1), c.instance()).await
-            {
-                stun.extend(
-                    instance["stun_urls"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .filter(|s| s.starts_with("stun:"))
-                        .take(4)
-                        .map(str::to_owned),
-                );
-            }
+            stun.extend(
+                instance["stun_urls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| s.starts_with("stun:"))
+                    .take(4)
+                    .map(str::to_owned),
+            );
         }
         if stun.is_empty() {
             stun.extend(stun_for_server(base, override_url)?);
@@ -394,6 +397,7 @@ impl Node {
             incoming_file,
             control: c,
             stun,
+            invite_ttl_seconds,
             id: me,
             key,
             wire,
@@ -649,7 +653,7 @@ impl Node {
             "invalid invitation identity"
         );
         verify_frame(&frame, &peer.public_key)?;
-        let seconds = session::until(&frame["payload"], 60)?;
+        let seconds = session::until(&frame["payload"], 5 * 60)?;
         if !self.policy.enabled || self.active.is_some() || self.pending.is_some() {
             return self.reject(&login, &frame).await;
         }

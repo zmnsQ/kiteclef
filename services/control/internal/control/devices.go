@@ -173,7 +173,7 @@ func (s *Server) handle(u *unit, o call) result {
 	case "endGuest":
 		return s.endGuest(u, o.auth)
 	case "instance":
-		return good(s.instance(u))
+		return good(s.instance(u, o.platform))
 	case "metricsSummary":
 		return good(s.metrics(u, o.actor))
 	case "listAudit":

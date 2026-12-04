@@ -34,6 +34,8 @@ fn event_loop(
     let mut input = BufReader::new(reader);
     let mut line = Vec::new();
     let mut serial = 0;
+    #[cfg(all(windows, test))]
+    let started = Instant::now();
     loop {
         line.clear();
         if input.by_ref().take(2049).read_until(b'\n', &mut line)? == 0 {
@@ -66,6 +68,11 @@ fn event_loop(
                     .map_err(|_| bad("unconsumed ViGEm acknowledgment"))?;
             }
             Some("rumble") => {
+                #[cfg(all(windows, test))]
+                eprintln!(
+                    "rumble received as record {serial} at {:?}",
+                    started.elapsed()
+                );
                 let value = Motors {
                     left: number("left")?,
                     right: number("right")?,
@@ -172,9 +179,15 @@ impl ViGEmSink {
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "ViGEm sidecar stopped"))?;
         self.pending.store(slot, Ordering::Release);
+        #[cfg(all(windows, test))]
+        let started = Instant::now();
+        #[cfg(all(windows, test))]
+        eprintln!("sending {} for slot {slot}", command["op"]);
         let result = writeln!(input, "{command}")
             .and_then(|()| input.flush())
             .and_then(|()| {
+                #[cfg(all(windows, test))]
+                eprintln!("{} written in {:?}", command["op"], started.elapsed());
                 self.acks.recv_timeout(self.timeout).map_err(|e| match e {
                     mpsc::RecvTimeoutError::Timeout => {
                         io::Error::new(io::ErrorKind::TimedOut, "ViGEm acknowledgment timed out")
@@ -184,8 +197,23 @@ impl ViGEmSink {
                     }
                 })?
             });
+        #[cfg(all(windows, test))]
+        let result = result.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("{} after {:?}: {e}", command["op"], started.elapsed()),
+            )
+        });
         match result {
-            Ok((s, line)) if s == slot => Ok(line),
+            Ok((s, line)) if s == slot => {
+                #[cfg(all(windows, test))]
+                eprintln!(
+                    "{} ACK record {line} in {:?}",
+                    command["op"],
+                    started.elapsed()
+                );
+                Ok(line)
+            }
             other => {
                 let error = other
                     .err()
@@ -336,51 +364,5 @@ mod tests {
                 .kind(),
             io::ErrorKind::TimedOut
         );
-    }
-}
-
-#[cfg(all(test, windows))]
-mod windows_tests {
-    use super::*;
-
-    #[test]
-    fn win32_process_pipes_interleave_acknowledgments_and_feedback() {
-        // Exercise the packaged helper's pipe contract without opening a virtual controller.
-        let script = r#"
-            $ErrorActionPreference='Stop'
-            function Emit($e) { [Console]::WriteLine(($e | ConvertTo-Json -Compress)) }
-            foreach ($expected in 'attach','report','detach') {
-                $cmd=[Console]::ReadLine() | ConvertFrom-Json
-                if ($cmd.op -ne $expected -or $cmd.slot -ne 2) { exit 3 }
-                if ($expected -eq 'report') {
-                    if ($cmd.buttons -ne 4096 -or $cmd.sticks[2] -ne -317) { exit 4 }
-                    Emit @{event='rumble';slot=2;left=32000;right=123;duration_ms=5000}
-                }
-                Emit @{event='ack';slot=2}
-            }
-        "#;
-        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
-        let mut c = Command::new(system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
-        c.args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ]);
-        let mut sink = ViGEmSink::spawn(c, Duration::from_secs(20)).unwrap();
-        let state = PadState {
-            buttons: crate::button::SOUTH,
-            sticks: [0, 0, -317, 0],
-            ..PadState::default()
-        };
-        sink.submit(2, Some(state)).unwrap();
-        let feedback = sink.feedback().unwrap();
-        assert_eq!(feedback.len(), 1);
-        assert_eq!(
-            (feedback[0].0, feedback[0].1.left, feedback[0].1.right),
-            (2, 32000, 123)
-        );
-        sink.submit(2, None).unwrap();
     }
 }

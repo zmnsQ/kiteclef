@@ -72,6 +72,10 @@ Future<void> exerciseSeamless(
   }
 
   late Process fixture;
+  StreamSubscription<String>? fixtureStderr;
+  final fixtureStderrTail = <String>[];
+  final fixtureClock = Stopwatch();
+  var fixturePhase = 'process starting';
   if (Platform.isMacOS) {
     final base = '$repo/crates/seamless/native/macos';
     final contents = Directory('${temp.path}/SeamlessSample.app/Contents');
@@ -102,27 +106,48 @@ Future<void> exerciseSeamless(
       '-o',
       executable,
     ]);
+    fixtureClock.start();
     fixture = await Process.start(executable, [if (showcase) '--showcase']);
   } else {
     final script = File('${temp.path}/seamless_window_fixture.ps1');
     await script.writeAsString(r'''
+$ErrorActionPreference='Stop'
+[Console]::Error.WriteLine("fixture:entry pid=$PID session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId) interactive=$([System.Environment]::UserInteractive) apartment=$([System.Threading.Thread]::CurrentThread.ApartmentState)")
+[Console]::Error.Flush()
+[Console]::Error.WriteLine('fixture:forms-load-begin')
+[Console]::Error.Flush()
 Add-Type -AssemblyName System.Windows.Forms
+[Console]::Error.WriteLine('fixture:forms-loaded')
+[Console]::Error.Flush()
 Add-Type -AssemblyName System.Drawing
+[Console]::Error.WriteLine('fixture:drawing-loaded')
+[Console]::Error.Flush()
 $a=New-Object Windows.Forms.Form
 $a.Text='rd-seamless green'
 $a.BackColor=[Drawing.Color]::Lime
 $a.Size=New-Object Drawing.Size(300,220)
+[Console]::Error.WriteLine('fixture:first-form-created')
+[Console]::Error.Flush()
 $a.Show()
+[Console]::Error.WriteLine('fixture:first-form-shown')
+[Console]::Error.Flush()
 $b=New-Object Windows.Forms.Form
 $b.Text='rd-seamless red'
 $b.BackColor=[Drawing.Color]::Red
 $b.Size=$a.Size
+[Console]::Error.WriteLine('fixture:second-form-created')
+[Console]::Error.Flush()
 $b.Show()
+[Console]::Error.WriteLine('fixture:second-form-shown')
+[Console]::Error.Flush()
 $b.Location=$a.Location
 [Console]::WriteLine("$PID ready")
 [Console]::Out.Flush()
+[Console]::Error.WriteLine('fixture:ready-flushed')
+[Console]::Error.Flush()
 [Windows.Forms.Application]::Run($a)
 ''');
+    fixtureClock.start();
     fixture = await Process.start('powershell.exe', [
       '-NoProfile',
       '-NonInteractive',
@@ -131,12 +156,82 @@ $b.Location=$a.Location
       script.path,
     ]);
   }
-  unawaited(fixture.stderr.drain<void>());
+  stderr.writeln(
+    'seamless-fixture: process started pid=${fixture.pid} elapsed=${fixtureClock.elapsed}',
+  );
+  fixtureStderr = fixture.stderr
+      .transform(utf8.decoder)
+      .transform(const LineSplitter())
+      .listen(
+        (line) {
+          final record = line.length > 2048 ? line.substring(0, 2048) : line;
+          if (fixtureStderrTail.length == 32) fixtureStderrTail.removeAt(0);
+          fixtureStderrTail.add(record);
+          if (record.startsWith('fixture:')) fixturePhase = record;
+          stderr.writeln(
+            'seamless-fixture: child at ${fixtureClock.elapsed}: $record',
+          );
+        },
+        onError: (Object error) {
+          if (fixtureStderrTail.length == 32) fixtureStderrTail.removeAt(0);
+          fixtureStderrTail.add('stderr decode error: $error');
+        },
+      );
   final lines = StreamIterator(
     fixture.stdout.transform(utf8.decoder).transform(const LineSplitter()),
   );
   try {
-    expect(await lines.moveNext().timeout(const Duration(seconds: 10)), true);
+    final readyLine = lines.moveNext();
+    var hasReadyLine = false;
+    try {
+      hasReadyLine = await readyLine.timeout(const Duration(seconds: 10));
+    } on TimeoutException {
+      final exitCode = await fixture.exitCode.timeout(
+        const Duration(milliseconds: 100),
+        onTimeout: () => -1,
+      );
+      if (exitCode != -1) {
+        fail(
+          'Seamless fixture exited before ready: pid=${fixture.pid}, '
+          'exitCode=$exitCode, elapsed=${fixtureClock.elapsed}, '
+          'phase=$fixturePhase, stderr=${fixtureStderrTail.join(' | ')}',
+        );
+      }
+      stderr.writeln(
+        'seamless-fixture: startup still pending at ${fixtureClock.elapsed}; '
+        'phase=$fixturePhase, continuing to the 30s hard deadline',
+      );
+      hasReadyLine = await readyLine.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () async {
+          final lateExitCode = await fixture.exitCode.timeout(
+            const Duration(milliseconds: 100),
+            onTimeout: () => -1,
+          );
+          fail(
+            'Seamless fixture ready deadline exceeded: pid=${fixture.pid}, '
+            'exitCode=${lateExitCode == -1 ? 'still running or unknown' : lateExitCode}, '
+            'elapsed=${fixtureClock.elapsed}, phase=$fixturePhase, '
+            'stderr=${fixtureStderrTail.join(' | ')}',
+          );
+        },
+      );
+    }
+    if (!hasReadyLine) {
+      final exitCode = await fixture.exitCode.timeout(
+        const Duration(milliseconds: 100),
+        onTimeout: () => -1,
+      );
+      fail(
+        'Seamless fixture exited before ready: pid=${fixture.pid}, '
+        'exitCode=${exitCode == -1 ? 'still running or unknown' : exitCode}, '
+        'elapsed=${fixtureClock.elapsed}, phase=$fixturePhase, '
+        'stderr=${fixtureStderrTail.join(' | ')}',
+      );
+    }
+    stderr.writeln(
+      'seamless-fixture: parent received stdout at ${fixtureClock.elapsed}: ${lines.current}',
+    );
     final pid = int.parse(lines.current.split(' ').first);
     final filter = {'owner_pid': pid};
     final preflight = await host('seamless.local.list', filter);
@@ -417,5 +512,6 @@ $b.Location=$a.Location
       },
     );
     await lines.cancel();
+    await fixtureStderr.cancel();
   }
 }

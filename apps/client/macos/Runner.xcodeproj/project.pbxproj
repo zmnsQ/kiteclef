@@ -24,6 +24,7 @@
 		13500000000000000000002B /* NativeMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500000000000000000002A /* NativeMedia.swift */; };
 		1350000000000000000000DB /* InboundPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1350000000000000000000DA /* InboundPanel.swift */; };
 		A05900000000000000000002 /* TrayController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A05900000000000000000001 /* TrayController.swift */; };
+		A08500000000000000000002 /* AppUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = A08500000000000000000001 /* AppUpdater.swift */; };
 		13500000000000000000003B /* HostPermissions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500000000000000000003A /* HostPermissions.swift */; };
 		13500000000000000000001B /* NativeVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500000000000000000001A /* NativeVideo.swift */; };
 		13500000000000000000000B /* MediaSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13500000000000000000000A /* MediaSocket.swift */; };
@@ -70,6 +71,7 @@
 		13500000000000000000002A /* NativeMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMedia.swift; sourceTree = "<group>"; };
 		1350000000000000000000DA /* InboundPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboundPanel.swift; sourceTree = "<group>"; };
 		A05900000000000000000001 /* TrayController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrayController.swift; sourceTree = "<group>"; };
+		A08500000000000000000001 /* AppUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdater.swift; sourceTree = "<group>"; };
 		13500000000000000000003A /* HostPermissions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostPermissions.swift; sourceTree = "<group>"; };
 		13500000000000000000001A /* NativeVideo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeVideo.swift; sourceTree = "<group>"; };
 		13500000000000000000000A /* MediaSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSocket.swift; sourceTree = "<group>"; };
@@ -183,6 +185,7 @@
 				13500000000000000000002A /* NativeMedia.swift */,
 				1350000000000000000000DA /* InboundPanel.swift */,
 				A05900000000000000000001 /* TrayController.swift */,
+				A08500000000000000000001 /* AppUpdater.swift */,
 				13500000000000000000003A /* HostPermissions.swift */,
 				13500000000000000000001A /* NativeVideo.swift */,
 				13500000000000000000000A /* MediaSocket.swift */,
@@ -392,6 +395,7 @@
 				13500000000000000000002B /* NativeMedia.swift in Sources */,
 				1350000000000000000000DB /* InboundPanel.swift in Sources */,
 				A05900000000000000000002 /* TrayController.swift in Sources */,
+				A08500000000000000000002 /* AppUpdater.swift in Sources */,
 				13500000000000000000003B /* HostPermissions.swift in Sources */,
 				13500000000000000000001B /* NativeVideo.swift in Sources */,
 				13500000000000000000000B /* MediaSocket.swift in Sources */,

@@ -74,6 +74,12 @@ async function highlight() {
     badge.textContent = label;
     badge.hidden = false;
   }
+  const version = matches[0]?.querySelector("h3 small")?.textContent;
+  if (version) {
+    const badge = document.querySelector(".button-version");
+    badge.textContent = version;
+    badge.hidden = false;
+  }
   if (cards.length === 1)
     document.getElementById("download-cta").href = "#download-" + cards[0];
 }

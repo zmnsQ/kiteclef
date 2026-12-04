@@ -395,6 +395,13 @@ func exercise(t *testing.T, store Store) {
 	tmpl := vs[0].(M)["payload"].(M)
 	inviteBody := M{"mode": "builtin.rtc", "scopes": []string{"view", "input"}, "formats": tmpl["formats"], "expires_at": stamp(time.Unix(l.now.Load()+60, 0)), "grant_id": g["grant_id"]}
 	sid := uuid()
+	// Approval may require the recipient to visit system permission settings.
+	// Reject invitations beyond the advertised five-minute review window.
+	tooLong := M{"mode": "builtin.rtc", "scopes": []string{"view", "input"}, "formats": tmpl["formats"], "expires_at": stamp(time.Unix(l.now.Load()+301, 0)), "grant_id": g["grant_id"]}
+	l.send(v, h.id, "session.invite", uuid(), 1, tooLong)
+	l.expectErr(v, "EXPIRED")
+	// 0.2.1 binaries installed before capability negotiation sign a 299s invitation.
+	inviteBody["expires_at"] = stamp(time.Unix(l.now.Load()+299, 0))
 	invite := l.forward(v, h, "session.invite", sid, 1, inviteBody)
 	l.req("GET", "/devices/"+v.id, h.token, nil, "", 200)
 	deny := M{"invite_hash": hash(contract.Bytes(invite)), "reason": "declined"}

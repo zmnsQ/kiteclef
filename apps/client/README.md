@@ -106,7 +106,15 @@ flutter build macos --debug
 | [Rust 节点接口](../../crates/node/README.md) | 各方法、通知、参数、权限方向与各平台后端能力 |
 
 
-macOS 将权限与应用的签名身份关联。本地临时签名随构建变化时，系统设置可能仍显示旧版本已允许。请在「隐私与安全」里选择旧的 `remote_desktop` 条目，用减号移除，再用加号选择当前正式包的完整路径，退出并重新打开应用。连续开发或分发可在 Xcode 的 Runner/Signing 选择自己的固定 Apple Development 或 Developer ID 身份，使主应用与包内助手延续同一签名要求。
+macOS 将屏幕录制、辅助功能等 TCC 权限绑定到应用的签名身份和 designated requirement。每次变化的 ad-hoc 签名会让系统把更新视作另一个应用，这是更新后反复授权的原因。要让后续版本沿用权限，使用同一 Apple Development 或 Developer ID Application 身份签署每个版本：
+
+```sh
+export KITECLF_MACOS_SIGNING_IDENTITY="Apple Development: ..." # 或证书 SHA-1
+export KITECLF_MACOS_TEAM_ID="YOURTEAMID"                       # 可选
+./scripts/build_macos_stable_signature.sh
+```
+
+该脚本把签名设置传给 Flutter/Xcode，签署主程序和包内 helper，并执行 `codesign --verify --deep --strict`。第一次从 ad-hoc 包迁移到团队签名包时，macOS 可能需要为新签名身份重新批准一次；之后使用同一身份、Team ID、Bundle ID 更新才可稳定复用授权。不要将证书私钥或密码放进仓库。常规未签名开发构建仍可能触发 TCC 重新授权，不用于验证更新保权。
 
 
 ### 桌面工作台

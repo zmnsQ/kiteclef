@@ -36,6 +36,16 @@ pub(super) struct Peer {
     guard: GenerationGuard,
     relay_request: Option<crate::relay::Request>,
 }
+pub(super) fn invite_ttl(instance: &Value) -> i64 {
+    // Older installations only accept a minute. Leave room for small clock
+    // differences between the viewer, signaling service and approving host.
+    instance["max_invite_ttl_seconds"]
+        .as_i64()
+        .filter(|seconds| (60..=300).contains(seconds))
+        .unwrap_or(60)
+        - 10
+}
+
 fn expiry(seconds: i64) -> Result<String> {
     Ok(
         (OffsetDateTime::now_utc() + time::Duration::seconds(seconds))
@@ -52,6 +62,34 @@ pub(super) fn until(p: &Value, max: i64) -> Result<i64> {
     }
     Ok(sec)
 }
+
+#[cfg(test)]
+mod invitation_expiry_tests {
+    use super::{expiry, invite_ttl, until};
+    use serde_json::json;
+
+    #[test]
+    fn invitation_uses_advertised_window_with_clock_margin() {
+        for legacy in [
+            json!(null),
+            json!({}),
+            json!({"max_invite_ttl_seconds": -1}),
+        ] {
+            assert_eq!(invite_ttl(&legacy), 50);
+        }
+        assert_eq!(invite_ttl(&json!({"max_invite_ttl_seconds": 300})), 290);
+    }
+
+    #[test]
+    fn permission_review_invitation_allows_five_minutes_but_rejects_longer() {
+        let accepted = json!({"expires_at": expiry(240).unwrap()});
+        assert!(until(&accepted, 5 * 60).is_ok());
+
+        let too_long = json!({"expires_at": expiry(5 * 60 + 1).unwrap()});
+        assert!(until(&too_long, 5 * 60).is_err());
+    }
+}
+
 pub(super) async fn probe(p: &Value, host: bool, source: &str, guest: bool) -> Result<Value> {
     let formats = if host && source == "synthetic" {
         vec![format()]
@@ -226,14 +264,16 @@ impl Peer {
         let mut connected = None;
         let mut phase = Failure::Transport;
         let result = async {
-            let (pc, session, video, audio, deadline) =
-                tokio::time::timeout(Duration::from_secs(45), self.negotiate(invite, &mut phase))
-                    .await
-                    .map_err(|e| {
-                        anyhow::Error::new(e)
-                            .context("negotiation deadline")
-                            .context(phase)
-                    })??;
+            let (pc, session, video, audio, deadline) = tokio::time::timeout(
+                Duration::from_secs(6 * 60),
+                self.negotiate(invite, &mut phase),
+            )
+            .await
+            .map_err(|e| {
+                anyhow::Error::new(e)
+                    .context("negotiation deadline")
+                    .context(phase)
+            })??;
             connected = Some(pc.clone());
             tokio::time::timeout_at(
                 deadline.into(),
@@ -280,10 +320,10 @@ impl Peer {
         let supported = desktop::legacy_formats_for(hevc);
         let inv = if let Some(f) = invite {
             self.guard.accept(&f)?;
-            until(&f["payload"], 60)?;
+            until(&f["payload"], 5 * 60)?;
             f
         } else {
-            self.send("session.invite",json!({"mode":"builtin.rtc","formats":supported,"scopes":scopes,"expires_at":expiry(59)?})).await?
+            self.send("session.invite",json!({"mode":"builtin.rtc","formats":supported,"scopes":scopes,"expires_at":expiry(self.opts.login.invite_ttl_seconds)?})).await?
         };
         let b = &inv["payload"];
         ensure!(
@@ -304,7 +344,12 @@ impl Peer {
             );
             self.send("session.accept",json!({"invite_hash":ih,"mode":"builtin.rtc","granted":scopes,"expires_at":expiry(3590)?})).await?
         } else {
-            self.expect("session.accept").await?
+            // The signaling service prunes expired invitations without notifying
+            // the viewer. Bound this wait to the lifetime the viewer signed.
+            let remaining = Duration::from_secs(until(b, 5 * 60)? as u64);
+            tokio::time::timeout(remaining, self.expect("session.accept"))
+                .await
+                .context(Failure::Expired)??
         };
         let b = &accept["payload"];
         let deadline = Instant::now() + Duration::from_secs(until(b, 3600)? as u64);

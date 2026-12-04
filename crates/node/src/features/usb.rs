@@ -21,6 +21,18 @@ use uuid::Uuid;
 const EXPORT: Mapping = Mapping::LocalToRemote;
 const IMPORT: Mapping = Mapping::RemoteToLocal;
 
+fn local_listener_pair() -> std::io::Result<(Arc<std::net::TcpListener>, TcpListener)> {
+    let reservation = Arc::new(std::net::TcpListener::bind(("127.0.0.1", 0))?);
+    reservation.set_nonblocking(true)?;
+    let listener = reservation.try_clone()?;
+    // On Windows, WSADuplicateSocket can give the cloned socket its own
+    // blocking mode. Mio calls std::net::TcpListener::accept directly there,
+    // so set the mode on the exact handle passed into Tokio.
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
+    Ok((reservation, listener))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Device {
@@ -677,9 +689,7 @@ async fn driver_lease(
 }
 
 pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
-    let reservation = Arc::new(std::net::TcpListener::bind(("127.0.0.1", 0))?);
-    reservation.set_nonblocking(true)?;
-    let listener = TcpListener::from_std(reservation.try_clone()?)?;
+    let (reservation, listener) = local_listener_pair()?;
     let endpoint = listener.local_addr()?;
     static SHARED: std::sync::OnceLock<MountManager> = std::sync::OnceLock::new();
     let manager = Arc::new(
@@ -736,6 +746,36 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cloned_tokio_listener_keeps_idle_accept_nonblocking() {
+        let (_reservation, listener) = local_listener_pair().unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(endpoint).unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        drop((client, accepted));
+
+        let listener = listener.into_std().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let accept_thread = std::thread::spawn(move || {
+            tx.send(listener.accept()).unwrap();
+        });
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Err(error)) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock),
+            Ok(Ok(_)) => panic!("idle listener accepted an unexpected second client"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Release an erroneously blocking accept before failing so the
+                // regression itself cannot strand a test thread.
+                let _unblocker = std::net::TcpStream::connect(endpoint).unwrap();
+                let result = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                accept_thread.join().unwrap();
+                panic!("idle listener accept blocked instead of returning WouldBlock: {result:?}");
+            }
+            Err(error) => panic!("accept probe stopped unexpectedly: {error}"),
+        }
+        accept_thread.join().unwrap();
+    }
+
     fn state() -> Usb {
         let listener = Arc::new(std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap());
         let (tx, _) = mpsc::unbounded_channel();

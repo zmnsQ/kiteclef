@@ -258,8 +258,18 @@ void main() {
       await tester.enterText(k('password'), password);
       await tester.tap(k('login'));
       await waitFor(
-        () => d.signedIn && k('account-dialog').evaluate().isEmpty,
-        'Authenticated',
+        () =>
+            (d.signedIn && k('account-dialog').evaluate().isEmpty) ||
+            (!d.busy && (d.error != null || d.loginChallenge != null)),
+        'login completion or error',
+      );
+      expect(
+        d.signedIn,
+        isTrue,
+        reason:
+            'login failed: ${d.error ?? 'no error'}; '
+            'login challenge: ${d.loginChallenge != null}; '
+            'node stderr: ${d.diagnostics.join('\n')}',
       );
       expect(d.identity!['device_id'], isA<String>());
       await tester.pumpWidget(const SizedBox.shrink());
