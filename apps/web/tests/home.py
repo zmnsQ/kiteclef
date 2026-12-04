@@ -3,22 +3,15 @@
 from urllib.parse import urlparse
 
 RELEASE = "https://github.com/zmnsQ/kiteclef/releases"
-TAG = "v0.2.3"
-HOTFIX_TAG = "v0.2.5"
-ASSETS = {
-    f"{RELEASE}/download/{TAG}/{name}" for name in (
-        "Kiteclef-0.2.3-windows-x64-setup.exe",
-        "Kiteclef-0.2.3-windows-x64-portable.zip",
-        "Kiteclef-0.2.3-windows-arm64-setup.exe",
-        "Kiteclef-0.2.3-windows-arm64-portable.zip",
-        "SHA256SUMS.txt",
-    )
-} | {
-    f"{RELEASE}/download/{HOTFIX_TAG}/Kiteclef-0.2.5-macos-universal.dmg",
-    f"{RELEASE}/download/{HOTFIX_TAG}/Kiteclef-0.2.5-android-arm64-v8a-release.apk",
-    f"{RELEASE}/download/{HOTFIX_TAG}/Kiteclef-0.2.5-android-universal-release.apk",
-    f"{RELEASE}/download/{HOTFIX_TAG}/SHA256SUMS.txt",
-}
+VERSION = "0.2.5"
+TAG = f"v{VERSION}"
+PACKAGES = [
+    "macos-universal.dmg", "android-arm64-v8a-release.apk", "android-universal-release.apk",
+    *(f"windows-{arch}{suffix}" for arch in ("x64", "arm64")
+      for suffix in ("-setup.exe", "-portable.zip", ".msix")),
+]
+ASSETS = {f"{RELEASE}/download/{TAG}/Kiteclef-{VERSION}-{name}" for name in PACKAGES}
+ASSETS.add(f"{RELEASE}/download/{TAG}/SHA256SUMS.txt")
 
 
 def check_home(browser, mobile, origin, output=None):
@@ -34,8 +27,7 @@ def check_home(browser, mobile, origin, output=None):
         assert RELEASE in hrefs and f"{RELEASE}/tag/{TAG}" in hrefs
         for platform in ("macos", "windows-x64", "windows-arm64", "android"):
             badge = desktop.locator(f"#download-{platform} h3 small")
-            assert badge.inner_text() == (HOTFIX_TAG if platform in ("macos", "android") else TAG)
-        assert hrefs.count(f"{RELEASE}/download/{HOTFIX_TAG}/SHA256SUMS.txt") == 1
+            assert badge.inner_text() == TAG
         assert hrefs.count(f"{RELEASE}/download/{TAG}/SHA256SUMS.txt") == 1
         assert desktop.locator("#site-nav").is_visible()
         assert desktop.evaluate("document.documentElement.scrollWidth===innerWidth")
