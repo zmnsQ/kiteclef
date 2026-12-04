@@ -83,6 +83,45 @@ fn frame(byte: u8) -> Frame {
         bgra: vec![byte; 12],
     }
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn remote_focus_preserves_background_surfaces_and_frame_delivery() {
+    use rd_seamless::client::NativeWindows;
+
+    let mut manager = WindowManager::new(NativeWindows::new().unwrap());
+    let mut green = info("green");
+    green.bounds = area(60, 60, 320, 220);
+    manager.attach(green.clone(), 1).unwrap();
+
+    let mut red = info("red");
+    red.bounds = green.bounds;
+    red.state = WindowState::Focused;
+    manager.attach(red.clone(), 2).unwrap();
+    // A foreground request can either steal focus or be denied by Windows.
+    // A passive attach must present in the background in both environments.
+    for byte in [17, 41, 89] {
+        manager.present("red", 2, &frame(byte)).unwrap();
+        let surface = manager.surface("red", 2).unwrap();
+        assert!(surface.remote_focused());
+        assert!(!surface.local_foreground());
+        assert_eq!(surface.center_pixel().unwrap(), [byte; 3]);
+    }
+    red.state = WindowState::Normal;
+    manager.update(red, 2).unwrap();
+    green.state = WindowState::Focused;
+    manager.update(green, 1).unwrap();
+    manager.present("green", 1, &frame(127)).unwrap();
+    let surface = manager.surface("green", 1).unwrap();
+    assert!(surface.remote_focused());
+    assert!(!surface.local_foreground());
+    assert_eq!(surface.center_pixel().unwrap(), [127; 3]);
+    assert!(!manager.surface("red", 2).unwrap().remote_focused());
+    assert_eq!(manager.factory().live_surface_count(), 2);
+    manager.disconnect();
+    assert_eq!(manager.factory().live_surface_count(), 0);
+}
 fn geom(log: &Rc<RefCell<Log>>, id: &str, b: Bounds) {
     log.borrow_mut()
         .events

@@ -96,6 +96,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let surface = m.surface(&b.window_id, b.lease)?;
             let mut status = json!({"native_window_id":surface.native_id(),"native_pid":std::process::id(),"native_surfaces":m.factory().live_surface_count(),"viewport":surface.content_viewport(),"header":m.presented_stamp(&b.window_id,b.lease)?});
+            #[cfg(windows)]
+            {
+                status["remote_focused"] = json!(surface.remote_focused());
+                status["local_foreground"] = json!(surface.local_foreground());
+            }
             if method == "inspect" {
                 status["center_rgb"] = json!(surface.center_pixel()?);
             }

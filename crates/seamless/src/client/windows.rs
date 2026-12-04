@@ -337,6 +337,12 @@ impl NativeWindow {
     pub fn native_id(&self) -> u64 {
         self.hwnd as usize as u64
     }
+    pub fn remote_focused(&self) -> bool {
+        self.data.remote_state.get() == WindowState::Focused
+    }
+    pub fn local_foreground(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd }
+    }
     fn apply(&self, info: &WindowInfo) -> Result<(), BackendError> {
         unsafe {
             if SetWindowTextW(self.hwnd, wide(&info.title).as_ptr()) == 0 {
@@ -356,7 +362,7 @@ impl NativeWindow {
                 && matches!(info.state, WindowState::Normal | WindowState::Focused)
                 && (IsIconic(self.hwnd) != 0 || IsZoomed(self.hwnd) != 0)
             {
-                ShowWindow(self.hwnd, SW_RESTORE);
+                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             }
             if self.data.remote_rect.get() != info.bounds
                 && !matches!(info.state, WindowState::Maximized | WindowState::Minimized)
@@ -384,12 +390,9 @@ impl NativeWindow {
                     WindowState::Maximized => {
                         ShowWindow(self.hwnd, SW_SHOWMAXIMIZED);
                     }
-                    WindowState::Focused => {
-                        if SetForegroundWindow(self.hwnd) == 0 {
-                            return Err(BackendError::PermissionDenied);
-                        }
-                    }
-                    WindowState::Normal => (),
+                    // Remote focus is metadata. Let Windows and the local user
+                    // decide which application receives keyboard input.
+                    WindowState::Normal | WindowState::Focused => (),
                 }
             }
             self.data.remote_rect.set(info.bounds);

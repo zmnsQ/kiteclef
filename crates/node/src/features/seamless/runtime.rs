@@ -142,7 +142,20 @@ impl Viewer {
     }
     fn summary(&self) -> Value {
         let mut result = self.status.clone();
-        result["attached"]=json!(self.open.values().map(|w|json!({"window_id":w.binding.window_id,"lease":w.binding.lease,"frames":w.frames,"width":w.local["header"]["width"],"height":w.local["header"]["height"],"native_window_id":w.local["native_window_id"],"native_pid":w.local["native_pid"],"viewport":w.local["viewport"]})).collect::<Vec<_>>());
+        result["attached"] = self.open.values().map(|w| {
+            let mut entry = json!({
+                "window_id": w.binding.window_id, "lease": w.binding.lease, "frames": w.frames,
+                "width": w.local["header"]["width"], "height": w.local["header"]["height"],
+                "native_window_id": w.local["native_window_id"], "native_pid": w.local["native_pid"],
+                "viewport": w.local["viewport"]
+            });
+            for field in ["remote_focused", "local_foreground"] {
+                if let Some(value) = w.local.get(field) {
+                    entry[field] = value.clone();
+                }
+            }
+            entry
+        }).collect();
         result
     }
     fn reset(&mut self) {
@@ -193,9 +206,13 @@ impl Viewer {
                     .as_array()
                     .and_then(|ws| ws.iter().find(|w| w["window_id"] == id));
                 if previous != Some(info) {
-                    let b = &self.open[&id].binding;
                     if let Some(n) = self.native.as_mut() {
-                        n.call(json!({"op":"update","window":info,"binding":b}), &[])
+                        let win = self.open.get_mut(&id).expect("attached window");
+                        win.local = n
+                            .call(
+                                json!({"op":"update","window":info,"binding":win.binding}),
+                                &[],
+                            )
                             .await?;
                     }
                 }
