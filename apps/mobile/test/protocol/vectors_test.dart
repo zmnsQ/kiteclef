@@ -12,6 +12,10 @@ void main() {
   final register = vectors['register'] as Json;
   final frames = (vectors['signaling'] as List).cast<Json>();
   final keys = vectors['device_keys'] as Json;
+  test('generated instance metadata matches the current REST contract', () {
+    final api = jsonDecode(File('../../protocol/v1/openapi.json').readAsStringSync());
+    expect(jsonDecode(wireShapes['Instance']!), api['components']['schemas']['Instance']);
+  });
   test('REST and signaling use the official nine-scope contract', () {
     final spec = jsonDecode(File('../../protocol/v1/openapi.json').readAsStringSync());
     final scopes = spec['components']['schemas']['Scopes'] as Json;

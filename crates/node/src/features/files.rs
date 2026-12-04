@@ -1,4 +1,5 @@
-//! Per-session file sharing. Only a local RPC can select a root. Peer paths are
+//! Per-session file sharing. Local callers choose directories. In a dedicated
+//! same-account session the peer can also select a locally mapped bookmark. Paths are
 //! portable, share-relative names resolved by capability handles. The control
 //! channel carries metadata; file payloads use rd-transfer's binary framing.
 use super::FeatureContext;
@@ -87,6 +88,44 @@ struct Sink {
     stage: PathBuf,
     _lock: TransferLock,
 }
+struct Bookmark {
+    id: &'static str,
+    label: &'static str,
+    path: PathBuf,
+}
+
+fn account_folders(home: &Path) -> Vec<Bookmark> {
+    let Ok(home) = home.canonicalize() else {
+        return Vec::new();
+    };
+    let folders = [
+        ("downloads", "下载", "Downloads"),
+        ("documents", "文稿", "Documents"),
+        ("desktop", "桌面", "Desktop"),
+        ("pictures", "图片", "Pictures"),
+        ("music", "音乐", "Music"),
+        (
+            "movies",
+            "视频",
+            if cfg!(target_os = "macos") {
+                "Movies"
+            } else {
+                "Videos"
+            },
+        ),
+    ];
+    folders
+        .into_iter()
+        .filter_map(|(id, label, name)| {
+            let path = home.join(name);
+            fs::symlink_metadata(&path)
+                .ok()
+                .filter(|m| m.is_dir() && !m.is_symlink())?;
+            Some(Bookmark { id, label, path })
+        })
+        .collect()
+}
+
 struct Store {
     private: PathBuf,
     alive: Arc<AtomicBool>,
@@ -99,6 +138,7 @@ struct Store {
     grants: watch::Receiver<Vec<String>>,
     lease: Uuid,
     root: Option<(PathBuf, Sandbox)>,
+    bookmarks: Vec<Bookmark>,
     reads: HashMap<Uuid, File>,
     writes: HashMap<Uuid, Sink>,
     pages: VecDeque<Snapshot>,
@@ -193,14 +233,46 @@ impl Store {
         Ok(result)
     }
     fn operate(&mut self, m: &str, p: &Value, body: &[u8], peer_call: bool) -> Result<Packet> {
-        if m == "status" {
+        if matches!(m, "status" | "root.select") {
             if peer_call {
                 ensure!(
                     self.permit(true).is_ok() || self.permit(false).is_ok(),
                     "FORBIDDEN: file access closed"
                 );
             }
-            return Ok(json!({"lease":self.lease,"share_id":self.share_id,"shared":self.root.is_some(),"name":self.root.as_ref().and_then(|r|r.0.file_name()).and_then(|v|v.to_str())}).into());
+            if m == "root.select" {
+                ensure!(
+                    id(p, "lease")? == self.lease,
+                    "CONFLICT: shared folder changed"
+                );
+                let key = field(p, "root_id")?;
+                let path = self
+                    .bookmarks
+                    .iter()
+                    .find(|b| b.id == key)
+                    .context("FORBIDDEN: bookmark unavailable")?
+                    .path
+                    .clone();
+                return self.share(Some(&path));
+            }
+            let root = self.root.as_ref().map(|r| &r.0);
+            let current = root.and_then(|path| {
+                self.bookmarks
+                    .iter()
+                    .find(|b| &b.path == path)
+                    .map(|b| b.id)
+            });
+            let roots: Vec<_> = self
+                .bookmarks
+                .iter()
+                .map(|b| json!({"id":b.id,"label":b.label}))
+                .collect();
+            return Ok(
+                json!({"lease":self.lease,"share_id":self.share_id,"shared":root.is_some(),
+                "name":root.and_then(|p| p.file_name()).and_then(|v|v.to_str()), "roots":roots,
+                "root_id":current})
+                .into(),
+            );
         }
         let write = matches!(
             m,
@@ -805,13 +877,17 @@ async fn command(
                 None
             };
             let store = client.local.clone();
-            Ok(
-                tokio::task::spawn_blocking(move || store.lock().unwrap().share(path.as_deref()))
-                    .await??
-                    .value,
-            )
+            Ok(tokio::task::spawn_blocking(move || {
+                let mut store = store.lock().unwrap();
+                store.share(path.as_deref())?;
+                // A local explicit share/revocation supersedes automatic bookmarks.
+                store.bookmarks.clear();
+                store.op("status", &Value::Null, &[], false)
+            })
+            .await??
+            .value)
         }
-        "status" | "list" | "mkdir" | "delete" | "rename" => {
+        "status" | "root.select" | "list" | "mkdir" | "delete" | "rename" => {
             Ok(client.op(side()?, m, p, vec![]).await?.value)
         }
         "copy" => {
@@ -919,7 +995,7 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
     }
     let lifetime = Lifetime(Arc::new(AtomicBool::new(true)));
     fs::create_dir_all(&ctx.root)?;
-    let store = Arc::new(Mutex::new(Store {
+    let mut store = Store {
         private: ctx.root.clone(),
         alive: lifetime.0.clone(),
         file_epoch: ctx.file_epoch.clone(),
@@ -931,10 +1007,23 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
         grants: ctx.grants.clone(),
         lease: Uuid::new_v4(),
         root: None,
+        bookmarks: Vec::new(),
         reads: HashMap::new(),
         writes: HashMap::new(),
         pages: VecDeque::new(),
-    }));
+    };
+    if ctx.account_capability {
+        if let Some(home) = std::env::home_dir() {
+            store.bookmarks = account_folders(&home);
+            for i in 0..store.bookmarks.len() {
+                let path = store.bookmarks[i].path.clone();
+                if store.share(Some(&path)).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+    let store = Arc::new(Mutex::new(store));
     let (wire, mut outgoing) = mpsc::channel::<(Value, Vec<u8>)>(24);
     let pending = Pending::default();
     let client = Client {
@@ -1071,12 +1160,55 @@ mod tests {
                 grants: rx,
                 lease: Uuid::new_v4(),
                 root: None,
+                bookmarks: Vec::new(),
                 reads: HashMap::new(),
                 writes: HashMap::new(),
                 pages: VecDeque::new(),
             },
             tx,
         )
+    }
+
+    #[test]
+    fn same_account_bookmarks_resolve_locally_and_invalidate_stale_handles() {
+        let root = tempdir().unwrap();
+        let common = root.path().join("home");
+        for dir in ["Downloads", "Documents", ".ssh"] {
+            fs::create_dir_all(common.join(dir)).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(common.join(".ssh"), common.join("Desktop")).unwrap();
+        fs::write(common.join("Documents/report"), b"report").unwrap();
+        let (mut store, grants) = fixture(root.path().join("private/inbox"), Uuid::new_v4(), true);
+        let select = |store: &mut Store, key: &str| {
+            store.op(
+                "root.select",
+                &json!({"root_id":key,"lease":store.lease}),
+                &[],
+                true,
+            )
+        };
+        assert!(select(&mut store, "documents").is_err());
+        store.bookmarks = account_folders(&common);
+        let row = select(&mut store, "downloads").unwrap().value;
+        assert_eq!(row["roots"].as_array().unwrap().len(), 2);
+        assert_eq!(row["root_id"], "downloads");
+        assert!(select(&mut store, "../.ssh").is_err());
+        let old = store.lease;
+        let row = select(&mut store, "documents").unwrap().value;
+        assert_eq!(row["root_id"], "documents");
+        assert!(store
+            .op("list", &json!({"lease":old, "path":""}), &[], true)
+            .is_err());
+        assert_eq!(
+            store
+                .op("list", &json!({"lease":store.lease, "path":""}), &[], true)
+                .unwrap()
+                .value["entries"][0]["path"],
+            "report"
+        );
+        grants.send(vec![]).unwrap();
+        assert!(select(&mut store, "downloads").is_err());
     }
 
     #[test]

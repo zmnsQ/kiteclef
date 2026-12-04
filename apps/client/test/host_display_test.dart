@@ -323,6 +323,16 @@ void main() {
         ),
       );
       await t.pumpAndSettle();
+      expect(find.text('自动 · 屏幕原生'), findsOneWidget);
+      d.desktopSettings['quality'] = 'hd';
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: HostQuality(d, saving: false, onSave: (v) => saved = v),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
       await t.tap(find.byKey(const Key('default-profile-rate')));
       await t.pumpAndSettle();
       await t.tap(find.text('240 FPS').last);

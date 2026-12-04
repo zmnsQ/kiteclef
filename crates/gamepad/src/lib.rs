@@ -13,6 +13,9 @@ mod vigem;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(target_os = "macos")]
+mod apple_virtual;
+
 pub mod runtime;
 
 pub const CHANNEL: &str = "rd.gamepad.v1";

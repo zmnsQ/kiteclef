@@ -5,50 +5,17 @@ import 'package:material_ui/material_ui.dart';
 import '../state/desk_controller.dart';
 import '../rpc/node_rpc_client.dart';
 import 'design.dart';
-import 'devices.dart' show platformIcon;
+import 'devices.dart' show platformIcon, osName;
 
 class WorkspaceToolbar extends StatelessWidget {
-  const WorkspaceToolbar({
-    super.key,
-    required this.onAssist,
-    required this.onSettings,
-    required this.onIncoming,
-    required this.incoming,
-  });
-  final VoidCallback onAssist, onSettings;
-  final VoidCallback? onIncoming;
-  final bool incoming;
+  const WorkspaceToolbar({super.key, required this.onSettings});
+  final VoidCallback onSettings;
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
-      color: panel,
-      borderRadius: BorderRadius.circular(12),
-      border: Border.all(color: line),
-    ),
-    child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          for (final item in [
-            ('远程协助', Icons.support_agent_rounded, onAssist),
-            (
-              incoming ? '本机已允许被控' : '本机已关闭被控',
-              Icons.phonelink_lock_outlined,
-              onIncoming,
-            ),
-            ('系统设置', Icons.tune_rounded, onSettings),
-          ])
-            IconButton(
-              key: item.$1 == '系统设置' ? const Key('nav-settings') : null,
-              tooltip: item.$1,
-              icon: Icon(item.$2, size: 18),
-              onPressed: item.$3,
-              visualDensity: VisualDensity.compact,
-            ),
-        ],
-      ),
-    ),
+  Widget build(BuildContext context) => IconButton(
+    key: const Key('nav-settings'),
+    tooltip: '系统设置',
+    icon: const Icon(Icons.tune_rounded, size: 18),
+    onPressed: onSettings,
   );
 }
 
@@ -88,6 +55,11 @@ class _SidebarState extends State<DeviceSidebar> {
         : w < 890
         ? 180.0
         : 216.0;
+    final id = d.identity?['device_id'];
+    final peers = widget.devices.where((e) => e['device_id'] != id);
+    final local = widget.devices.where((e) => e['device_id'] == id).firstOrNull;
+    final localName = local?['display_name'] as String? ?? d.config.name;
+    final localOs = local?['platform'] as String? ?? Platform.operatingSystem;
     Widget item(
       Key key,
       String text,
@@ -104,9 +76,7 @@ class _SidebarState extends State<DeviceSidebar> {
             color: selected ? panel : Colors.transparent,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(9),
-              side: selected
-                  ? const BorderSide(color: line)
-                  : BorderSide.none,
+              side: selected ? const BorderSide(color: line) : BorderSide.none,
             ),
             child: InkWell(
               key: key,
@@ -185,16 +155,8 @@ class _SidebarState extends State<DeviceSidebar> {
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                if (expanded && !d.signedIn)
-                  item(
-                    const Key('sidebar-local-device'),
-                    d.config.name.isEmpty ? '这台电脑' : d.config.name,
-                    const Icon(Icons.computer_rounded, size: 19),
-                    widget.onLocal,
-                    selected: widget.overview,
-                  ),
                 if (expanded)
-                  for (final device in widget.devices)
+                  for (final device in peers)
                     item(
                       ValueKey("sidebar-device-${device['device_id']}"),
                       device['display_name'] ?? '设备',
@@ -252,6 +214,55 @@ class _SidebarState extends State<DeviceSidebar> {
             selected: widget.assisting,
           ),
           const Divider(height: 20),
+          Tooltip(
+            message:
+                '本机信息 · ${localName.isEmpty ? osName(localOs) : localName}',
+            child: InkWell(
+              key: const Key('sidebar-local-device'),
+              onTap: widget.onLocal,
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: rail ? 0 : 7,
+                  vertical: 5,
+                ),
+                child: Row(
+                  mainAxisAlignment: rail
+                      ? MainAxisAlignment.center
+                      : MainAxisAlignment.start,
+                  children: [
+                    Icon(platformIcon(localOs), size: 18, color: muted),
+                    if (!rail) ...[
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              localName.isEmpty ? '这台电脑' : localName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              '本机 · ${osName(localOs)}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: muted,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
           if (rail)
             IconButton(
               key: const Key('host-mode-toggle'),
@@ -293,8 +304,14 @@ class _SidebarState extends State<DeviceSidebar> {
               side: const BorderSide(color: line),
             ),
             child: item(
-              Key(d.signedIn ? 'account-menu' : 'account-login'),
-              d.signedIn ? d.config.email.split('@').first : '登录账号',
+              Key(
+                d.recoveringAccount
+                    ? 'account-recovery'
+                    : d.signedIn
+                    ? 'account-menu'
+                    : 'account-login',
+              ),
+              d.signedIn ? d.config.email.split('@').first : d.accountStatus,
               const Icon(
                 Icons.account_circle_outlined,
                 size: 21,

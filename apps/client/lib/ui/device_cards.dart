@@ -1,23 +1,23 @@
 part of 'devices.dart';
 
-class _LocalCard extends StatefulWidget {
-  const _LocalCard(this.d, this.device, {required this.onDetails});
+class _LocalDetails extends StatefulWidget {
+  const _LocalDetails(this.d);
   final DeskController d;
-  final Obj device;
-  final VoidCallback onDetails;
   @override
-  State<_LocalCard> createState() => _LocalCardState();
+  State<_LocalDetails> createState() => _LocalDetailsState();
 }
 
-class _LocalCardState extends State<_LocalCard> {
+class _LocalDetailsState extends State<_LocalDetails> {
   bool copying = false;
   Future<void> copy() async {
     setState(() => copying = true);
     try {
       await AssistanceState.of(widget.d).copy();
-      if (mounted) message(context, '8 位协助码已复制');
+      if (mounted) message(context, '8 位协助码已复制', kind: NoticeKind.success);
     } catch (e) {
-      if (mounted) message(context, connectionMessage(e));
+      if (mounted) {
+        message(context, connectionMessage(e), kind: NoticeKind.error);
+      }
     } finally {
       if (mounted) setState(() => copying = false);
     }
@@ -26,58 +26,14 @@ class _LocalCardState extends State<_LocalCard> {
   @override
   Widget build(BuildContext context) {
     final d = widget.d;
-    final os = widget.device['platform'] as String?;
-    return Surface(
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+    return ListenableBuilder(
+      listenable: d,
+      builder: (context, _) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: [
-              Container(
-                width: 44,
-                height: 44,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: selectedSurface,
-                  borderRadius: BorderRadius.circular(11),
-                ),
-                child: Icon(platformIcon(os), size: 24, color: primary),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '本机 · ${osName(os)}',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: muted,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      widget.device['display_name'] as String? ?? '这台设备',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 19,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -.4,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (d.authenticated) DeviceStatusPill(online: d.signalingOnline),
-              IconButton(
-                tooltip: '本机详情',
-                onPressed: widget.onDetails,
-                icon: const Icon(Icons.chevron_right_rounded, size: 17),
-              ),
-            ],
-          ),
-          if (!d.signedIn)
+          IdentityCard(d, detail: true),
+          if (!d.signedIn && !d.recoveringAccount)
             Padding(
               padding: const EdgeInsets.only(top: 10),
               child: Wrap(
@@ -117,59 +73,17 @@ class _LocalCardState extends State<_LocalCard> {
                 ],
               ),
             ),
-          const SizedBox(height: 14),
-          const Divider(height: 1, color: line),
-          const SizedBox(height: 8),
-          LayoutBuilder(
-            builder: (ctx, b) {
-              final access = Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Transform.scale(
-                    scale: .79,
-                    alignment: Alignment.centerLeft,
-                    child: Switch(
-                      key: const Key('home-incoming'),
-                      value: d.allowIncoming,
-                      onChanged: !d.authenticated || d.changingIncoming
-                          ? null
-                          : (v) => action(context, () async {
-                              await selectRole(context, d, v);
-                            }),
-                    ),
-                  ),
-                  const Text(
-                    '允许本机被访问',
-                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-                  ),
-                ],
-              );
-              final share = TextButton.icon(
-                key: const Key('home-copy-code'),
-                onPressed: !d.allowIncoming || !d.signalingOnline || copying
-                    ? null
-                    : copy,
-                icon: const Icon(Icons.content_copy_rounded, size: 14),
-                label: const Text('复制协助码'),
-              );
-              if (b.maxWidth < 330) {
-                return Wrap(
-                  spacing: 12,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [access, share],
-                );
-              }
-              return Row(
-                children: [
-                  Expanded(child: access),
-                  share,
-                ],
-              );
-            },
+          const SizedBox(height: 12),
+          TextButton.icon(
+            key: const Key('home-copy-code'),
+            onPressed: !d.allowIncoming || !d.signalingOnline || copying
+                ? null
+                : copy,
+            icon: const Icon(Icons.content_copy_rounded, size: 16),
+            label: const Text('复制协助码'),
           ),
         ],
       ),
-      padding: const EdgeInsets.fromLTRB(18, 14, 14, 8),
     );
   }
 }
@@ -273,7 +187,10 @@ class _RemoteCardState extends State<_RemoteCard> {
                                 : '${osName(os)} · ${wakeLabel(wake)}',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: muted, fontSize: 11.5),
+                            style: const TextStyle(
+                              color: muted,
+                              fontSize: 11.5,
+                            ),
                           ),
                         ],
                       ),

@@ -3,10 +3,12 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 
 import '../rpc/node_rpc_client.dart';
 import '../state/desk_controller.dart';
 import 'design.dart';
+import 'windows_gamepad_driver_tile.dart';
 
 class MicControls extends StatelessWidget {
   const MicControls(this.d, {super.key});
@@ -36,8 +38,9 @@ class _DeviceControlsState extends State<_DeviceControls> {
   String get scope => widget.mic ? 'audio' : 'input';
   String? session, error;
   Obj status = {};
+  Obj? lastPush;
   Timer? timer;
-  bool busy = false, reading = false;
+  bool busy = false, reading = false, missingDriver = false;
   int revision = 0;
   bool get enabled => status['enabled'] == true;
   bool get allowed =>
@@ -78,10 +81,23 @@ class _DeviceControlsState extends State<_DeviceControls> {
         revision++;
         session = next;
         status = {};
+        lastPush = null;
+        missingDriver = false;
         error = null;
         reading = busy = false;
       });
       unawaited(refresh());
+    }
+    final event = d.gamepadStatus;
+    if (!widget.mic &&
+        next != null &&
+        event['sid'] == next &&
+        !identical(event, lastPush)) {
+      setState(() {
+        lastPush = event;
+        revision++;
+        status = event;
+      });
     }
   }
 
@@ -113,6 +129,13 @@ class _DeviceControlsState extends State<_DeviceControls> {
   Future<Obj?> selectDevices(String sid) async {
     final inventory = await d.active('$prefix.devices');
     if (!current(sid)) return null;
+    if (!widget.mic &&
+        d.isSessionHost &&
+        defaultTargetPlatform == TargetPlatform.windows) {
+      missingDriver =
+          inventory['available'] == false &&
+          inventory['requires_driver'] == true;
+    }
     if (inventory['available'] != true) {
       setState(
         () => error = widget.mic
@@ -120,7 +143,11 @@ class _DeviceControlsState extends State<_DeviceControls> {
                   ? '未找到可用音频输出，请连接输出设备后重试。'
                   : '未找到麦克风，请检查设备与麦克风权限。')
             : (d.isSessionHost
-                  ? '当前主机缺少虚拟手柄支持。Windows 需要 ViGEmBus，Linux 需要可写的 uinput。'
+                  ? (Platform.isMacOS
+                        ? '这台 Mac 暂无可用虚拟手柄接收后端。'
+                        : Platform.isWindows
+                        ? '这台 Windows 主机需要可用的 ViGEmBus 虚拟手柄驱动。'
+                        : '这台主机需要可写的 uinput 设备。')
                   : '请先连接手柄，再重新选择。'),
       );
       return null;
@@ -135,12 +162,20 @@ class _DeviceControlsState extends State<_DeviceControls> {
     var gain = (status['gain_db'] as num? ?? 0).toDouble().clamp(-18.0, 18.0);
     var noise = status['noise_gate'] == true;
     final host = d.isSessionHost;
+    final reported = _gamepads(status);
     final entries = (!widget.mic && host)
         ? List.generate(
             4,
-            (i) => <String, dynamic>{'slot': i, 'name': '手柄 ${i + 1}'},
+            (i) =>
+                reported.where((pad) => pad['slot'] == i).firstOrNull ??
+                <String, dynamic>{'slot': i, 'name': '允许接入槽位 ${i + 1}'},
           )
         : devices;
+    if (!widget.mic && !host) {
+      slots.retainWhere(
+        (slot) => entries.any((e) => e['slot'] == slot && e['usable'] != false),
+      );
+    }
     if (!mounted) return null;
     return showDialog<Obj>(
       context: context,
@@ -164,15 +199,26 @@ class _DeviceControlsState extends State<_DeviceControls> {
                           ? device == item['id']
                           : slots.contains(item['slot']),
                       title: Text(item['name'] as String),
-                      onChanged: (on) => update(() {
-                        if (widget.mic) {
-                          device = on == true ? item['id'] as String : null;
-                        } else if (on == true) {
-                          slots.add(item['slot'] as int);
-                        } else {
-                          slots.remove(item['slot']);
-                        }
-                      }),
+                      subtitle: !widget.mic && item['id'] != null
+                          ? Text(
+                              item['usable'] == false
+                                  ? '${_typeLabel(item['family'])} · 暂不支持转发'
+                                  : _typeLabel(item['family']),
+                            )
+                          : null,
+                      onChanged: !widget.mic && item['usable'] == false
+                          ? null
+                          : (on) => update(() {
+                              if (widget.mic) {
+                                device = on == true
+                                    ? item['id'] as String
+                                    : null;
+                              } else if (on == true) {
+                                slots.add(item['slot'] as int);
+                              } else {
+                                slots.remove(item['slot']);
+                              }
+                            }),
                     ),
                   if (widget.mic && !host) ...[
                     Text('麦克风增益　${gain.round()} dB'),
@@ -257,6 +303,24 @@ class _DeviceControlsState extends State<_DeviceControls> {
         final result = await selectDevices(sid!);
         if (!current(sid) || result == null) return;
         options = result;
+        // A controller can be replaced in the same slot while the chooser is open.
+        if (!widget.mic && !d.isSessionHost && options['bindings'] is Map) {
+          final bindings = options['bindings'] as Map;
+          final fresh = await d.active('gamepad.devices');
+          if (!current(sid)) return;
+          final found = _gamepads(fresh);
+          if (!bindings.entries.every(
+            (pair) => found.any(
+              (pad) =>
+                  '${pad['slot']}' == pair.key &&
+                  pad['id'] == pair.value &&
+                  pad['usable'] != false,
+            ),
+          )) {
+            setState(() => error = '手柄列表已变化，请重新选择。');
+            return;
+          }
+        }
       }
       if (!current(sid)) return;
       final result = choose
@@ -280,14 +344,13 @@ class _DeviceControlsState extends State<_DeviceControls> {
   @override
   Widget build(BuildContext context) {
     final active = status['active'] == true;
+    final displayedSid = session;
     final description = session == null
         ? (d.ready ? '对方版本不支持此功能' : '建立连接后可启用')
         : !allowed
         ? (widget.mic ? '本次连接未授权声音' : '本次连接未授权输入')
         : active
-        ? (widget.mic
-              ? status['device'] as String? ?? '已连接'
-              : '已连接 ${(status['connected'] as List? ?? []).where((v) => v == true).length} 个手柄')
+        ? (widget.mic ? status['device'] as String? ?? '已连接' : '手柄通道已连接')
         : enabled
         ? '等待对方允许'
         : status['peer_enabled'] == true
@@ -327,6 +390,29 @@ class _DeviceControlsState extends State<_DeviceControls> {
                 ),
               ],
             ),
+            if (!widget.mic && allowed && status.isNotEmpty)
+              ..._gamepadDetails(status, d.isSessionHost),
+            if (!widget.mic &&
+                allowed &&
+                d.isSessionHost &&
+                defaultTargetPlatform == TargetPlatform.windows &&
+                (status['sink_available'] == false ||
+                    status['sink_available'] != true && missingDriver))
+              WindowsGamepadDriverTile(
+                key: ValueKey(displayedSid),
+                canInstall: () =>
+                    current(displayedSid) && d.isSessionHost && allowed,
+                onReady: () async {
+                  final id = displayedSid;
+                  if (!current(id) || !d.isSessionHost || !allowed) return;
+                  try {
+                    await refreshReceiverGamepads(d, id);
+                    if (current(id)) await refresh();
+                  } catch (e) {
+                    if (current(id)) setState(() => error = userActionError(e));
+                  }
+                },
+              ),
             if (widget.mic && active)
               LinearProgressIndicator(
                 semanticsLabel: '麦克风电平',
@@ -349,4 +435,66 @@ class _DeviceControlsState extends State<_DeviceControls> {
       ),
     );
   }
+}
+
+String _typeLabel(Object? family) => switch (family) {
+  'xbox' => 'Xbox',
+  'playstation' => 'PlayStation',
+  'switch' => 'Nintendo Switch',
+  'generic' => '通用手柄',
+  _ => '类型未报告',
+};
+List<Obj> _gamepads(Obj s) => (s['devices'] as List? ?? const [])
+    .whereType<Obj>()
+    .where(
+      (v) =>
+          v['slot'] is int && (v['slot'] as int) >= 0 && (v['slot'] as int) < 4,
+    )
+    .toList();
+
+List<Widget> _gamepadDetails(Obj s, bool host) {
+  final devices = _gamepads(s), mapped = s['mapped'] as List?;
+  final sink = s['sink_available'];
+  final heading = host ? '对方手柄 → 本机' : '本机手柄 → 被控端';
+  final slots = {for (final pad in devices) pad['slot'] as int: pad};
+  return [
+    Text(heading, style: const TextStyle(fontWeight: FontWeight.w600)),
+    Text(
+      [
+        if (s.containsKey('auto_attach'))
+          s['auto_attach'] == true ? '自动映射' : '手动映射',
+        if (s['devices'] is List) '已发现 ${devices.length} 个',
+        mapped == null
+            ? '挂载状态未报告'
+            : '已挂载 ${mapped.where((v) => v == true).length} 个',
+      ].join(' · '),
+      style: const TextStyle(fontSize: 12, color: muted),
+    ),
+    if (sink == false)
+      Text(
+        s['unavailable_reason'] == 'macos_virtual_hid_unavailable'
+            ? '被控 Mac 无可用虚拟手柄接收后端'
+            : '被控端虚拟手柄驱动不可用',
+        style: const TextStyle(fontSize: 12, color: danger),
+      ),
+    for (int i = 0; i < 4; i++)
+      if (slots[i] != null ||
+          (mapped != null && i < mapped.length && mapped[i] == true))
+        ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.sports_esports_outlined),
+          title: Text(slots[i]?['name'] as String? ?? '设备名称未报告'),
+          subtitle: Text('${_typeLabel(slots[i]?['family'])} · 槽位 ${i + 1}'),
+          trailing: Text(
+            slots[i]?['usable'] == false
+                ? '暂不支持转发'
+                : mapped == null || i >= mapped.length || mapped[i] is! bool
+                ? '状态未知'
+                : mapped[i] == true
+                ? '已挂载'
+                : '未挂载',
+          ),
+        ),
+  ];
 }

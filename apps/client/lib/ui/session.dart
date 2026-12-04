@@ -8,7 +8,7 @@ import 'session_metrics.dart';
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show FontFeature, ImageFilter;
+import 'dart:ui' show FontFeature, ImageFilter, ViewFocusEvent, ViewFocusState;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
@@ -43,7 +43,13 @@ Offset? displayPoint(
 }
 
 class SessionPage extends StatefulWidget {
-  const SessionPage(this.d, {super.key, this.onWorkspace});
+  const SessionPage(
+    this.d, {
+    super.key,
+    this.onWorkspace,
+    this.detached = false,
+  });
+  final bool detached;
   final VoidCallback? onWorkspace;
   final DeskController d;
   @override
@@ -106,7 +112,7 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
       d.openFilesOnConnect = false;
     }
     scheduleHide();
-    _windowDrag(false);
+    if (!widget.detached) _windowDrag(false);
     focus.addListener(_focusChanged);
     clipboard = SessionClipboard(d);
     d.addListener(_permissionsChanged);
@@ -132,6 +138,16 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeViewFocus(ViewFocusEvent event) {
+    if (widget.detached &&
+        event.viewId == View.of(context).viewId &&
+        event.state == ViewFocusState.unfocused) {
+      release();
+      focus.unfocus();
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) release();
   }
@@ -139,7 +155,7 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     d.removeListener(_permissionsChanged);
-    _windowDrag(true);
+    if (!widget.detached) _windowDrag(true);
     release(update: false);
     motion?.cancel();
     hudTimer?.cancel();
@@ -193,7 +209,7 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
       unawaited(
         output.start(muted: viewerMuted).catchError((Object _) {
           if (mounted && identical(windowsAudio, output)) {
-            d.alert('无法播放远端声音，请检查本机音频输出设备。');
+            d.alert('无法播放远端声音，请检查本机音频输出设备。', kind: NoticeKind.error);
           }
         }),
       );
@@ -227,7 +243,7 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
   void sendInput(String method, Map<String, dynamic> p) {
     unawaited(
       d.active(method, p).catchError((Object e) {
-        if (d.ready) d.alert(userActionError(e));
+        if (d.ready) d.alert(userActionError(e), kind: NoticeKind.error);
         return <String, dynamic>{};
       }),
     );
@@ -308,6 +324,29 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
     return w is num && h is num && w > 0 && h > 0
         ? Size(w.toDouble(), h.toDouble())
         : Size.zero;
+  }
+
+  String _renderInfo() {
+    if (!mounted) return '画面已关闭';
+    final texture = usingTexture;
+    final preview = d.preview.value;
+    if (!texture && (preview == null || preview.sid != d.sid)) return '正在等待首帧';
+    final width = texture ? nativeStats['width'] : preview!.width;
+    final height = texture ? nativeStats['height'] : preview!.height;
+    final path = texture ? '原生纹理' : 'JPEG 兼容预览';
+    if (width is! int || height is! int || width <= 0 || height <= 0) {
+      return path;
+    }
+    final raster = '$path · $width × $height';
+    final box = canvasKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize || box.size.isEmpty) return raster;
+    final painted = applyBoxFit(
+      BoxFit.contain,
+      Size(width.toDouble(), height.toDouble()),
+      box.size,
+    ).destination;
+    final scale = painted.width * View.of(context).devicePixelRatio / width;
+    return '$raster · 显示比例 ${(scale * 100).round()}%';
   }
 
   Offset? videoPoint(Offset point, {bool clamp = false}) {
@@ -463,7 +502,10 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                         child: SizedBox(
                           width: videoSize.isEmpty ? 16 : videoSize.width,
                           height: videoSize.isEmpty ? 9 : videoSize.height,
-                          child: Texture(textureId: media.textureId),
+                          child: Texture(
+                            textureId: media.textureId,
+                            filterQuality: FilterQuality.medium,
+                          ),
                         ),
                       ),
                     if (!usingTexture)
@@ -486,7 +528,7 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                                 ),
                               )
                             : PresentedFrame(
-                                key: ValueKey(p.id),
+                                key: ValueKey(p.sid),
                                 preview: p,
                                 report: () {
                                   if (d.sid == p.sid && d.ready) {
@@ -541,281 +583,299 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                       boxShadow: floatShadow,
                     ),
                     child: ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: .88),
-                          border: Border.all(color: hairline),
-                          borderRadius: BorderRadius.circular(16),
-                        ),
-                        child: Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: hudOpen ? 12 : 9,
-                            vertical: 3,
+                      borderRadius: BorderRadius.circular(16),
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: .88),
+                            border: Border.all(color: hairline),
+                            borderRadius: BorderRadius.circular(16),
                           ),
-                          child: Wrap(
-                            spacing: 2,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            alignment: WrapAlignment.center,
-                            children: [
-                              TextButton.icon(
-                                key: const Key('hud-toggle'),
-                                onPressed: () {
-                                  setState(() => hudOpen = !hudOpen);
-                                  if (hudOpen) scheduleHide();
-                                },
-                                icon: Icon(
-                                  Icons.circle,
-                                  size: 8,
-                                  color: metrics.route == 'Relay'
-                                      ? const Color(0xfff79009)
-                                      : onlineDot,
-                                ),
-                                label: Text(
-                                  hudOpen
-                                      ? metrics.route
-                                      : '${metrics.route}  ·  ${metrics.network}  ·  ${metrics.fps}',
-                                ),
-                              ),
-                              if (hudOpen) ...[
-                                if (widget.onWorkspace != null && d.sid != null)
-                                  IconButton(
-                                    tooltip: '返回设备工作台',
-                                    key: const Key('session-workspace'),
-                                    icon: const Icon(Icons.dashboard_outlined),
-                                    onPressed: () {
-                                      release();
-                                      widget.onWorkspace!();
-                                    },
+                          child: Padding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: hudOpen ? 12 : 9,
+                              vertical: 3,
+                            ),
+                            child: Wrap(
+                              spacing: 2,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                TextButton.icon(
+                                  key: const Key('hud-toggle'),
+                                  onPressed: () {
+                                    setState(() => hudOpen = !hudOpen);
+                                    if (hudOpen) scheduleHide();
+                                  },
+                                  icon: Icon(
+                                    Icons.circle,
+                                    size: 8,
+                                    color: metrics.route == 'Relay'
+                                        ? const Color(0xfff79009)
+                                        : onlineDot,
                                   ),
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                  ),
-                                  child: Wrap(
-                                    key: const Key('hud-metrics'),
-                                    alignment: WrapAlignment.center,
-                                    spacing: 10,
-                                    children: [
-                                      for (final (label, value) in [
-                                        ('编码', metrics.encode),
-                                        ('网络', metrics.network),
-                                        ('解码', metrics.decode),
-                                        ('帧率', metrics.fps),
-                                        ('分辨率', metrics.resolution),
-                                      ])
-                                        Text.rich(
-                                          TextSpan(
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              color: ink,
-                                              fontFeatures: [
-                                                FontFeature.tabularFigures(),
-                                              ],
-                                            ),
-                                            children: [
-                                              TextSpan(
-                                                text: '$label ',
-                                                style: const TextStyle(
-                                                  color: faint,
-                                                ),
-                                              ),
-                                              TextSpan(text: value),
-                                            ],
-                                          ),
-                                        ),
-                                    ],
+                                  label: Text(
+                                    hudOpen
+                                        ? metrics.route
+                                        : '${metrics.route}  ·  ${metrics.network}  ·  ${metrics.fps}',
                                   ),
                                 ),
-                                if (d.config.bidirectional)
-                                  IconButton(
-                                    key: const Key('session-incoming-switch'),
-                                    tooltip: d.allowIncoming
-                                        ? '关闭本机被控'
-                                        : '允许本机被控',
-                                    isSelected: d.allowIncoming,
-                                    icon: const Icon(
-                                      Icons.phonelink_lock_outlined,
-                                    ),
-                                    onPressed: d.changingIncoming
-                                        ? null
-                                        : () => action(context, () async {
-                                            await selectRole(
-                                              context,
-                                              d,
-                                              !d.allowIncoming,
-                                            );
-                                          }),
-                                  ),
-                                if (!d.isSessionHost &&
-                                    d.ready &&
-                                    d.scopes.contains('audio'))
-                                  IconButton(
-                                    tooltip: viewerMuted
-                                        ? '恢复主控端播放'
-                                        : '静音主控端播放',
-                                    isSelected: viewerMuted,
-                                    onPressed: () =>
-                                        action(context, toggleViewerAudio),
-                                    icon: Icon(
-                                      viewerMuted
-                                          ? Icons.volume_off
-                                          : Icons.volume_up,
-                                    ),
-                                  ),
-
                                 if (d.ready &&
                                     !d.isSessionHost &&
-                                    d.scopes.contains('view') &&
-                                    (d.remoteProfiles ||
-                                        d.remoteVirtualDisplay))
-                                  IconButton(
+                                    d.scopes.contains('view'))
+                                  TextButton.icon(
                                     key: const Key('session-display'),
-                                    tooltip: '画质预设',
-                                    icon: const Icon(Icons.hd_outlined),
-                                    onPressed: () {
-                                      release();
-                                      showViewerDisplays(context, d);
-                                    },
-                                  ),
-                                if (canInput)
-                                  IconButton(
-                                    tooltip: relative ? '切换绝对定位' : '切换相对鼠标',
-                                    isSelected: relative,
-                                    icon: const Icon(Icons.mouse_outlined),
-                                    onPressed: () {
-                                      release();
-                                      setState(() => relative = !relative);
-                                    },
-                                  ),
-                                if (d.sessionExtensions.contains('avinput'))
-                                  IconButton(
-                                    tooltip: '麦克风',
-                                    icon: Icon(
-                                      d.micStatus['enabled'] == true
-                                          ? Icons.mic
-                                          : Icons.mic_none,
-                                    ),
-                                    onPressed: () => showSessionTool(
-                                      context,
-                                      d,
-                                      '麦克风',
-                                      (_) => SingleChildScrollView(
-                                        padding: const EdgeInsets.all(20),
-                                        child: MicControls(d),
-                                      ),
-                                    ),
-                                  ),
-                                if (d.ready)
-                                  PopupMenuButton<String>(
-                                    tooltip: '终端与融合桌面',
                                     icon: const Icon(
-                                      Icons.space_dashboard_outlined,
+                                      Icons.tune_rounded,
+                                      size: 15,
                                     ),
-                                    onSelected: (tool) {
+                                    label: const Text('画质'),
+                                    onPressed: () {
                                       release();
-                                      unawaited(
-                                        openDesktopTool(context, d, tool),
+                                      showViewerDisplays(
+                                        context,
+                                        d,
+                                        renderInfo: _renderInfo,
                                       );
                                     },
-                                    itemBuilder: (_) => [
-                                      for (final tool in [
-                                        'terminal',
-                                        'seamless',
-                                      ])
-                                        PopupMenuItem(
-                                          value: tool,
-                                          child: Row(
-                                            children: [
-                                              if (tool == 'terminal')
-                                                const StudioGraphic(
-                                                  'terminal',
-                                                  size: 19,
-                                                  fallback: Icons.terminal,
-                                                )
-                                              else
-                                                const Icon(
-                                                  Icons.filter_none,
-                                                  size: 17,
-                                                ),
-                                              const SizedBox(width: 8),
-                                              Text(nameFor(tool)),
-                                              if (!d.scopes.contains(tool))
-                                                const Padding(
-                                                  padding: EdgeInsets.only(
-                                                    left: 8,
-                                                  ),
-                                                  child: Icon(
-                                                    Icons.lock_outline,
-                                                    size: 14,
-                                                  ),
-                                                ),
-                                            ],
-                                          ),
-                                        ),
-                                    ],
                                   ),
-                                if (d.sessionExtensions.contains('ports') ||
-                                    d.sessionExtensions.contains('usb'))
-                                  PopupMenuButton<String>(
-                                    tooltip: '端口与外设',
-                                    icon: const Icon(Icons.usb),
-                                    onSelected: (value) => showSessionTool(
-                                      context,
-                                      d,
-                                      value,
-                                      (_) => value == '端口映射'
-                                          ? PortsPage(d)
-                                          : PeripheralsPage(d),
+                                if (hudOpen) ...[
+                                  if (widget.onWorkspace != null &&
+                                      d.sid != null)
+                                    IconButton(
+                                      tooltip: '返回设备工作台',
+                                      key: const Key('session-workspace'),
+                                      icon: const Icon(
+                                        Icons.dashboard_outlined,
+                                      ),
+                                      onPressed: () {
+                                        release();
+                                        widget.onWorkspace!();
+                                      },
                                     ),
-                                    itemBuilder: (_) => [
-                                      if (d.sessionExtensions.contains('ports'))
-                                        const PopupMenuItem(
-                                          value: '端口映射',
-                                          child: Text('端口映射'),
-                                        ),
-                                      if (d.sessionExtensions.contains('usb'))
-                                        const PopupMenuItem(
-                                          value: '外设管理',
-                                          child: Text('外设管理'),
-                                        ),
-                                    ],
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                    ),
+                                    child: Wrap(
+                                      key: const Key('hud-metrics'),
+                                      alignment: WrapAlignment.center,
+                                      spacing: 10,
+                                      children: [
+                                        for (final (label, value) in [
+                                          if (metrics.capture != '—')
+                                            ('采集交付', metrics.capture),
+                                          ('编码', metrics.encode),
+                                          ('网络', metrics.network),
+                                          ('解码', metrics.decode),
+                                          ('帧率', metrics.fps),
+                                          ('分辨率', metrics.resolution),
+                                        ])
+                                          Text.rich(
+                                            TextSpan(
+                                              style: const TextStyle(
+                                                fontSize: 12,
+                                                color: ink,
+                                                fontFeatures: [
+                                                  FontFeature.tabularFigures(),
+                                                ],
+                                              ),
+                                              children: [
+                                                TextSpan(
+                                                  text: '$label ',
+                                                  style: const TextStyle(
+                                                    color: faint,
+                                                  ),
+                                                ),
+                                                TextSpan(text: value),
+                                              ],
+                                            ),
+                                          ),
+                                      ],
+                                    ),
                                   ),
-                                IconButton(
-                                  tooltip: '剪贴板',
-                                  icon: const Icon(
-                                    Icons.content_paste_outlined,
+                                  if (d.config.bidirectional)
+                                    IconButton(
+                                      key: const Key('session-incoming-switch'),
+                                      tooltip: d.allowIncoming
+                                          ? '关闭本机被控'
+                                          : '允许本机被控',
+                                      isSelected: d.allowIncoming,
+                                      icon: const Icon(
+                                        Icons.phonelink_lock_outlined,
+                                      ),
+                                      onPressed: d.changingIncoming
+                                          ? null
+                                          : () => action(context, () async {
+                                              await selectRole(
+                                                context,
+                                                d,
+                                                !d.allowIncoming,
+                                              );
+                                            }),
+                                    ),
+                                  if (!d.isSessionHost &&
+                                      d.ready &&
+                                      d.scopes.contains('audio'))
+                                    IconButton(
+                                      tooltip: viewerMuted
+                                          ? '恢复主控端播放'
+                                          : '静音主控端播放',
+                                      isSelected: viewerMuted,
+                                      onPressed: () =>
+                                          action(context, toggleViewerAudio),
+                                      icon: Icon(
+                                        viewerMuted
+                                            ? Icons.volume_off
+                                            : Icons.volume_up,
+                                      ),
+                                    ),
+
+                                  if (canInput)
+                                    IconButton(
+                                      tooltip: relative ? '切换绝对定位' : '切换相对鼠标',
+                                      isSelected: relative,
+                                      icon: const Icon(Icons.mouse_outlined),
+                                      onPressed: () {
+                                        release();
+                                        setState(() => relative = !relative);
+                                      },
+                                    ),
+                                  if (d.sessionExtensions.contains('avinput'))
+                                    IconButton(
+                                      tooltip: '麦克风',
+                                      icon: Icon(
+                                        d.micStatus['enabled'] == true
+                                            ? Icons.mic
+                                            : Icons.mic_none,
+                                      ),
+                                      onPressed: () => showSessionTool(
+                                        context,
+                                        d,
+                                        '麦克风',
+                                        (_) => SingleChildScrollView(
+                                          padding: const EdgeInsets.all(20),
+                                          child: MicControls(d),
+                                        ),
+                                      ),
+                                    ),
+                                  if (d.ready)
+                                    PopupMenuButton<String>(
+                                      tooltip: '终端与融合桌面',
+                                      icon: const Icon(
+                                        Icons.space_dashboard_outlined,
+                                      ),
+                                      onSelected: (tool) {
+                                        release();
+                                        unawaited(
+                                          openDesktopTool(context, d, tool),
+                                        );
+                                      },
+                                      itemBuilder: (_) => [
+                                        for (final tool in [
+                                          'terminal',
+                                          'seamless',
+                                        ])
+                                          PopupMenuItem(
+                                            value: tool,
+                                            child: Row(
+                                              children: [
+                                                if (tool == 'terminal')
+                                                  const StudioGraphic(
+                                                    'terminal',
+                                                    size: 19,
+                                                    fallback: Icons.terminal,
+                                                  )
+                                                else
+                                                  const Icon(
+                                                    Icons.filter_none,
+                                                    size: 17,
+                                                  ),
+                                                const SizedBox(width: 8),
+                                                Text(nameFor(tool)),
+                                                if (!d.scopes.contains(tool))
+                                                  const Padding(
+                                                    padding: EdgeInsets.only(
+                                                      left: 8,
+                                                    ),
+                                                    child: Icon(
+                                                      Icons.lock_outline,
+                                                      size: 14,
+                                                    ),
+                                                  ),
+                                              ],
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  if (d.sessionExtensions.contains('ports') ||
+                                      d.sessionExtensions.contains('usb'))
+                                    PopupMenuButton<String>(
+                                      tooltip: '端口与外设',
+                                      icon: const Icon(Icons.usb),
+                                      onSelected: (value) => showSessionTool(
+                                        context,
+                                        d,
+                                        value,
+                                        (_) => value == '端口映射'
+                                            ? PortsPage(d)
+                                            : PeripheralsPage(d),
+                                      ),
+                                      itemBuilder: (_) => [
+                                        if (d.sessionExtensions.contains(
+                                          'ports',
+                                        ))
+                                          const PopupMenuItem(
+                                            value: '端口映射',
+                                            child: Text('端口映射'),
+                                          ),
+                                        if (d.sessionExtensions.contains('usb'))
+                                          const PopupMenuItem(
+                                            value: '外设管理',
+                                            child: Text('外设管理'),
+                                          ),
+                                      ],
+                                    ),
+                                  IconButton(
+                                    tooltip: '剪贴板',
+                                    icon: const Icon(
+                                      Icons.content_paste_outlined,
+                                    ),
+                                    onPressed: d.ready
+                                        ? () => open('剪贴板')
+                                        : null,
                                   ),
-                                  onPressed: d.ready ? () => open('剪贴板') : null,
-                                ),
-                                IconButton(
-                                  tooltip: '文件',
-                                  icon: const Icon(Icons.folder_open_outlined),
-                                  onPressed: d.ready ? () => open('文件') : null,
-                                ),
-                                IconButton(
-                                  tooltip: '连接信息',
-                                  icon: const Icon(Icons.network_check),
-                                  onPressed: () => open('连接信息'),
-                                ),
-                                IconButton(
-                                  key: const Key('disconnect'),
-                                  tooltip: '断开远程连接',
-                                  color: danger,
-                                  icon: const Icon(Icons.call_end_rounded),
-                                  onPressed: d.sid == null
-                                      ? null
-                                      : () => action(context, d.disconnect),
-                                ),
+                                  IconButton(
+                                    tooltip: '文件',
+                                    icon: const Icon(
+                                      Icons.folder_open_outlined,
+                                    ),
+                                    onPressed: d.ready
+                                        ? () => open('文件')
+                                        : null,
+                                  ),
+                                  IconButton(
+                                    tooltip: '连接信息',
+                                    icon: const Icon(Icons.network_check),
+                                    onPressed: () => open('连接信息'),
+                                  ),
+                                  IconButton(
+                                    key: const Key('disconnect'),
+                                    tooltip: '断开远程连接',
+                                    color: danger,
+                                    icon: const Icon(Icons.call_end_rounded),
+                                    onPressed: d.sid == null
+                                        ? null
+                                        : () => action(context, d.disconnect),
+                                  ),
+                                ],
                               ],
-                            ],
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
                   ),
                 ),
               ),
@@ -1059,16 +1119,23 @@ class PresentedFrame extends StatefulWidget {
 class _PresentedState extends State<PresentedFrame> {
   bool reported = false;
   @override
+  void didUpdateWidget(PresentedFrame oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.preview.id != widget.preview.id) reported = false;
+  }
+
+  @override
   Widget build(BuildContext context) => Image.memory(
     widget.preview.bytes,
     fit: BoxFit.contain,
     gaplessPlayback: true,
-    filterQuality: FilterQuality.low,
+    filterQuality: FilterQuality.medium,
     frameBuilder: (context, child, frame, sync) {
       if (frame != null && !reported) {
         reported = true;
+        final presented = widget.preview;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) widget.report();
+          if (mounted && identical(widget.preview, presented)) widget.report();
         });
       }
       return child;

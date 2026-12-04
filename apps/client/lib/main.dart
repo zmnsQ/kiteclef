@@ -1,18 +1,21 @@
 import 'dart:async';
-import 'dart:io' show exit;
-import 'dart:ui' show AppExitResponse;
+import 'dart:io' show Platform, exit;
+import 'dart:ui' show AppExitResponse, FlutterView;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'state/desk_controller.dart';
 import 'state/tray_bridge.dart';
 import 'state/update_checker.dart';
 import 'state/mac_update.dart';
+import 'state/windows_gamepad_driver.dart';
 import 'ui/update_dialog.dart';
 import 'rpc/input_diagnostic.dart';
 
 import 'ui/design.dart';
 import 'ui/devices.dart';
+import 'ui/device_session_tools.dart';
 import 'ui/device_sidebar.dart';
 import 'ui/session_tool.dart';
 import 'ui/login.dart';
@@ -27,7 +30,15 @@ import 'ui/permission_onboarding.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (await inputDiagnostic()) exit(0);
-  runApp(const DeskApp(permissionOnboarding: true));
+  runApp(
+    DeskApp(
+      permissionOnboarding: true,
+      separateWindow: Platform.isMacOS,
+      ensureWindowsGamepadDriver: Platform.isWindows
+          ? WindowsGamepadDriver.local.ensure
+          : null,
+    ),
+  );
 }
 
 class DeskApp extends StatefulWidget {
@@ -38,19 +49,22 @@ class DeskApp extends StatefulWidget {
     this.restoreOnStart,
     this.autoCheckUpdates,
     this.updateChecker,
+    this.separateWindow = false,
+    this.ensureWindowsGamepadDriver,
   });
   final DeskController? controller;
   final bool? restoreOnStart, autoCheckUpdates;
   final UpdateChecker? updateChecker;
+  final Future<String> Function()? ensureWindowsGamepadDriver;
 
   /// Offer the first-launch permission guide. Off by default so embedding
   /// and widget tests never see a system-dependent dialog.
-  final bool permissionOnboarding;
+  final bool permissionOnboarding, separateWindow;
   @override
   State<DeskApp> createState() => _DeskAppState();
 }
 
-class _DeskAppState extends State<DeskApp> {
+class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
   late final d = widget.controller ?? DeskController();
   final tray = TrayBridge();
   late final updater = widget.updateChecker ?? UpdateChecker();
@@ -100,14 +114,11 @@ class _DeskAppState extends State<DeskApp> {
     }
     if (release == null) {
       if (showCheckResult) {
-        messages.currentState?.showSnackBar(
-          SnackBar(
-            content: Text(
-              result.status == UpdateStatus.current
-                  ? '已是最新版本'
-                  : '暂时无法检查更新，请稍后再试。',
-            ),
-          ),
+        final current = result.status == UpdateStatus.current;
+        message(
+          ctx,
+          current ? '已是最新版本' : '暂时无法检查更新，请稍后再试。',
+          kind: current ? NoticeKind.success : NoticeKind.warning,
         );
       }
       return;
@@ -127,7 +138,12 @@ class _DeskAppState extends State<DeskApp> {
           currentVersion: updater.currentVersion,
           mac: release.supportsMacInstallation ? macUpdate : null,
           sessions: d,
-          hasSession: () => d.sid != null || d.invite != null || d.connecting,
+          hasSession: () => [d, ...d.toolSessions].any(
+            (session) =>
+                session.sid != null ||
+                session.invite != null ||
+                session.connecting,
+          ),
           openLink: (uri) => action(dialog, () => tray.openLink(uri)),
         ),
       );
@@ -147,8 +163,8 @@ class _DeskAppState extends State<DeskApp> {
   }
 
   final nav = GlobalKey<NavigatorState>();
-  final messages = GlobalKey<ScaffoldMessengerState>();
-  late final StreamSubscription<String> notes;
+  final viewerNav = GlobalKey<NavigatorState>();
+  late final StreamSubscription<DeskNotice> notes;
   late final AppLifecycleListener lifecycle;
   String? offered, selectedDeviceId;
   DialogRoute<void>? approvalRoute;
@@ -166,7 +182,70 @@ class _DeskAppState extends State<DeskApp> {
     if (mounted && d.signedIn) showPage(_WorkspacePage.devices);
   }
 
-  void showCanvas() => setState(() => backgroundSession = null);
+  static const windows = MethodChannel('dev.remotedesktop/session-window');
+  String? childSession, failedWindow;
+  int? childViewId;
+  bool _syncScheduled = false;
+
+  FlutterView? get childView => WidgetsBinding.instance.platformDispatcher.views
+      .where((v) => v.viewId == childViewId)
+      .firstOrNull;
+
+  @override
+  void didChangeMetrics() {
+    if (widget.separateWindow && childViewId != null && mounted) {
+      setState(() {});
+    }
+  }
+
+  void scheduleWindow() {
+    if (!widget.separateWindow || _syncScheduled) return;
+    _syncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncScheduled = false;
+      if (mounted) unawaited(syncWindow());
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> syncWindow({bool focus = false}) async {
+    final id = d.isSessionHost || d.sessionCapability != null ? null : d.sid;
+    final prior = childSession;
+    if (id == prior && !focus || id == failedWindow && id != null) return;
+    if (id != prior) {
+      final priorHasWindow = prior != null && failedWindow != prior;
+      setState(() {
+        childSession = id;
+        childViewId = null;
+        failedWindow = null;
+      });
+      if (priorHasWindow) {
+        await windows.invokeMethod<void>('close', {'sid': prior});
+        if (!mounted || childSession != id) return;
+      }
+    }
+    if (id == null) return;
+    try {
+      final view = await windows.invokeMethod<int>('open', {
+        'sid': id,
+        'title': '远程控制 · ${d.visitorName}',
+      });
+      if (view == null) throw StateError('缺少窗口 ID');
+      if (mounted && childSession == id && childViewId != view) {
+        setState(() => childViewId = view);
+      }
+    } catch (_) {
+      if (mounted && childSession == id) setState(() => failedWindow = id);
+    }
+  }
+
+  void showCanvas() {
+    if (widget.separateWindow && failedWindow == null && d.sid != null) {
+      unawaited(syncWindow(focus: true));
+    } else {
+      setState(() => backgroundSession = null);
+    }
+  }
 
   Future<void> accountMenu(BuildContext ctx) async {
     if (!d.signedIn) {
@@ -257,6 +336,22 @@ class _DeskAppState extends State<DeskApp> {
   @override
   void initState() {
     super.initState();
+    if (widget.restoreOnStart ?? (widget.controller == null)) {
+      d.prepareAccountRestore();
+    }
+    if (widget.separateWindow) {
+      WidgetsBinding.instance.addObserver(this);
+      windows.setMethodCallHandler((call) async {
+        if (call.method == 'closeRequested' &&
+            call.arguments == d.sid &&
+            d.sid != null &&
+            !d.isSessionHost) {
+          await d.disconnect();
+        }
+      });
+      d.addListener(scheduleWindow);
+      scheduleWindow();
+    }
     lifecycle = AppLifecycleListener(
       onResume: bootGuest,
       onExitRequested: () async {
@@ -265,9 +360,14 @@ class _DeskAppState extends State<DeskApp> {
         return AppExitResponse.exit;
       },
     );
-    notes = d.notices.stream.listen(
-      (s) => messages.currentState?.showSnackBar(SnackBar(content: Text(s))),
-    );
+    notes = d.notices.stream.listen((notice) {
+      final detached =
+          notice.sessionId != null && notice.sessionId == childSession;
+      final overlay =
+          (detached ? viewerNav.currentState?.overlay : null) ??
+          nav.currentState?.overlay;
+      if (overlay != null) showDeskNotice(overlay, notice);
+    });
     d.addListener(prompt);
     d.addListener(syncTray);
     unawaited(
@@ -292,6 +392,8 @@ class _DeskAppState extends State<DeskApp> {
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      final ensureDriver = widget.ensureWindowsGamepadDriver;
+      if (ensureDriver != null) unawaited(ensureDriver());
       bootGuest();
       if (widget.autoCheckUpdates ?? (widget.controller == null)) {
         unawaited(checkUpdates(silent: true));
@@ -338,7 +440,11 @@ class _DeskAppState extends State<DeskApp> {
   }
 
   void prompt() {
-    final invite = d.invite;
+    final pending = [d, ...d.toolSessions].where((node) => node.invite != null);
+    final participant =
+        pending.where((node) => node.invite?['sid'] == offered).firstOrNull ??
+        pending.firstOrNull;
+    final invite = participant?.invite;
     if (!d.authenticated || invite == null) {
       if (!d.authenticated) selectedDeviceId = null;
       offered = null;
@@ -355,7 +461,7 @@ class _DeskAppState extends State<DeskApp> {
     offered = invite['sid'];
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final context = nav.currentState?.overlay?.context;
-      if (context == null || !identical(d.invite, invite)) return;
+      if (context == null || !identical(participant?.invite, invite)) return;
       final device =
           d.devices
               .where((e) => e['device_id'] == invite['peer_id'])
@@ -369,7 +475,7 @@ class _DeskAppState extends State<DeskApp> {
       final route = DialogRoute<void>(
         context: context,
         barrierDismissible: false,
-        builder: (_) => PairDialog(d, device, invite: invite),
+        builder: (_) => PairDialog(participant!, device, invite: invite),
       );
       approvalRoute = route;
       unawaited(
@@ -382,6 +488,15 @@ class _DeskAppState extends State<DeskApp> {
 
   @override
   void dispose() {
+    if (widget.separateWindow) {
+      WidgetsBinding.instance.removeObserver(this);
+      d.removeListener(scheduleWindow);
+      windows.setMethodCallHandler(null);
+      final id = childSession;
+      if (id != null && failedWindow == null) {
+        unawaited(windows.invokeMethod<void>('close', {'sid': id}));
+      }
+    }
     macUpdate?.dispose();
     lifecycle.dispose();
     notes.cancel();
@@ -393,18 +508,58 @@ class _DeskAppState extends State<DeskApp> {
   }
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
+  Widget build(BuildContext context) {
+    final view = childView;
+    return ViewAnchor(
+      view: view == null
+          ? null
+          : View(
+              view: view,
+              child: MaterialApp(
+                navigatorKey: viewerNav,
+                theme: deskTheme(),
+                debugShowCheckedModeBanner: false,
+                home: Scaffold(
+                  body: SafeArea(
+                    child: ListenableBuilder(
+                      listenable: d,
+                      builder: (ctx, _) => SessionPage(
+                        d,
+                        key: ValueKey(childSession),
+                        onWorkspace: () {
+                          unawaited(
+                            windows.invokeMethod<void>('workspace', {
+                              'sid': childSession,
+                            }),
+                          );
+                        },
+                        detached: true,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+      child: workspace(),
+    );
+  }
+
+  Widget workspace() => MaterialApp(
     title: '筝序 · Kiteclef',
     theme: deskTheme(),
     builder: (_, child) => DesktopPolicyScope(d: d, child: child!),
     debugShowCheckedModeBanner: false,
     navigatorKey: nav,
-    scaffoldMessengerKey: messages,
     home: ListenableBuilder(
       listenable: d,
       builder: (context, _) {
-        final outbound = !d.isSessionHost && (d.connecting || d.sid != null);
-        if (outbound && (d.sid == null || backgroundSession != d.sid)) {
+        final outbound =
+            d.sessionCapability == null &&
+            !d.isSessionHost &&
+            (d.connecting || d.sid != null);
+        if (outbound &&
+            (!widget.separateWindow || failedWindow != null) &&
+            (d.sid == null || backgroundSession != d.sid)) {
           return Scaffold(
             body: SafeArea(
               child: SessionPage(
@@ -433,14 +588,7 @@ class _DeskAppState extends State<DeskApp> {
         void incoming() => action(context, () async {
           await selectRole(context, d, !d.allowIncoming);
         });
-        final tools = WorkspaceToolbar(
-          onAssist: assist,
-          onSettings: settings,
-          onIncoming: d.authenticated && !d.busy && !d.changingIncoming
-              ? incoming
-              : null,
-          incoming: d.allowIncoming,
-        );
+        final tools = WorkspaceToolbar(onSettings: settings);
         if (tab == _WorkspacePage.assist) assistVisited = true;
         return Scaffold(
           body: SafeArea(
@@ -462,7 +610,7 @@ class _DeskAppState extends State<DeskApp> {
                       selectedDeviceId = id;
                       tab = _WorkspacePage.devices;
                     }),
-                    onLocal: () => showPage(_WorkspacePage.devices),
+                    onLocal: () => showIdentity(context, d),
                     onAll: () => allDevices(context),
                     onAssist: assist,
                     onAccount: account,
@@ -484,6 +632,70 @@ class _DeskAppState extends State<DeskApp> {
                                 mac: macUpdate,
                                 open: openUpdate,
                               ),
+                            ),
+                          ),
+                        if (d.toolSessions.any(
+                          (s) => s.peer != null && (s.connecting || s.ready),
+                        ))
+                          SizedBox(
+                            height: 54,
+                            child: ListView(
+                              scrollDirection: Axis.horizontal,
+                              children: [
+                                for (final session in d.toolSessions.where(
+                                  (s) =>
+                                      s.peer != null &&
+                                      (s.connecting || s.ready),
+                                ))
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        TextButton.icon(
+                                          icon: const Icon(
+                                            Icons.devices,
+                                            size: 16,
+                                          ),
+                                          label: Text(
+                                            '${capabilityLabels[session.sessionCapability]} · ${session.visitorName} · ${!session.ready
+                                                ? '连接中'
+                                                : session.isSessionHost
+                                                ? '正在访问本机'
+                                                : '打开工具'}',
+                                          ),
+                                          onPressed: () {
+                                            final cap =
+                                                    session.sessionCapability,
+                                                peer = session.peer;
+                                            if (cap != null && peer != null) {
+                                              openDedicatedTool(
+                                                context,
+                                                session,
+                                                peer,
+                                                cap,
+                                              );
+                                            }
+                                          },
+                                        ),
+                                        IconButton(
+                                          tooltip: '断开工具连接',
+                                          onPressed: session.sid == null
+                                              ? null
+                                              : () => action(
+                                                  context,
+                                                  session.disconnect,
+                                                ),
+                                          icon: const Icon(
+                                            Icons.link_off,
+                                            size: 17,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                              ],
                             ),
                           ),
                         if (outbound &&
@@ -525,7 +737,6 @@ class _DeskAppState extends State<DeskApp> {
                                   onCanvas: showCanvas,
                                   onSettings: settings,
                                   onAccount: account,
-                                  onIncoming: incoming,
                                 )
                               else
                                 const SizedBox.shrink(),

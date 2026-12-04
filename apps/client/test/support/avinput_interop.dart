@@ -25,7 +25,15 @@ Future<void> exerciseAvInput(
     fail('$kind did not reach expected state: $state');
   }
 
+  // This case covers manual approval even when the account allows auto-attach.
+  await host('gamepad.set', {'enabled': false});
+  await viewer('gamepad.set', {'enabled': false});
   for (final rpc in [host, viewer]) {
+    await until(
+      rpc,
+      'gamepad',
+      (s) => s['enabled'] == false && s['peer_enabled'] == false,
+    );
     for (final kind in ['mic', 'gamepad']) {
       final s = await rpc('$kind.status', {});
       expect(s['backend'], 'test_fixture');

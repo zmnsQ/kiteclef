@@ -9,6 +9,85 @@ import 'package:remote_desktop/ui/desktop_tools.dart' show extensionFor;
 
 void main() {
   testWidgets(
+    'background text requires host capability and the currently attached window grant',
+    (t) async {
+      var trusted = false, lease = 3;
+      final bus = StreamController<NodeEvent>.broadcast(sync: true);
+      addTearDown(bus.close);
+      final mutations = <Obj>[];
+      Future<Obj> rpc(String m, [Obj p = const {}]) async {
+        if (m == 'seamless.status') {
+          return {
+            'background_actions': {'supported': true, 'accessibility': true},
+            'enabled': true,
+            'windows': [
+              {
+                'window_id': 'w',
+                'title': '工作文档',
+                'background_actions': ['set_text', 'press'],
+              },
+            ],
+            'attached': [
+              {
+                'window_id': 'w',
+                'lease': lease,
+                'background_actions': trusted ? ['set_text', 'press'] : [],
+              },
+            ],
+            'apps': [],
+          };
+        }
+        if (m == 'seamless.window.set_text') {
+          mutations.add(p);
+          return {};
+        }
+        fail(m);
+      }
+
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SeamlessWorkspace(
+              sid: 's',
+              host: false,
+              mayControl: false,
+              events: bus.stream,
+              rpc: rpc,
+              requestPermission: (_) async {},
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('管理独立窗口'));
+      await t.pumpAndSettle();
+      expect(find.text('向已选文本框输入文字…'), findsNothing);
+      await t.tapAt(const Offset(1, 1));
+      await t.pumpAndSettle();
+      trusted = true;
+      await t.tap(find.byTooltip('刷新窗口'));
+      await t.pumpAndSettle();
+      Future<void> openText() async {
+        await t.tap(find.byTooltip('管理独立窗口'));
+        await t.pumpAndSettle();
+        await t.tap(find.text('向已选文本框输入文字…'));
+        await t.pumpAndSettle();
+        await t.enterText(find.byType(TextField), '你好');
+      }
+
+      await openText();
+      await t.tap(find.text('发送文字'));
+      await t.pumpAndSettle();
+      expect(mutations.single, {'window_id': 'w', 'lease': 3, 'text': '你好'});
+      await openText();
+      lease = 4;
+      await t.tap(find.text('发送文字'));
+      await t.pumpAndSettle();
+      expect(mutations, hasLength(1));
+      await t.pumpWidget(const SizedBox());
+    },
+  );
+  testWidgets(
     'Shared window selection is explicit and survives refresh; native permission requests require a host action',
     (t) async {
       final bus = StreamController<NodeEvent>.broadcast(sync: true);
@@ -51,6 +130,7 @@ void main() {
             body: SeamlessWorkspace(
               sid: 's',
               host: true,
+              mayRemember: true,
               mayControl: true,
               rpc: rpc,
               events: bus.stream,
@@ -83,11 +163,13 @@ void main() {
       );
       await t.tap(find.text('允许操作已选窗口'));
       await t.pump();
+      await t.ensureVisible(find.byKey(const Key('seamless-share')));
       await t.tap(find.byKey(const Key('seamless-share')));
       await t.pump();
       expect(shares.single, {
         'window_ids': ['win'],
         'app_ids': ['app'],
+        'remember': true,
         'control': true,
         'allow_launch': false,
       });

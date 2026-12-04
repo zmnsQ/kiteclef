@@ -44,12 +44,16 @@ Future<void> exerciseSeamless(
     bool Function(Map<String, dynamic>) check,
   ) async {
     final deadline = DateTime.now().add(const Duration(seconds: 16));
+    Map<String, dynamic> last = {};
     do {
       final state = await rpc(method, p);
+      last = state;
       if (check(state)) return state;
       await Future<void>.delayed(const Duration(milliseconds: 85));
     } while (DateTime.now().isBefore(deadline));
-    fail('Window operation timed out: $method');
+    fail(
+      'Window operation timed out: $method, enabled=${last["enabled"]}, revision=${last["revision"]}, windows=${(last["windows"] as List?)?.length}, attached=${last["attached"]}, reason=${last["reason"]}',
+    );
   }
 
   Future<void> checked(String executable, List<String> args) async {

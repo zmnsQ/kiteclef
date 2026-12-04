@@ -46,11 +46,20 @@ pub(super) struct IncomingPolicy {
     pub enabled: bool,
     pub same_account_approval: Approval,
     pub auto_scopes: Vec<String>,
+    #[serde(default = "default_gamepad_auto")]
+    pub gamepad_auto: bool,
+    #[serde(default = "Capability::defaults")]
+    pub account_capabilities: Vec<Capability>,
+}
+fn default_gamepad_auto() -> bool {
+    true
 }
 impl Default for IncomingPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
+            gamepad_auto: true,
+            account_capabilities: Capability::defaults(),
             same_account_approval: Approval::Auto,
             auto_scopes: ["view", "audio", "input"].map(str::to_owned).to_vec(),
         }
@@ -65,6 +74,14 @@ impl IncomingPolicy {
         }
     }
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.account_capabilities
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == self.account_capabilities.len(),
+            "INVALID_MESSAGE: duplicate capability"
+        );
         let mut seen = std::collections::BTreeSet::new();
         ensure!(
             self.auto_scopes.iter().all(|s| matches!(

@@ -12,3 +12,7 @@ typedef struct {
 RdMacResult rd_mac_window(int32_t op, uint32_t window, int32_t pid, int64_t a, int64_t b,
                           const char *bundle);
 void rd_mac_free(void *bytes);
+
+RdMacResult rd_mac_background(uint32_t window,int32_t pid,int32_t x,int32_t y,const char *json,
+                              void *previous,void **selected_field);
+void rd_mac_release_field(void *field);

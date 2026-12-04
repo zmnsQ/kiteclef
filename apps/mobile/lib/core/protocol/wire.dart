@@ -98,11 +98,16 @@ Json decodeWire(String raw) {
 final _shapes = wireShapes.map((name, raw) => MapEntry(name, jsonDecode(raw) as Json));
 final _patterns = <String, RegExp>{};
 void validateShape(String name, dynamic value) => _check(_shapes[name]!, value);
+
+/// A newer control plane may advertise additional instance metadata.
+void validateInstanceResponse(Json value) =>
+    _check(_shapes['Instance']!, value, allowUnknown: true);
+
 Never _invalid() => throw const FormatException('Invalid protocol message');
-void _check(Json s, dynamic v) {
+void _check(Json s, dynamic v, {bool allowUnknown = false}) {
   final ref = s[r'$ref'] as String?;
   if (ref != null) {
-    validateShape(ref.split('/').last, v);
+    _check(_shapes[ref.split('/').last]!, v, allowUnknown: allowUnknown);
     return;
   }
   if (s.containsKey('const') && s['const'] != v) _invalid();
@@ -115,9 +120,9 @@ void _check(Json s, dynamic v) {
       for (final entry in v.entries) {
         final prop = props[entry.key];
         if (prop == null) {
-          if (s['additionalProperties'] == false) _invalid();
+          if (!allowUnknown && s['additionalProperties'] == false) _invalid();
         } else {
-          _check(prop as Json, entry.value);
+          _check(prop as Json, entry.value, allowUnknown: allowUnknown);
         }
       }
     case 'array':
@@ -127,7 +132,7 @@ void _check(Json s, dynamic v) {
         _invalid();
       }
       for (final entry in v) {
-        _check(s['items'], entry);
+        _check(s['items'], entry, allowUnknown: allowUnknown);
       }
       if (s['uniqueItems'] == true && v.map(canonicalJson).toSet().length != v.length) _invalid();
       if (s['contains'] != null && !v.contains(s['contains']['const'])) _invalid();

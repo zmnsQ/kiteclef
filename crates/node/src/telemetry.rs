@@ -10,6 +10,8 @@ const FRESH: Duration = Duration::from_secs(3);
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct VideoSample {
     pub(super) encode_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) capture_delivery_ms: Option<f64>,
     pub(super) fps: Option<f64>,
     pub(super) width: Option<u32>,
     pub(super) height: Option<u32>,
@@ -18,7 +20,7 @@ pub(super) struct VideoSample {
 impl VideoSample {
     pub(super) fn read(value: &Value) -> Option<Self> {
         let sample: Self = serde_json::from_value(value.clone()).ok()?;
-        if [sample.encode_ms, sample.fps]
+        if [sample.encode_ms, sample.capture_delivery_ms, sample.fps]
             .into_iter()
             .flatten()
             .any(|n| !n.is_finite() || n < 0.)
@@ -72,8 +74,12 @@ impl Telemetry {
         } else {
             Some(&source)
         };
-        json!({"path":path["kind"],"network_ms":path["rtt_ms"],"encode_ms":source.encode_ms,
-            "decode_ms":decoded.and_then(|(_,_,d)|*d),"fps":video.and_then(|s|s.fps),"width":video.and_then(|s|s.width),"height":video.and_then(|s|s.height)})
+        let mut hud = json!({"path":path["kind"],"network_ms":path["rtt_ms"],"encode_ms":source.encode_ms,
+            "decode_ms":decoded.and_then(|(_,_,d)|*d),"fps":video.and_then(|s|s.fps),"width":video.and_then(|s|s.width),"height":video.and_then(|s|s.height)});
+        if let Some(ms) = source.capture_delivery_ms {
+            hud["capture_delivery_ms"] = json!(ms);
+        }
+        hud
     }
 }
 

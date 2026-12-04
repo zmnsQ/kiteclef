@@ -22,6 +22,38 @@ bool StartupMatches(const wchar_t* entry, const std::wstring& command) {
                       nullptr, value.data(), &bytes) == ERROR_SUCCESS &&
          CompareStringOrdinal(value.data(), -1, command.c_str(), -1, TRUE) == CSTR_EQUAL;
 }
+
+void RegisterProcessSecurity(flutter::BinaryMessenger* messenger) {
+  using Value = flutter::EncodableValue;
+  flutter::MethodChannel<Value> process_security(
+      messenger, "dev.remotedesktop/process-security",
+      &flutter::StandardMethodCodec::GetInstance());
+  process_security.SetMethodCallHandler([](const auto& call, auto result) {
+    if (call.method_name() != "isElevated") {
+      result->NotImplemented();
+      return;
+    }
+    if (call.arguments() && !call.arguments()->IsNull()) {
+      result->Error("INVALID_ARGUMENT", "isElevated takes no arguments");
+      return;
+    }
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+      result->Error("TOKEN_QUERY_FAILED", "Could not open the current process token");
+      return;
+    }
+    TOKEN_ELEVATION elevation{};
+    DWORD returned = 0;
+    const BOOL queried = GetTokenInformation(
+        token, TokenElevation, &elevation, sizeof(elevation), &returned);
+    CloseHandle(token);
+    if (!queried || returned != sizeof(elevation)) {
+      result->Error("TOKEN_QUERY_FAILED", "Could not read the current process elevation");
+      return;
+    }
+    result->Success(Value(elevation.TokenIsElevated != 0));
+  });
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -52,6 +84,7 @@ bool FlutterWindow::OnCreate() {
   tray_ = std::make_unique<TrayIcon>(flutter_controller_->engine()->messenger(), GetHandle());
   using Value = flutter::EncodableValue;
   using Map = flutter::EncodableMap;
+  RegisterProcessSecurity(flutter_controller_->engine()->messenger());
   auto prefs = flutter::MethodChannel<Value>(
       flutter_controller_->engine()->messenger(), "dev.remotedesktop/preferences",
       &flutter::StandardMethodCodec::GetInstance());

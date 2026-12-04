@@ -39,6 +39,49 @@ pub async fn query(args: &[&str]) -> Result<Value> {
 mod profiles;
 pub use profiles::{bitrate_for_rate, rates_for, MAX_BITRATE, MODES};
 
+/// Bounds shared by the hardware capture path and both authenticated RTC peers.
+/// A rotated display can be taller than 2160; pixel count bounds decoder memory.
+pub fn native_raster(width: u32, height: u32) -> bool {
+    (180..=4096).contains(&width)
+        && (180..=4096).contains(&height)
+        && width % 2 == 0
+        && height % 2 == 0
+        && u64::from(width) * u64::from(height) <= 3840 * 2160
+}
+
+pub fn native_rate(width: u32, height: u32, fps: u32) -> bool {
+    native_raster(width, height)
+        && (24..=240).contains(&fps)
+        && u64::from(width) * u64::from(height) * u64::from(fps) <= 3840 * 2160 * 144
+}
+
+pub fn bitrate_for_size(width: u32, height: u32, fps: u32) -> u32 {
+    if MODES.contains(&(width, height)) {
+        return bitrate_for_rate(width, fps);
+    }
+    if !native_raster(width, height) {
+        return 0;
+    }
+    // Preserve text detail at a comparable pixel budget to the existing 4K preset.
+    ((u64::from(width) * u64::from(height) * 45_000_000 / (3840 * 2160)) * u64::from(fps.max(60))
+        / 60)
+        .clamp(100_000, u64::from(MAX_BITRATE)) as u32
+}
+
+/// System-enumerated capture modes for macOS. Older helpers and other
+/// platforms can still expose the original resizeable desktop presets.
+pub fn display_has_size(d: &Value, width: u32, height: u32) -> bool {
+    if (width, height) == (320, 180) || (d["width"] == width && d["height"] == height) {
+        return true;
+    }
+    match d["capture_sizes"].as_array() {
+        Some(sizes) => sizes
+            .iter()
+            .any(|s| s["width"] == width && s["height"] == height),
+        None => MODES.contains(&(width, height)),
+    }
+}
+
 const LEGACY_MODES: [(u32, u32); 4] = [(320, 180), (1920, 1080), (2560, 1440), (3840, 2160)];
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
@@ -62,7 +105,8 @@ impl Default for Profile {
 impl Profile {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            rates_for(self.width, self.height).contains(&self.fps)
+            (rates_for(self.width, self.height).contains(&self.fps)
+                || native_rate(self.width, self.height, self.fps))
                 && matches!(self.codec.as_str(), "h264" | "hevc")
                 && (100_000..=MAX_BITRATE).contains(&self.bitrate),
             "CAPABILITY_UNAVAILABLE: unsupported RTC profile"
@@ -168,6 +212,11 @@ impl CaptureSettings {
                 && d["height"].as_u64().unwrap_or(0) >= self.profile.height as u64,
             "CAPABILITY_UNAVAILABLE: profile exceeds display pixels"
         );
+        ensure!(
+            MODES.contains(&(self.profile.width, self.profile.height))
+                || display_has_size(d, self.profile.width, self.profile.height),
+            "CAPABILITY_UNAVAILABLE: selected display does not offer this raster"
+        );
         if let Some(hz) = d["refresh_hz"].as_f64().filter(|n| *n > 0.0) {
             ensure!(
                 hz + (f64::from(self.profile.fps) / 1000.).max(0.1) >= f64::from(self.profile.fps),
@@ -188,6 +237,32 @@ pub struct SwitchCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nonstandard_hidpi_modes_use_backing_pixels_and_a_desktop_bitrate() {
+        let listed = json!({"displays":[{"display_id":"retina","primary":true,"logical_width":1512,
+            "logical_height":982,"width":3024,"height":1964,"refresh_hz":120,
+            "capture_sizes":[{"width":3024,"height":1964},{"width":2268,"height":1472}]}]});
+        let mut c = CaptureSettings::default();
+        c.profile.width = 3024;
+        c.profile.height = 1964;
+        c.profile.bitrate = bitrate_for_size(3024, 1964, 60);
+        assert!(c.profile.bitrate > 30_000_000);
+        assert!(c.profile.validate().is_ok() && c.choose_display(&listed).is_ok());
+        c.profile.width = 2268;
+        c.profile.height = 1472;
+        assert!(c.choose_display(&listed).is_ok());
+        c.profile.height = 1470;
+        assert!(c.choose_display(&listed).is_err());
+        assert!(native_rate(3456, 2234, 120) && native_rate(1964, 3024, 60));
+        for (w, h, fps) in [
+            (3023, 1964, 60),
+            (5120, 2880, 60),
+            (3840, 2160, 240),
+            (1920, 1080, 0),
+        ] {
+            assert!(!native_rate(w, h, fps));
+        }
+    }
     #[test]
     fn explicit_surface_never_falls_back_to_another_monitor() {
         let listed = json!({"displays":[{"display_id":"laptop","width":1920,"height":1080,"refresh_hz":59.94,"primary":true},{"display_id":"tv","width":3840,"height":2160,"refresh_hz":30.0}]});
@@ -249,7 +324,7 @@ mod tests {
         );
         assert_eq!(bitrate_for_rate(2560, 240), 112_000_000);
         assert_eq!(bitrate_for_rate(3840, u32::MAX), MAX_BITRATE);
-        for (bps, valid) in [(120_000_000, true), (120_000_001, false), (99_999, false)] {
+        for (bps, valid) in [(150_000_000, true), (150_000_001, false), (99_999, false)] {
             assert_eq!(
                 Profile {
                     bitrate: bps,

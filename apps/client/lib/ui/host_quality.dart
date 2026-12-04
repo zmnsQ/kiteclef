@@ -14,7 +14,7 @@ class HostQuality extends StatefulWidget {
   });
   final DeskController d;
   final bool saving;
-  final ValueChanged<String> onSave;
+  final ValueChanged<String?> onSave;
   @override
   State<HostQuality> createState() => _HostQualityState();
 }
@@ -35,6 +35,13 @@ class _HostQualityState extends State<HostQuality> {
           .whereType<Map>()
           .toList();
       final screen =
+          outputs
+              .where(
+                (o) =>
+                    o['display_id'] != null &&
+                    o['display_id'] == widget.d.capture['display_id'],
+              )
+              .firstOrNull ??
           outputs.where((o) => o['primary'] == true).firstOrNull ??
           outputs.firstOrNull;
       final probe = await widget.d.call('platform.probe');
@@ -45,7 +52,14 @@ class _HostQualityState extends State<HostQuality> {
             ...(a['formats'] as List? ?? []).whereType<Map>(),
       ];
       final rates = displayModes(
-        maps.where((m) => m['hardware'] == true).toList(),
+        maps
+            .where(
+              (m) =>
+                  m['hardware'] == true &&
+                  (m['display_id'] == null ||
+                      m['display_id'] == screen?['display_id']),
+            )
+            .toList(),
         streaming: true,
       );
       if (mounted) {
@@ -73,9 +87,7 @@ class _HostQualityState extends State<HostQuality> {
   @override
   Widget build(BuildContext context) {
     final d = widget.d,
-        pref =
-            parseQualityPreference(d.desktopSettings['quality']) ??
-            (width: 1920, height: 1080, fps: 60);
+        pref = parseQualityPreference(d.desktopSettings['quality']);
     final offered = d.isSessionHost && d.ready ? d.profileFormats : null;
     final options = offered != null
         ? displayModes(offered, streaming: true)
@@ -83,7 +95,7 @@ class _HostQualityState extends State<HostQuality> {
     final dims = options.map((m) => (m.width, m.height)).toSet();
     final sizes = dims.toList();
     final rates = options.where(
-      (m) => m.width == pref.width && m.height == pref.height,
+      (m) => m.width == pref?.width && m.height == pref?.height,
     );
     final disabled = widget.saving || probing || !d.signedIn;
     return Padding(
@@ -94,7 +106,9 @@ class _HostQualityState extends State<HostQuality> {
           const Text('被控端默认画质', style: TextStyle(fontWeight: FontWeight.w600)),
           const SizedBox(height: 4),
           Text(
-            options.contains(pref)
+            pref == null
+                ? '自动 · 优先使用主机屏幕原生像素。'
+                : options.contains(pref)
                 ? '下次屏幕会话优先采用此档位。'
                 : '已保存 ${pref.width} × ${pref.height} · ${pref.fps} FPS，本机尚未确认该档位。',
             style: const TextStyle(color: muted, fontSize: 12),
@@ -107,11 +121,17 @@ class _HostQualityState extends State<HostQuality> {
                 child: DropdownButtonFormField<(int, int)>(
                   key: const Key('default-profile-size'),
                   isExpanded: true,
-                  initialValue: dims.contains((pref.width, pref.height))
+                  initialValue: pref == null
+                      ? (0, 0)
+                      : dims.contains((pref.width, pref.height))
                       ? (pref.width, pref.height)
                       : null,
                   decoration: const InputDecoration(labelText: '分辨率'),
                   items: [
+                    const DropdownMenuItem(
+                      value: (0, 0),
+                      child: Text('自动 · 屏幕原生'),
+                    ),
                     for (final size in sizes)
                       DropdownMenuItem(
                         value: size,
@@ -125,13 +145,17 @@ class _HostQualityState extends State<HostQuality> {
                       ? null
                       : (s) {
                           if (s == null) return;
+                          if (s == (0, 0)) {
+                            widget.onSave(null);
+                            return;
+                          }
                           final candidates = options.where(
                             (m) => m.width == s.$1 && m.height == s.$2,
                           );
                           widget.onSave(
                             qualityPreference(
                               candidates
-                                      .where((m) => m.fps == pref.fps)
+                                      .where((m) => m.fps == (pref?.fps ?? 60))
                                       .firstOrNull ??
                                   candidates.first,
                             ),
@@ -143,8 +167,8 @@ class _HostQualityState extends State<HostQuality> {
               Expanded(
                 child: DropdownButtonFormField<int>(
                   key: const Key('default-profile-rate'),
-                  initialValue: rates.any((m) => m.fps == pref.fps)
-                      ? pref.fps
+                  initialValue: rates.any((m) => m.fps == pref?.fps)
+                      ? pref?.fps
                       : null,
                   isExpanded: true,
                   decoration: const InputDecoration(labelText: '帧率'),

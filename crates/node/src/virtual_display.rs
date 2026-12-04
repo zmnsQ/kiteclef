@@ -1,4 +1,4 @@
-//! The independent Windows guardian owns the XML and topology snapshot. Its
+//! The independent display guardian owns the temporary screen and topology. Its
 //! only input writer lives in the requesting session, including during startup.
 use anyhow::{bail, ensure, Context, Result};
 use rd_media::desktop::{self, CaptureSettings};
@@ -37,12 +37,13 @@ pub(super) struct Lease {
     output: Lines<BufReader<ChildStdout>>,
     child: Child,
     pub id: String,
+    mirror_helper: Option<std::path::PathBuf>,
     pub previous: Option<CaptureSettings>,
     pub viewer_created: bool,
 }
 impl Lease {
     pub(super) async fn create(path: &Path, mode: Mode) -> Result<(Self, Value)> {
-        let mut child = Command::new(path)
+        let child = Command::new(path)
             .args([
                 "--guard-vdd",
                 "--add",
@@ -57,11 +58,37 @@ impl Lease {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
+        Self::acquire(child).await
+    }
+    pub(super) async fn create_mirror(
+        path: &Path,
+        mode: Mode,
+        physical_id: &str,
+    ) -> Result<(Self, Value)> {
+        let helper = path.with_file_name("rd-mirror-helper");
+        let child = Command::new(&helper)
+            .args([
+                "--lease",
+                &mode.width.to_string(),
+                &mode.height.to_string(),
+                &mode.fps.to_string(),
+                physical_id,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("CAPABILITY_UNAVAILABLE: cannot start Mac display guardian")?;
+        let (mut lease, proposed) = Self::acquire(child).await?;
+        lease.mirror_helper = Some(helper);
+        Ok((lease, proposed))
+    }
+    async fn acquire(mut child: Child) -> Result<(Self, Value)> {
         let mut lease = Self {
             input: child.stdin.take(),
             output: BufReader::new(child.stdout.take().context("VDD guardian stdout")?).lines(),
             child,
             id: String::new(),
+            mirror_helper: None,
             previous: None,
             viewer_created: false,
         };
@@ -117,8 +144,41 @@ impl Lease {
                 .success(),
             "VDD guardian failed"
         );
+        if let Some(helper) = &self.mirror_helper {
+            let check = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new(helper)
+                    .args(["--verify-released", &self.id])
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            ensure!(
+                check.status.success(),
+                "WindowServer has not removed the temporary display"
+            );
+        }
         Ok(())
     }
+}
+pub(super) async fn mac_list(path: &Path, requested: Option<Mode>) -> Result<Value> {
+    let mut cmd = Command::new(path.with_file_name("rd-mirror-helper"));
+    cmd.arg("--list").kill_on_drop(true);
+    if let Some(mode) = requested {
+        cmd.args([
+            mode.width.to_string(),
+            mode.height.to_string(),
+            mode.fps.to_string(),
+        ]);
+    }
+    let mut inventory = match tokio::time::timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => serde_json::from_slice(&out.stdout)?,
+        _ => {
+            json!({"provider":"macos","configurable":false,"driver_installed":false,"supported_modes":[], "reason":"Mac virtual display helper unavailable"})
+        }
+    };
+    inventory["displays"] = desktop::query(&["--displays"]).await?["displays"].take();
+    Ok(inventory)
 }
 pub(super) async fn persistent(create: bool, mode: Mode) -> Result<Value> {
     desktop::query(&[

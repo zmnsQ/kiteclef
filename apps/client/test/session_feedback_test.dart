@@ -70,7 +70,7 @@ void main() {
           'detail': detail,
         }),
       );
-      expect(await notice, expected);
+      expect((await notice).text, expected);
       expect(d.sid, isNull);
     });
   }

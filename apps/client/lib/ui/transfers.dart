@@ -49,19 +49,7 @@ Future<void> showFileBrowser(BuildContext context, DeskController d) async {
                         (!d.canReceive('file') && !d.canSend('file'))) {
                       return const Center(child: Text('本次文件访问已结束'));
                     }
-                    return FileBrowser(
-                      key: ValueKey(sid),
-                      maySend: d.canSend('file'),
-                      mayReceive: d.canReceive('file'),
-                      pickDirectory: () =>
-                          getDirectoryPath(confirmButtonText: '选择文件夹'),
-                      rpc: (method, [params = const {}]) {
-                        if (d.sid != sid || !d.ready) {
-                          throw const RpcFailure('FORBIDDEN', '文件访问已结束');
-                        }
-                        return d.active(method, params);
-                      },
-                    );
+                    return sessionFileBrowser(d, sid);
                   },
                 ),
               ),
@@ -72,6 +60,21 @@ Future<void> showFileBrowser(BuildContext context, DeskController d) async {
     ),
   );
 }
+
+Widget sessionFileBrowser(DeskController d, String sid) => FileBrowser(
+  key: ValueKey(sid),
+  localName: d.config.name,
+  remoteName: d.visitorName,
+  maySend: d.canSend('file'),
+  mayReceive: d.canReceive('file'),
+  pickDirectory: () => getDirectoryPath(confirmButtonText: '选择文件夹'),
+  rpc: (method, [params = const {}]) {
+    if (d.sid != sid || !d.ready) {
+      throw const RpcFailure('FORBIDDEN', '文件访问已结束');
+    }
+    return d.active(method, params);
+  },
+);
 
 class TransfersPage extends StatelessWidget {
   const TransfersPage(this.d, {super.key});

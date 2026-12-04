@@ -81,7 +81,7 @@ class SessionClipboard {
       if (_current == scope) {
         d.clipboardSync = false;
         d.changed();
-        d.alert(userActionError(e));
+        d.alert(userActionError(e), kind: NoticeKind.error);
       }
     } finally {
       _busy = false;

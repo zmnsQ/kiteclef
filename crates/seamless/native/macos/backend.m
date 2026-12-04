@@ -163,6 +163,7 @@ static RdMacResult list(NSDictionary *selection) {
     NSMutableArray *output = [NSMutableArray array];
     NSMutableDictionary *windowsByPid = [NSMutableDictionary dictionary];
     NSMutableDictionary *focusedByPid = [NSMutableDictionary dictionary];
+    BOOL accountWindows = [selection[@"account_windows"] boolValue];
     BOOL axAllowed = AXIsProcessTrusted();
     pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     int index = -1;
@@ -179,7 +180,9 @@ static RdMacResult list(NSDictionary *selection) {
         NSString *identity = app.bundleIdentifier ?: app.executableURL.path ?: @"";
         // During approved capture, only inspect accessibility metadata for
         // processes or apps covered by this local selection.
-        if (selection && ![selection[@"pids"] containsObject:@(pid)] &&
+        if (accountWindows && ([row[(id)kCGWindowSharingState] intValue] == kCGWindowSharingNone ||
+                               !app.bundleIdentifier.length)) continue;
+        if (selection && !accountWindows && ![selection[@"pids"] containsObject:@(pid)] &&
             ![selection[@"apps"] containsObject:identity]) continue;
         NSString *title = row[(id)kCGWindowName] ?: @"";
         CGRect r = rectFor(row);
@@ -193,6 +196,9 @@ static RdMacResult list(NSDictionary *selection) {
             }
             ax = resolveAX(row, cg, windowsByPid[@(pid)]);
         }
+        if (accountWindows && ax && ([axGet(ax, kAXModalAttribute) boolValue] ||
+             [axGet(ax, CFSTR("AXSheets")) count] || [axGet(ax,kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXDialogSubrole] ||
+             [axGet(ax,kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSystemDialogSubrole])) continue;
         BOOL minimized = [axGet(ax, kAXMinimizedAttribute) boolValue];
         if (![row[(id)kCGWindowIsOnscreen] boolValue] && !minimized)
             continue;
@@ -242,6 +248,96 @@ static RdMacResult axStatus(AXError code) {
         return failed([NSString stringWithFormat:@"AX operation failed (%d)", (int)code]);
     }
 }
+// Actions start at the one leased AXWindow. A system-wide hit test could
+// return an overlapping window from another application.
+static void targetsAt(id node, CGPoint point, NSString *kind, int depth, int *visited,
+                      BOOL *incomplete, NSMutableArray *matches) {
+    if (!node || *incomplete || matches.count > 1) return;
+    if (++*visited > 384 || depth > 18) { *incomplete = YES; return; }
+    NSString *role = axGet(node, kAXRoleAttribute);
+    NSString *subrole = axGet(node, kAXSubroleAttribute);
+    if ([role isEqual:(__bridge NSString *)kAXSheetRole] ||
+        [subrole isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole] ||
+        [role isEqual:@"AXWebArea"] || [role isEqual:@"AXDialog"]) return;
+    CGRect bounds;
+    BOOL geometric = axRect(node, &bounds);
+    if (geometric && !CGRectContainsPoint(bounds, point)) return;
+    BOOL text = [kind isEqual:@"set_text"];
+    BOOL candidate = text ? ([role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"]) :
+                            ([role isEqual:@"AXCheckBox"] || [role isEqual:@"AXRadioButton"] ||
+                             ([role isEqual:@"AXButton"] && ![@[@"AXCloseButton",@"AXMinimizeButton",@"AXZoomButton",@"AXFullScreenButton"] containsObject:subrole ?: @""]));
+    if (candidate && geometric) {
+        if ([axGet(node,kAXEnabledAttribute) boolValue] && ![matches containsObject:node]) [matches addObject:node];
+        return;
+    }
+    id children = axGet(node,kAXChildrenAttribute);
+    if ([children isKindOfClass:NSArray.class]) {
+        for (id child in children) targetsAt(child,point,kind,depth+1,visited,incomplete,matches);
+    }
+}
+
+static RdMacResult backgroundAction(CGWindowID wid, pid_t pid, CGPoint point, NSDictionary *payload, id previous, void **selectedField) {
+    if (!AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess()) return status(2);
+    NSDictionary *frame = payload[@"bounds"], *action=payload[@"action"];
+    if (![frame isKindOfClass:NSDictionary.class] || ![action isKindOfClass:NSDictionary.class]) return status(3);
+    CGRect expected = CGRectMake([frame[@"x"] doubleValue],[frame[@"y"] doubleValue],
+                                 [frame[@"w"] doubleValue],[frame[@"h"] doubleValue]);
+    NSString *kind=action[@"kind"], *text=action[@"text"];
+    BOOL replace=[kind isEqual:@"set_text"];
+    if ((!replace && ![kind isEqual:@"press"]) ||
+        (replace && (![text isKindOfClass:NSString.class] || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>4096))) return status(3);
+    id app=axApp(pid);
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app,.5);
+    id selected=nil, target=nil; BOOL selectingText=NO;
+    for (int pass=0;pass<2;pass++) {
+        NSArray *cg=cgRows(); NSDictionary *row=findWindow(cg,wid);
+        if (!row || owner(row)!=pid || ![row[(id)kCGWindowIsOnscreen] boolValue] ||
+            [row[(id)kCGWindowSharingState] intValue]==kCGWindowSharingNone) return status(1);
+        CGRect live=rectFor(row);
+        if (!CGRectContainsPoint(live,point) || !matchGeom(live,expected)) return status(1);
+        id win=resolveAX(row,cg,axWindowSnapshot(app,pid));
+        if (!win || [axGet(win,kAXModalAttribute) boolValue] || [axGet(win,CFSTR("AXSheets")) count] ||
+            (pass && ![selected isEqual:win])) return status(3);
+        NSMutableArray *matches=[NSMutableArray array]; int visited=0;BOOL incomplete=NO;
+        targetsAt(win,point,kind,0,&visited,&incomplete,matches);
+        if (!incomplete && !matches.count && !replace) {
+            visited=0;
+            targetsAt(win,point,@"set_text",0,&visited,&incomplete,matches);
+            selectingText=YES;
+        }
+        if (incomplete || matches.count!=1 || (pass && ![target isEqual:matches[0]])) return status(3);
+        selected=win;target=matches[0];
+    }
+    AXUIElementRef el=(__bridge AXUIElementRef)target;
+    if (replace || selectingText) {
+        Boolean writable=false;
+        if (AXUIElementIsAttributeSettable(el,kAXValueAttribute,&writable)!=kAXErrorSuccess || !writable) return status(3);
+        if (selectingText) {
+            *selectedField=(__bridge_retained void *)target;
+            return status(0);
+        }
+        if (!previous || ![target isEqual:previous]) return status(3);
+        return axStatus(AXUIElementSetAttributeValue(el,kAXValueAttribute,(__bridge CFStringRef)text));
+    }
+    CFArrayRef raw=NULL;
+    if (AXUIElementCopyActionNames(el,&raw)!=kAXErrorSuccess || !raw) return status(3);
+    NSArray *actions=CFBridgingRelease(raw);
+    if (![actions containsObject:(__bridge NSString *)kAXPressAction]) return status(3);
+    return axStatus(AXUIElementPerformAction(el,kAXPressAction));
+}
+
+RdMacResult rd_mac_background(uint32_t wid,int32_t pid,int32_t x,int32_t y,const char *json,
+                              void *previous,void **selectedField) {
+    @autoreleasepool {
+        if (!json || !selectedField) return status(3);
+        *selectedField=NULL;
+        NSDictionary *payload=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:NULL];
+        if (![payload isKindOfClass:NSDictionary.class]) return status(3);
+        return backgroundAction(wid,pid,CGPointMake(x,y),payload,(__bridge id)previous,selectedField);
+    }
+}
+void rd_mac_release_field(void *field) { if (field) CFRelease(field); }
+
 static RdMacResult control(CGWindowID wid, pid_t expectedPid, int op, int64_t a, int64_t b) {
     if (!AXIsProcessTrusted())
         return status(2);

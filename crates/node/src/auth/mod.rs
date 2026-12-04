@@ -378,6 +378,8 @@ impl Node {
         let Some(s) = store.lock(&server).await?.data.session.clone() else {
             return Ok(json!({"restored":false}));
         };
+        // Local display hint only. No authenticated RPC is available until refresh succeeds.
+        event("auth.restoring", json!({"email":s.email}));
         let endpoint = Endpoint::new(&server, p["ca"].as_str())?;
         let mut account = Account {
             endpoint,

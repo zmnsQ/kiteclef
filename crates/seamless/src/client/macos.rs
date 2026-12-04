@@ -57,6 +57,7 @@ extern "C" {
         stride: u32,
     ) -> bool;
     fn rd_client_mac_request_close(handle: *mut c_void);
+    fn rd_client_mac_take_click(handle: *mut c_void, values: *mut f64) -> bool;
     fn rd_client_mac_viewport(handle: *mut c_void, values: *mut f64) -> bool;
     fn rd_client_mac_events(handle: *mut c_void) -> Events;
     fn rd_client_mac_set_local_bounds(handle: *mut c_void, b: Rect);
@@ -206,6 +207,19 @@ impl NativeWindow {
                 h: r[3],
             },
         )
+    }
+    pub fn take_content_click(&self) -> Option<(f64, f64, crate::Viewport)> {
+        let mut v = [0.; 6];
+        unsafe { rd_client_mac_take_click(self.0.as_ptr(), v.as_mut_ptr()) }.then_some((
+            v[0],
+            v[1],
+            crate::Viewport {
+                x: v[2],
+                y: v[3],
+                w: v[4],
+                h: v[5],
+            },
+        ))
     }
     /// RGB at the center of the window's rendered client area, for display diagnostics.
     pub fn center_pixel(&self) -> Result<[u8; 3], BackendError> {

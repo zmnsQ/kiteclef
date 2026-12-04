@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub mod client;
-pub mod surface_io;
 mod geometry;
 mod host;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod protocol;
+pub mod surface_io;
 #[cfg(windows)]
 pub mod windows;
 
@@ -120,6 +120,15 @@ impl Frame {
 pub trait WindowBackend {
     fn list(&mut self) -> Result<Vec<NativeWindow>, BackendError>;
     fn control(&mut self, id: u64, op: &Operation) -> Result<(), BackendError>;
+    fn background(
+        &mut self,
+        _window: &NativeWindow,
+        _frame: &protocol::FrameHeader,
+        _point: MappedPoint,
+        _action: &protocol::BackgroundAction,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
     fn capture(&mut self, id: u64) -> Result<Frame, BackendError>;
     fn launch(&mut self, app: &AppTarget) -> Result<(), BackendError>;
 }

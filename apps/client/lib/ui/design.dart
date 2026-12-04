@@ -2,6 +2,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../rpc/node_rpc_client.dart' show userActionError;
 import 'flat_art.dart';
+import 'desktop_notice.dart';
+
+export 'desktop_notice.dart';
 
 /// Kiteclef "Modern Airy Flat" tokens.
 ///
@@ -211,12 +214,6 @@ ThemeData deskTheme() {
       textStyle: const TextStyle(color: Colors.white, fontSize: 12),
       waitDuration: const Duration(milliseconds: 350),
     ),
-    snackBarTheme: SnackBarThemeData(
-      backgroundColor: ink,
-      contentTextStyle: const TextStyle(color: Colors.white, fontSize: 13),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-      elevation: 0,
-    ),
     popupMenuTheme: PopupMenuThemeData(
       color: panel,
       elevation: 6,
@@ -350,7 +347,11 @@ class PageTitle extends StatelessWidget {
               const SizedBox(height: 6),
               Text(
                 subtitle!,
-                style: const TextStyle(color: muted, fontSize: 13, height: 1.45),
+                style: const TextStyle(
+                  color: muted,
+                  fontSize: 13,
+                  height: 1.45,
+                ),
               ),
             ],
           ],
@@ -427,7 +428,11 @@ class ChipLabel extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           if (dot) ...[
-            Icon(Icons.circle, size: 6, color: text == '在线' ? onlineDot : color),
+            Icon(
+              Icons.circle,
+              size: 6,
+              color: text == '在线' ? onlineDot : color,
+            ),
             const SizedBox(width: 5),
           ],
           Text(
@@ -499,18 +504,12 @@ String abbr(String? s) => s == null
     : s.length < 20
     ? s
     : '${s.substring(0, 8)}…${s.substring(s.length - 6)}';
-void message(BuildContext context, String text) {
-  ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(
-      SnackBar(content: Text(text), behavior: SnackBarBehavior.floating),
-    );
-}
-
 Future<void> action(BuildContext context, Future<void> Function() f) async {
   try {
     await f();
   } catch (e) {
-    if (context.mounted) message(context, userActionError(e));
+    if (context.mounted) {
+      message(context, userActionError(e), kind: NoticeKind.error);
+    }
   }
 }

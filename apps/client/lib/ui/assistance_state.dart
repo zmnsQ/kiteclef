@@ -18,8 +18,9 @@ class AssistanceState extends ChangeNotifier {
       _sessions[d] ??= AssistanceState._(d);
   final DeskController d;
   late (Object?, bool) _owner;
-  Iterable<String> get availableScopes =>
-      d.signedIn ? requestableScopes : const ['view', 'audio', 'input'];
+  Iterable<String> get availableScopes => d.signedIn
+      ? requestableScopes.where((scope) => scope != 'ports')
+      : const ['view', 'audio', 'input'];
   final scopes = <String>{'view', 'audio', 'input'};
   final recent = <({String name, DateTime time, bool incoming})>[];
   String? code;

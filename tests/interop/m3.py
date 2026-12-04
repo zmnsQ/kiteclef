@@ -49,9 +49,12 @@ def close_process(proc):
 
 
 class Node:
-    def __init__(self, stack, role, env, source="synthetic", *, node_dir=None):
+    def __init__(self, stack, role, env, source="synthetic", *, node_dir=None, input_backend=None):
+        args = [(node_dir or ROOT / "target/debug") / ("rd-" + role), "--rpc", "--source", source]
+        if role == "host" and input_backend is not None:
+            args.extend(["--input-backend", input_backend])
         self.proc = subprocess.Popen(
-            [(node_dir or ROOT / "target/debug") / ("rd-" + role), "--rpc", "--source", source],
+            args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -768,6 +771,7 @@ def main():
             "stale",
             "revoked",
             "screen-window",
+            "mirror-window",
             "renderer-drop",
         ],
         default="all",
@@ -853,6 +857,11 @@ def main():
             else [args.case]
         )
         for case in cases_without_screen:
+            if case == "mirror-window":
+                from mirror_session import exercise_mirror
+                result = exercise_mirror(peer_env, login, w, ROOT, Node, start_session, secure)
+                print(json.dumps(dict(case=case, **result)), flush=True)
+                continue
             if case == "relay" and not turn:
                 print(
                     json.dumps(

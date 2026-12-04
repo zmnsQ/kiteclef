@@ -39,6 +39,8 @@ pub(super) fn policy(enabled: bool) -> device::IncomingPolicy {
         enabled,
         same_account_approval: device::Approval::Ask,
         auto_scopes: vec![],
+        account_capabilities: vec![],
+        gamepad_auto: false,
     }
 }
 

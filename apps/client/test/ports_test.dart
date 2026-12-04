@@ -85,6 +85,8 @@ void main() {
     (t) async {
       final d = _Ports()
         ..sessionExtensions = {'ports'}
+        ..sessionRole = 'host'
+        ..sessionCapability = 'ports'
         ..sid = 'one'
         ..ready = true;
       d.rules.add({
@@ -120,6 +122,7 @@ void main() {
       expect(d.calls.where((v) => v.$1 == 'ports.approve').single.$2, {
         'rule_id': 'r',
         'local_port': 8080,
+        'remember': true,
       });
       await t.pumpWidget(const SizedBox());
     },

@@ -20,3 +20,16 @@ pub(super) async fn run(ctx: FeatureContext) -> anyhow::Result<()> {
         Ok(())
     }
 }
+
+pub(crate) async fn local_background_apps() -> anyhow::Result<serde_json::Value> {
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(native::background_apps).await?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(
+            serde_json::json!({"apps":[],"background_actions":{"supported":false,"accessibility":false}}),
+        )
+    }
+}

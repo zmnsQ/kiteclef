@@ -31,12 +31,31 @@ func stableID(_ id: CGDirectDisplayID) -> String? {
     let id = n.uint32Value
     guard let uuid = stableID(id) else { return nil }
     let mode = CGDisplayCopyDisplayMode(id)
+    // Use the oriented WindowServer backing surface; scaled desktops may differ
+    // from both the panel's manufactured resolution and its layout in points.
+    let pixels = screen.convertRectToBacking(NSRect(origin: .zero, size: screen.frame.size)).size
+    let pixelWidth = Int(pixels.width.rounded()), pixelHeight = Int(pixels.height.rounded())
+    let rotated = Int(CGDisplayRotation(id).rounded()) % 180 != 0
+    let modes = CGDisplayCopyAllDisplayModes(id, [kCGDisplayShowDuplicateLowResolutionModes:true] as CFDictionary) as? [CGDisplayMode] ?? []
+    var captureSizes = [["width": pixelWidth, "height": pixelHeight]]
+    for mode in modes {
+      let w = rotated ? mode.pixelHeight : mode.pixelWidth
+      let h = rotated ? mode.pixelWidth : mode.pixelHeight
+      let size = ["width": w, "height": h]
+      // Keep the desktop aspect ratio and never advertise compositor upscaling.
+      guard w <= pixelWidth, h <= pixelHeight, nativeRaster(Int32(w), Int32(h)),
+            abs(Double(w * pixelHeight) / Double(h * pixelWidth) - 1) < 0.005,
+            !captureSizes.contains(size) else { continue }
+      captureSizes.append(size)
+    }
+    captureSizes.sort { ($0["width"] ?? 0) > ($1["width"] ?? 0) }
     let name = screen.localizedName
     let hint = ["virtual", "dummy", "airplay", "虚拟"].contains { name.lowercased().contains($0) }
     return [
       "display_id": uuid, "name": name, "primary": id == CGMainDisplayID(),
-      "width": mode?.pixelWidth ?? CGDisplayPixelsWide(id),
-      "height": mode?.pixelHeight ?? CGDisplayPixelsHigh(id),
+      "width": pixelWidth, "height": pixelHeight,
+      "pixel_width": pixelWidth, "pixel_height": pixelHeight, "hidpi": screen.backingScaleFactor > 1,
+      "capture_sizes": captureSizes,
       "logical_width": Int(screen.frame.width), "logical_height": Int(screen.frame.height),
       "scale": screen.backingScaleFactor,
       "refresh_hz": (mode?.refreshRate ?? 0) > 0
@@ -52,8 +71,21 @@ func emit(_ value: Any) throws {
   data.append(10)
   try stdout.write(contentsOf: data)
 }
-let probeModes: [(Int32, Int32)] = [(320, 180), (1920, 1080), (2560, 1440), (3840, 2160),
-  (2560, 1600), (2880, 1800), (3440, 1440)]
+func nativeRaster(_ w: Int32, _ h: Int32) -> Bool {
+  (180...4096).contains(w) && (180...4096).contains(h) && w.isMultiple(of: 2)
+    && h.isMultiple(of: 2) && Int64(w) * Int64(h) <= 3840 * 2160
+}
+func nativeRate(_ w: Int32, _ h: Int32, _ fps: Int32) -> Bool {
+  nativeRaster(w,h) && (24...240).contains(fps)
+    && Int64(w) * Int64(h) * Int64(fps) <= 3840 * 2160 * 144
+}
+func displayRates(_ w: Int32, _ h: Int32, _ hz: Double) -> [Int32] {
+  var rates = Set(profileRates(w,h) + [30,60])
+  if (24...240).contains(hz.rounded()) { rates.insert(Int32(hz.rounded())) }
+  return rates.filter {
+    nativeRate(w,h,$0) && (hz == 0 || hz + max(0.1, Double($0) / 1000) >= Double($0))
+  }.sorted(by: >)
+}
 func profileRates(_ w: Int32, _ h: Int32) -> [Int32] {
   switch (w, h) {
   case (1920, 1080), (2560, 1440): return [60, 30, 90, 120, 144, 240]
@@ -62,7 +94,7 @@ func profileRates(_ w: Int32, _ h: Int32) -> [Int32] {
   default: return [60, 30] // Standalone callers can also use custom raster sizes.
   }
 }
-func probeBitrate(_ w: Int32, _ fps: Int32) -> Int {
+func probeBitrate(_ w: Int32, _ h: Int32, _ fps: Int32) -> Int {
   let base: Int
   switch w {
   case 3840: base = 45_000_000
@@ -70,9 +102,10 @@ func probeBitrate(_ w: Int32, _ fps: Int32) -> Int {
   case 2880: base = 32_000_000
   case 2560: base = 28_000_000
   case 1920: base = 18_000_000
-  default: base = 800_000
+  case 320: base = 800_000
+  default: base = max(100_000, Int(w) * Int(h) * 45_000_000 / (3840 * 2160))
   }
-  return min(120_000_000, base * Int(max(60, fps)) / 60)
+  return min(150_000_000, base * Int(max(60, fps)) / 60)
 }
 func videoProperties(_ codec: CMVideoCodecType, _ fps: Int32, _ bps: Int) -> CFDictionary {
   let properties: [CFString: Any] = [
@@ -85,7 +118,14 @@ func videoProperties(_ codec: CMVideoCodecType, _ fps: Int32, _ bps: Int) -> CFD
   ]
   return properties as CFDictionary
 }
-func hardware(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32, _ bps: Int) -> Bool {
+// The C API writes a retained CF object through a raw pointer.
+func copyVTProperty(_ session: VTCompressionSession, _ key: CFString) throws -> AnyObject? {
+  var retained: Unmanaged<AnyObject>?
+  try checked(VTSessionCopyProperty(session, key:key, allocator:nil, valueOut:&retained))
+  return retained?.takeRetainedValue()
+}
+func encoderSession(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32,
+                    _ bps: Int) throws -> VTCompressionSession {
   var session: VTCompressionSession?
   let result = VTCompressionSessionCreate(
     allocator: nil, width: w, height: h, codecType: codec,
@@ -94,10 +134,39 @@ func hardware(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32, _
     ] as CFDictionary,
     imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
     compressionSessionOut: &session)
-  guard result == noErr, let session else { return false }
-  defer { VTCompressionSessionInvalidate(session) }
-  return VTSessionSetProperties(session, propertyDictionary: videoProperties(codec, fps, bps)) == noErr
-    && VTCompressionSessionPrepareToEncodeFrames(session) == noErr
+  try checked(result)
+  guard let session else { throw Failure.unavailable("hardware encoder unavailable") }
+  do {
+    try checked(VTSessionSetProperties(session, propertyDictionary: videoProperties(codec, fps, bps)))
+    // Prevent lookahead on hardware that supports this optional control.
+    // LowLatencyRateControl forces a High profile, incompatible with our H264 Baseline SDP.
+    _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
+    try checked(VTCompressionSessionPrepareToEncodeFrames(session))
+    let actual = try copyVTProperty(session, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)
+    guard (actual as? Bool) == true else { throw Failure.unavailable("hardware encoder not active") }
+    let configured = try copyVTProperty(session, kVTCompressionPropertyKey_AverageBitRate)
+    guard (configured as? NSNumber)?.intValue == bps else { throw Failure.unavailable("hardware bitrate not applied") }
+    return session
+  } catch {
+    VTCompressionSessionInvalidate(session)
+    throw error
+  }
+}
+func hardwareEvidence(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32,
+                      _ bps: Int) -> [String:Any]? {
+  guard let session = try? encoderSession(codec,w,h,fps,bps) else { return nil }
+  defer {VTCompressionSessionInvalidate(session)}
+  var evidence: [String:Any] = ["hardware":true]
+  for (field,key) in [("target_bitrate",kVTCompressionPropertyKey_AverageBitRate),
+                      ("max_frame_delay",kVTCompressionPropertyKey_MaxFrameDelayCount),
+                      ("real_time",kVTCompressionPropertyKey_RealTime),
+                      ("reordering",kVTCompressionPropertyKey_AllowFrameReordering)] {
+    if let number = (try? copyVTProperty(session,key)) as? NSNumber {evidence[field] = number}
+  }
+  return evidence
+}
+func hardware(_ codec: CMVideoCodecType, _ w: Int32, _ h: Int32, _ fps: Int32, _ bps: Int) -> Bool {
+  hardwareEvidence(codec,w,h,fps,bps) != nil
 }
 func muteControl() throws -> (AudioDeviceID, AudioObjectPropertyAddress) {
   var address = AudioObjectPropertyAddress(
@@ -397,17 +466,19 @@ let height = Int32(option("--height") ?? "180") ?? 0
 let bitrate = Int(option("--bitrate") ?? "800000") ?? 0
 let frameRate = Int32(option("--fps") ?? "60") ?? 0
 
-let validProfile = width >= 16 && height >= 16 && width <= 3840 && height <= 2160
-  && profileRates(width, height).contains(frameRate) && (100_000...120_000_000).contains(bitrate)
+let validProfile = nativeRate(width,height,frameRate)
+  && (100_000...150_000_000).contains(bitrate)
 let hevc = option("--codec") == "hevc"
 let codecType = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
 let timedOutput = CommandLine.arguments.contains("--timed-output")
 let encoderStats = timedOutput && CommandLine.arguments.contains("--encoder-stats")
+let captureTiming = encoderStats && CommandLine.arguments.contains("--capture-timing")
 let overlayTitle = "remoteDesktop Privacy Mask"
 let stdout = FileHandle.standardOutput
 
 // The encoder callback runs in presentation order because frame reordering is disabled.
-func writeSample(_ sample: CMSampleBuffer, sourceNumber: UInt64, encodeNanos: UInt64) throws {
+func writeSample(_ sample: CMSampleBuffer, sourceNumber: UInt64, encodeNanos: UInt64,
+                 captureDeliveryNanos: UInt64?) throws {
   guard let desc = CMSampleBufferGetFormatDescription(sample),
     let block = CMSampleBufferGetDataBuffer(sample)
   else { return }
@@ -468,6 +539,10 @@ func writeSample(_ sample: CMSampleBuffer, sourceNumber: UInt64, encodeNanos: UI
     var w = UInt32(size.width).bigEndian
     var h = UInt32(size.height).bigEndian
     withUnsafeBytes(of: &nanos) { framed.append(contentsOf: $0) }
+    if captureTiming {
+      var delivery = (captureDeliveryNanos ?? UInt64.max).bigEndian
+      withUnsafeBytes(of: &delivery) { framed.append(contentsOf: $0) }
+    }
     withUnsafeBytes(of: &w) { framed.append(contentsOf: $0) }
     withUnsafeBytes(of: &h) { framed.append(contentsOf: $0) }
   }
@@ -512,17 +587,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   private var sourceUnavailable = false
   private var cadence = CaptureCadence(fps: frameRate)
   func initialize() throws {
-    let spec =
-      [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String: true]
-      as CFDictionary
-    try checked(
-      VTCompressionSessionCreate(
-        allocator: nil, width: width, height: height, codecType: codecType,
-        encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
-        outputCallback: nil, refcon: nil, compressionSessionOut: &encoder))
-    guard let encoder else { throw Failure.unavailable("hardware encoder unavailable") }
-    try checked(VTSessionSetProperties(encoder, propertyDictionary: videoProperties(codecType, frameRate, bitrate)))
-    try checked(VTCompressionSessionPrepareToEncodeFrames(encoder))
+    encoder = try encoderSession(codecType, width, height, frameRate, bitrate)
   }
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     let detail = error as NSError
@@ -588,11 +653,26 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 
   private func encodeVideoSample(_ sample: CMSampleBuffer) {
     guard let image = CMSampleBufferGetImageBuffer(sample), let encoder else { return }
+    guard CVPixelBufferGetWidth(image) == Int(width), CVPixelBufferGetHeight(image) == Int(height) else {
+      FileHandle.standardError.write(Data("ScreenCaptureKit surface does not match negotiated pixel dimensions\n".utf8))
+      exit(5)
+    }
     let pts = CMSampleBufferGetPresentationTimeStamp(sample)
     guard cadence.accepts(pts) else { return }
     sequence += 1
     var flags = VTEncodeInfoFlags()
     let number = sequence
+    var delivery: UInt64?
+    if captureTiming,
+       let metadata = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo:Any]],
+       let ticks = (metadata.first?[.displayTime] as? NSNumber)?.uint64Value {
+      let now = mach_absolute_time()
+      if ticks > 0 && now >= ticks {
+        let elapsed = CMClockMakeHostTimeFromSystemUnits(now - ticks)
+        delivery = UInt64(max(0, CMTimeConvertScale(elapsed, timescale: 1_000_000_000, method: .default).value))
+      }
+    }
+    let captureDelivery = delivery
     let submitted = DispatchTime.now().uptimeNanoseconds
     let status = VTCompressionSessionEncodeFrame(
       encoder, imageBuffer: image,
@@ -606,7 +686,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
           exit(5)
         }
         guard let encoded else { return }
-        do { try writeSample(encoded, sourceNumber: number, encodeNanos: elapsed) } catch { exit(3) }
+        do { try writeSample(encoded, sourceNumber: number, encodeNanos: elapsed,
+                             captureDeliveryNanos: captureDelivery) } catch { exit(3) }
       })
     if status != noErr { FileHandle.standardError.write(Data("VTCompressionSessionEncodeFrame \(status)\n".utf8)); exit(5) }
     // Startup must not depend on a second content change to release the IDR.
@@ -622,6 +703,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
 @MainActor final class MotionFixtureView: NSView {
   private var clock: DispatchSourceTimer?
   var wallpaper: NSImage?
+  var pixelChart = false
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     clock?.cancel()
@@ -654,6 +736,19 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     let x = (1 - abs(phase - 1)) * (bounds.width - 48)
     NSColor.systemYellow.setFill()
     NSRect(x:x,y:0,width:48,height:bounds.height).fill()
+    if pixelChart, let backing = window?.backingScaleFactor {
+      // A logical-point capture erases these alternating single-backing-pixel
+      // columns. Sample the centre of the decoded frame to check native detail.
+      let patch = NSRect(x: bounds.midX - 64, y: bounds.midY - 32, width: 128, height: 64)
+      NSColor.black.setFill()
+      patch.fill()
+      NSColor.white.setFill()
+      let stride = 1 / backing
+      for column in 0..<Int(patch.width * backing / 2) {
+        NSRect(x: patch.minX + 2 * CGFloat(column) * stride, y: patch.minY,
+               width: stride, height: patch.height).fill()
+      }
+    }
   }
 }
 // The photo fixture reads one product asset from this helper's own application bundle.
@@ -668,20 +763,28 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         image.isValid, image.size.width > 0, image.size.height > 0 else { return nil }
   return image
 }
-@MainActor func makeFixtureWindow(wallpaper: NSImage? = nil) -> NSWindow {
+@MainActor func makeFixtureWindow(wallpaper: NSImage? = nil, pixelScreen: NSScreen? = nil) -> NSWindow {
   let app = NSApplication.shared
   app.setActivationPolicy(.accessory)
   app.finishLaunching()
-  let rect = NSRect(x: 48, y: 48, width: wallpaper == nil ? 320 : 960,
-                    height: wallpaper == nil ? 180 : 540)
-  let w = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+  let rect = pixelScreen?.frame ?? NSRect(x: 48, y: 48, width: wallpaper == nil ? 320 : 960,
+                                         height: wallpaper == nil ? 180 : 540)
+  let w = NSWindow(contentRect: rect, styleMask: pixelScreen == nil ? [.titled] : [.borderless],
+                   backing: .buffered, defer: false)
   w.title = "remoteDesktop capture fixture"
   w.backgroundColor = .systemBlue
-  w.makeKeyAndOrderFront(nil)
-  w.orderFrontRegardless()
+  if pixelScreen != nil {
+    w.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
+    w.ignoresMouseEvents = true
+    w.orderBack(nil)
+  } else {
+    w.makeKeyAndOrderFront(nil)
+    w.orderFrontRegardless()
+  }
   w.displayIfNeeded()
   let view = MotionFixtureView(frame: NSRect(origin: .zero, size: rect.size))
   view.wallpaper = wallpaper
+  view.pixelChart = pixelScreen != nil
   w.contentView = view
   return w
 }
@@ -737,8 +840,10 @@ struct Main {
         var result: [String: Any] = ["screen": screen]
         if option("--width") != nil || option("--height") != nil {
           result["codec"] = hevc ? "hevc" : "h264"
-          result["supported"] =
-            screen && validProfile && hardware(codecType, width, height, frameRate, bitrate)
+          let evidence = screen && validProfile ? hardwareEvidence(codecType,width,height,frameRate,bitrate) : nil
+          result["supported"] = evidence != nil
+          result["hardware"] = evidence != nil
+          result["encoder"] = evidence
         }
         try emit(result)
         return
@@ -747,16 +852,64 @@ struct Main {
         try emit(["displays": displays()])
         return
       }
+      if CommandLine.arguments.contains("--native-formats") {
+        var formats: [[String: Int]] = []
+        func add(_ w:Int, _ h:Int, _ fps:Int) {
+          let f = ["width":w,"height":h,"fps":fps]
+          guard formats.count < 64, !formats.contains(f), nativeRate(Int32(w),Int32(h),Int32(fps)),
+                hardware(codecType,Int32(w),Int32(h),Int32(fps),probeBitrate(Int32(w),Int32(h),Int32(fps))) else {return}
+          formats.append(f)
+        }
+        let screens = displays()
+        // Reserve a place for every connected screen's active backing raster before alternates.
+        for nativeOnly in [true,false] {
+          if !nativeOnly {
+            // These are codec capabilities for a prospective mirror. A live
+            // capture still needs a real system surface at the selected mode.
+            for raw in (option("--viewer-modes") ?? "").split(separator:",").prefix(8) {
+              let parts = raw.split(whereSeparator: {$0 == "x" || $0 == "@"})
+              guard parts.count == 3, let w=Int32(parts[0]), let h=Int32(parts[1]),
+                    let rate=Int32(parts[2]), nativeRaster(w,h), (24...240).contains(rate) else {continue}
+              for fps in Set([30,60,rate]).sorted(by: >) where fps<=rate {add(Int(w),Int(h),Int(fps))}
+            }
+            for (w,h) in [(1280,720),(1600,900),(1920,1080),(1920,1200),(2560,1440),
+                          (2560,1600),(2880,1800),(3440,1440),(3840,2160)] {
+              for fps in [60,30] {add(w,h,fps)}
+            }
+          }
+          for d in screens {
+            let hz = d["refresh_hz"] as? Double ?? 0
+            for size in d["capture_sizes"] as? [[String:Int]] ?? [] {
+              guard let w = size["width"], let h = size["height"], nativeRaster(Int32(w),Int32(h)),
+                    (w == d["width"] as? Int && h == d["height"] as? Int) == nativeOnly else { continue }
+              for rate in displayRates(Int32(w),Int32(h),hz) {
+                let fps = Int(rate)
+                add(w,h,fps)
+              }
+            }
+          }
+        }
+        try emit(["formats":formats])
+        return
+      }
       if CommandLine.arguments.contains("--probe") {
         var caps: [[String: Any]] = []
-        for (w, h) in probeModes {
-          for (name, codec) in [("h264", kCMVideoCodecType_H264), ("hevc", kCMVideoCodecType_HEVC)]
-          {
-            for rate in profileRates(w, h) {
-              caps.append([
-                "width": w, "height": h, "fps": rate, "codec": name,
-                "hardware": hardware(codec, w, h, rate, probeBitrate(w, rate)), "throughput_measured": false,
-              ])
+        var tested: [String:Bool] = [:]
+        for d in displays() {
+          let hz = d["refresh_hz"] as? Double ?? 0
+          let sizes = (d["capture_sizes"] as? [[String:Int]] ?? []) + [["width":320,"height":180]]
+          for size in sizes {
+            guard let width = size["width"], let height = size["height"] else { continue }
+            let w = Int32(width), h = Int32(height)
+            guard nativeRaster(w,h) else { continue }
+            for (name, codec) in [("h264", kCMVideoCodecType_H264), ("hevc", kCMVideoCodecType_HEVC)] {
+              for rate in displayRates(w,h,hz) {
+                let key = "\(name)/\(w)x\(h)@\(rate)"
+                let supported = tested[key] ?? hardware(codec,w,h,rate,probeBitrate(w,h,rate))
+                tested[key] = supported
+                caps.append(["width":w,"height":h,"fps":rate,"codec":name,"display_id":d["display_id"]!,
+                             "hardware":supported,"throughput_measured":false])
+              }
             }
           }
         }
@@ -817,8 +970,22 @@ struct Main {
       if CommandLine.arguments.contains("--fixture-owner") {
         let wantsPhoto = CommandLine.arguments.contains("--fixture-wallpaper")
         let photo = wantsPhoto ? fixtureWallpaper() : nil
-        let window = makeFixtureWindow(wallpaper: photo)
+        var pixelScreen: NSScreen?
+        if CommandLine.arguments.contains("--fixture-pixel-chart") {
+          pixelScreen = NSScreen.screens.first(where: { screen in
+            guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { return false }
+            return stableID(n.uint32Value) == option("--display")
+          })
+          guard pixelScreen != nil else { throw Failure.unavailable("pixel chart needs a connected display") }
+        }
+        let window = makeFixtureWindow(wallpaper: photo, pixelScreen: pixelScreen)
         var result: [String: Any] = ["window_id": window.windowNumber]
+        if pixelScreen != nil {
+          result["scale"] = window.backingScaleFactor
+          result["logical_width"] = Int(window.frame.width)
+          result["logical_height"] = Int(window.frame.height)
+        }
         if wantsPhoto { result["fixture_source"] = photo == nil ? "pattern" : "wallpaper" }
         try emit(result)
         DispatchQueue.global().async {
@@ -881,7 +1048,20 @@ struct Main {
       if fixture {
         guard let target = content.windows.first(where: isTarget)
         else { throw Failure.unavailable("test window unavailable") }
-        filter = SCContentFilter(desktopIndependentWindow: target)
+        var captureDisplay = false
+        if let testOutput = ProcessInfo.processInfo.environment["RD_SCREEN_FIXTURE_DISPLAY_ID"] {
+          var ids = [CGDirectDisplayID](repeating: 0, count: 64)
+          var count: UInt32 = 0
+          if CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success,
+             let id = ids.prefix(Int(count)).first(where: { stableID($0) == testOutput }) {
+            captureDisplay = display.displayID == id || CGDisplayMirrorsDisplay(id) == display.displayID
+          }
+        }
+        // The mirror integration fixture may capture a real display filter,
+        // whose allowlist contains exactly its executable/PID/window-verified test window.
+        filter = captureDisplay ? SCContentFilter(display: display, including: [target])
+                                : SCContentFilter(desktopIndependentWindow: target)
+        if #available(macOS 14.2, *), captureDisplay { filter.includeMenuBar = false }
       } else {
         filter = try desktopFilter(content)
       }
@@ -892,14 +1072,22 @@ struct Main {
       // do not skip an entire display refresh. CaptureCadence caps actual input.
       config.minimumFrameInterval = CMTime(value: 1, timescale: frameRate + frameRate / 30)
       config.scalesToFit = true
+      if fixture { config.showsCursor = false }
       if !fixture && !audio {
         let bounds = CGDisplayBounds(display.displayID)
         guard bounds.width > 0, bounds.height > 0 else { throw Failure.unavailable("invalid display bounds") }
+        config.sourceRect = CGRect(origin: .zero, size: bounds.size)
         let scale = min(CGFloat(width)/bounds.width, CGFloat(height)/bounds.height)
         let w = bounds.width * scale, h = bounds.height * scale
         config.destinationRect = CGRect(x:(CGFloat(width)-w)/2,y:(CGFloat(height)-h)/2,width:w,height:h)
       }
-      if #available(macOS 14.0, *) { config.preservesAspectRatio = true }
+      if #available(macOS 14.0, *) {
+        config.preservesAspectRatio = true
+        if fixture {
+          config.captureResolution = .best
+          config.ignoreShadowsSingleWindow = true
+        }
+      }
       config.queueDepth = 3
       config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
       config.capturesAudio = audio
@@ -912,7 +1100,8 @@ struct Main {
       try stream.addStreamOutput(
         capture, type: audio ? .audio : .screen, sampleHandlerQueue: sampleQueue)
       // The header precedes all media callbacks, including synchronous startup callbacks.
-      try stdout.write(contentsOf: Data((audio ? "RDA1" : (encoderStats ? "RDS3" : (timedOutput ? "RDS2":"RDS1"))).utf8))
+      let videoHeader = captureTiming ? "RDS4" : (encoderStats ? "RDS3" : (timedOutput ? "RDS2":"RDS1"))
+      try stdout.write(contentsOf: Data((audio ? "RDA1" : videoHeader).utf8))
       try await stream.startCapture()
       if #available(macOS 14.0, *), !audio {
         capture.primeVideo(filter: filter, config: config, queue: sampleQueue)

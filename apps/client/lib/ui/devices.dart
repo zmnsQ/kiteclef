@@ -7,12 +7,10 @@ import '../rpc/node_rpc_client.dart';
 import '../state/desk_controller.dart';
 import 'design.dart';
 import 'device_stage.dart';
+import 'device_access.dart';
 import 'device_session_tools.dart';
-import 'local_role.dart';
 import 'login.dart';
 import 'assistance_state.dart';
-
-import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 
 part 'device_cards.dart';
 
@@ -77,7 +75,7 @@ Future<void> showIdentity(BuildContext context, DeskController d) =>
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('本机信息'),
-        content: SizedBox(width: 340, child: IdentityCard(d, detail: true)),
+        content: SizedBox(width: 340, child: _LocalDetails(d)),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
@@ -98,11 +96,10 @@ class DevicesPage extends StatefulWidget {
     this.onCanvas,
     this.onSettings,
     this.onAccount,
-    this.onIncoming,
   });
   final DeskController d;
   final VoidCallback onAssist;
-  final VoidCallback? onCanvas, onSettings, onAccount, onIncoming;
+  final VoidCallback? onCanvas, onSettings, onAccount;
   final String? selectedDeviceId;
   final VoidCallback? onShowAll;
   final ValueChanged<String>? onSelectDevice;
@@ -143,7 +140,6 @@ class _DeviceState extends State<DevicesPage> {
     final d = widget.d;
     final entries = d.signedIn ? d.directoryForDisplay : <Obj>[];
     final me = d.identity?['device_id'];
-    final local = entries.where((e) => e['device_id'] == me).firstOrNull;
     final selected = entries
         .where((e) => e['device_id'] == detail && detail != null)
         .firstOrNull;
@@ -157,7 +153,6 @@ class _DeviceState extends State<DevicesPage> {
         onCanvas: widget.onCanvas,
         onAccount: widget.onAccount,
         onSettings: widget.onSettings,
-        onIncoming: widget.onIncoming,
       );
     }
     final all = entries.where((e) => e['device_id'] != me).toList()
@@ -189,11 +184,13 @@ class _DeviceState extends State<DevicesPage> {
                 '全部设备',
                 trailing: IconButton(
                   tooltip: '刷新设备',
-                  onPressed: d.guestStarting || d.guestReconnecting
+                  onPressed: d.busy || d.guestStarting || d.guestReconnecting
                       ? null
                       : () => action(
                           context,
-                          d.signedIn
+                          d.recoveringAccount
+                              ? d.restoreOrStartGuest
+                              : d.signedIn
                               ? d.refresh
                               : () => d.startGuest(force: true),
                         ),
@@ -201,26 +198,26 @@ class _DeviceState extends State<DevicesPage> {
                 ),
               ),
               const SizedBox(height: 22),
-              if (term.trim().isEmpty) ...[
-                _LocalCard(
-                  d,
-                  local ??
-                      {
-                        'display_name': d.config.name,
-                        'platform': defaultTargetPlatform.name.toLowerCase(),
-                        'presence': d.authenticated ? 'online' : 'offline',
-                      },
-                  onDetails: () {
-                    if (local != null) {
-                      select(local['device_id']);
-                    } else {
-                      showIdentity(context, d);
-                    }
-                  },
-                ),
-                const SizedBox(height: 24),
-              ],
-              if (!d.signedIn)
+              if (d.recoveringAccount)
+                Surface(
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Icon(
+                      d.accountRecovery == AccountRecovery.offline
+                          ? Icons.cloud_off_outlined
+                          : Icons.sync,
+                    ),
+                    title: Text(d.accountStatus),
+                    subtitle: const Text('连接后会自动显示账号中的设备。'),
+                    trailing: d.accountRecovery == AccountRecovery.offline
+                        ? TextButton(
+                            onPressed: d.busy ? null : d.restoreOrStartGuest,
+                            child: const Text('重试连接'),
+                          )
+                        : null,
+                  ),
+                )
+              else if (!d.signedIn)
                 Surface(
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -458,7 +455,7 @@ Future<void> _showRemoteIdentity(
     try {
       await d.forgetPairing(id);
     } catch (_) {
-      if (context.mounted) message(context, '旧记录仍已保留，请稍后重试。');
+      if (context.mounted) message(context, '旧记录仍已保留，请稍后重试。', kind: NoticeKind.warning);
     }
   }
 }
@@ -473,13 +470,12 @@ class _DeviceDetails extends StatelessWidget {
     this.onCanvas,
     this.onAccount,
     this.onSettings,
-    this.onIncoming,
   });
   final DeskController d;
   final Obj device;
   final bool isLocal;
   final VoidCallback onBack, onAssist;
-  final VoidCallback? onCanvas, onAccount, onSettings, onIncoming;
+  final VoidCallback? onCanvas, onAccount, onSettings;
 
   Future<void> revoke(BuildContext context) async {
     final yes = await showDialog<bool>(
@@ -584,7 +580,9 @@ class _DeviceDetails extends StatelessWidget {
 
     void tool(String which) {
       if (!sameSession()) return;
-      if (d.sid != null) {
+      if (capabilityScopes.containsKey(which)) {
+        if (!isLocal && online) showPair(context, d, device, forTool: which);
+      } else if (d.sid != null) {
         if (d.peer == id && d.ready) {
           openDeviceSessionTool(context, d, id, which);
         }
@@ -597,7 +595,9 @@ class _DeviceDetails extends StatelessWidget {
         DeviceStageAction(
           label,
           icon,
-          canOpen ? () => tool(which) : null,
+          (capabilityScopes.containsKey(which) ? !isLocal && online : canOpen)
+              ? () => tool(which)
+              : null,
           key: Key('device-$which'),
         );
     final note = d.hasInbound || outgoing
@@ -657,6 +657,12 @@ class _DeviceDetails extends StatelessWidget {
               ? showIdentity(context, d)
               : _showRemoteIdentity(context, d, device),
         ),
+        if (!isLocal && d.supportsAccountCapabilities)
+          DeviceStageAction(
+            '已记住的工具授权',
+            Icons.rule_folder_outlined,
+            () => action(context, () => showDeviceAccess(context, d, id, name)),
+          ),
         if (!isLocal)
           DeviceStageAction(
             '移除设备',
@@ -666,12 +672,6 @@ class _DeviceDetails extends StatelessWidget {
           ),
       ],
       tools: [
-        DeviceStageAction('远程协助', Icons.support_agent_rounded, onAssist),
-        DeviceStageAction(
-          d.allowIncoming ? '本机已允许被控' : '本机已关闭被控',
-          Icons.phonelink_lock_outlined,
-          d.changingIncoming ? null : onIncoming,
-        ),
         DeviceStageAction(
           '系统设置',
           Icons.tune_rounded,
@@ -729,83 +729,82 @@ Future<void> showPair(
   }
   final peer = device['device_id'] as String;
   final grant = assistance?['grant'] as Map?;
-  if (d.ready || d.connecting || d.invite != null) {
-    message(context, '请先完成当前连接。');
-    return;
-  }
+  final tool = forFile ? 'files' : forTool;
+  final capability = grant == null && capabilityScopes.containsKey(tool)
+      ? tool
+      : null;
   if (_identityChanged(d, peer, device['public_key'])) {
-    message(context, changedDeviceNotice);
+    message(context, changedDeviceNotice, kind: NoticeKind.error);
     return;
   }
-  var requestWindowInput = false;
-  if (grant == null && forTool == 'seamless') {
-    final decision = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, set) => AlertDialog(
-          title: const Text('申请融合桌面'),
-          content: CheckboxListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('同时申请键盘与鼠标权限'),
-            subtitle: const Text('对方批准后，可申请操作已选窗口。'),
-            value: requestWindowInput,
-            onChanged: (v) => set(() => requestWindowInput = v ?? false),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('发送请求'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (decision != true ||
-        !context.mounted ||
-        d.ready ||
-        d.connecting ||
-        d.invite != null) {
+  final DeskController target;
+  try {
+    target = capability == null ? d : d.deviceTool(peer, capability);
+  } on RpcFailure catch (e) {
+    message(context, userActionError(e), kind: NoticeKind.error);
+    return;
+  }
+  if (target.ready || target.connecting || target.invite != null) {
+    if (capability != null &&
+        target.peer == peer &&
+        (target.ready || target.connecting) &&
+        target.sessionCapability == capability) {
+      await openDedicatedTool(context, target, peer, capability);
       return;
     }
+    message(context, '请先完成当前连接或审批。', kind: NoticeKind.warning);
+    return;
   }
   final requested = grant != null
       ? Set<String>.from(grant['scopes'] as List)
-      : forTool == 'terminal' || forTool == 'seamless'
-      ? {'view', forTool!, if (requestWindowInput) 'input'}
-      : forTool == 'files'
-      ? {'view', 'file.read', 'file.write'}
-      : forTool == 'avinput'
-      ? {'view', 'audio', 'input'}
-      : const {'watch', 'ports', 'usb', 'gaming'}.contains(forTool)
+      : capability != null
+      ? capabilityScopes[capability]!
+      : tool == 'terminal'
+      ? {'view', 'terminal'}
+      : const {'watch', 'usb', 'gaming'}.contains(tool)
       ? {'view'}
-      : forFile
-      ? {'view', 'file.write'}
       : {'view', 'audio', 'input'};
-  d.openFilesOnConnect = forFile;
-  d.openToolOnConnect = forTool == 'watch' ? null : forTool;
+  target.openFilesOnConnect = false;
+  target.openToolOnConnect = capability == null && tool != 'watch'
+      ? tool
+      : null;
   try {
-    await d.connect(
+    final connecting = target.connect(
       device: peer,
       grants: requested,
       mode: 'builtin.rtc',
       fallback: false,
       grantId: grant?['grant_id'] as String?,
+      capability: capability,
     );
+    if (capability != null &&
+        target.sessionCapability == capability &&
+        context.mounted) {
+      unawaited(
+        openDedicatedTool(
+          context,
+          target,
+          peer,
+          capability,
+          connectionError: connecting.then<String?>(
+            (_) => null,
+            onError: (Object e) => connectionMessage(e),
+          ),
+        ),
+      );
+    }
+    await connecting;
     if (grant != null && d.authenticated) {
       AssistanceState.of(d)
           .record(device['display_name'] as String? ?? '远程设备', incoming: false);
     }
   } catch (e) {
-    d.openFilesOnConnect = false;
-    d.openToolOnConnect = null;
+    target.openFilesOnConnect = false;
+    target.openToolOnConnect = null;
     if (context.mounted) {
-      message(context, connectionMessage(e));
+      message(context, connectionMessage(e), kind: NoticeKind.error);
     } else if (d.authenticated) {
-      d.alert(connectionMessage(e));
+      d.alert(connectionMessage(e), kind: NoticeKind.error);
     }
   }
 }
@@ -822,14 +821,17 @@ class _PairState extends State<PairDialog> {
   late final id = widget.device['device_id'] as String;
   late final offered = Set<String>.from(widget.invite['scopes'] as List)
       .intersection(
-        widget.d.signedIn
-            ? requestableScopes.toSet()
-            : {'view', 'audio', 'input'},
+        !widget.d.signedIn
+            ? {'view', 'audio', 'input'}
+            : widget.invite['capability'] != null
+            ? capabilityScopes[widget.invite['capability']] ?? <String>{}
+            : requestableScopes.where((scope) => scope != 'ports').toSet(),
       );
   late final selected =
-      offered.length == 2 &&
-          offered.contains('view') &&
-          offered.contains('file.write')
+      widget.invite['capability'] != null ||
+          offered.length == 2 &&
+              offered.contains('view') &&
+              offered.contains('file.write')
       ? Set.of(offered)
       : offered.intersection({'view', 'audio', 'input'});
   bool get changed => _identityChanged(
@@ -856,7 +858,7 @@ class _PairState extends State<PairDialog> {
         if (widget.d.invite?['sid'] == widget.invite['sid']) {
           widget.d.invite = null;
           widget.d.changed();
-          widget.d.alert('访问请求已过期，请对方重新连接。');
+          widget.d.alert('访问请求已过期，请对方重新连接。', kind: NoticeKind.warning);
         }
         if (mounted && ModalRoute.of(context)?.isCurrent == true) {
           Navigator.pop(context);
@@ -1017,7 +1019,9 @@ class _PairState extends State<PairDialog> {
         ),
         FilledButton(
           key: const Key('pair-submit'),
-          onPressed: working || changed || secs <= 0 ? null : submit,
+          onPressed: working || changed || secs <= 0 || selected.isEmpty
+              ? null
+              : submit,
           child: const Text('允许'),
         ),
       ],

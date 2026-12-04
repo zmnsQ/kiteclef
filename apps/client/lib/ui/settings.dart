@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:material_ui/material_ui.dart';
 
 import '../rpc/node_rpc_client.dart';
@@ -14,6 +15,7 @@ import 'permission_onboarding.dart';
 import 'login.dart';
 import 'host_display.dart';
 import 'host_quality.dart';
+import 'windows_gamepad_driver_tile.dart';
 
 const _native = MethodChannel('dev.remotedesktop/preferences');
 
@@ -58,7 +60,9 @@ class _PolicyState extends State<DesktopPolicyScope> {
         _native
             .invokeMethod<void>('preventSleep', {'enabled': next})
             .catchError((Object e) {
-              if (d.authenticated) d.alert('防休眠设置失败 · $e');
+              if (d.authenticated) {
+                d.alert('防休眠设置失败 · $e', kind: NoticeKind.error);
+              }
             }),
       );
     }
@@ -71,7 +75,9 @@ class _PolicyState extends State<DesktopPolicyScope> {
     if (lock) {
       d.config.password = '';
       scheduleMicrotask(
-        () => d.logout().catchError((Object e) => d.alert(userActionError(e))),
+        () => d.logout().catchError(
+          (Object e) => d.alert(userActionError(e), kind: NoticeKind.error),
+        ),
       );
     }
   }
@@ -211,7 +217,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> save(String key, Object value) async {
+  Future<void> save(String key, Object? value) async {
     if (saving) return;
     if (!d.signedIn && (!await showAccountLogin(context, d) || !mounted)) {
       return;
@@ -220,7 +226,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
     try {
       await d.saveDesktopSetting(key, value);
     } catch (e) {
-      if (mounted) message(context, '设置未保存 · $e');
+      if (mounted) message(context, '设置未保存 · $e', kind: NoticeKind.error);
     } finally {
       if (mounted) setState(() => saving = false);
     }
@@ -493,6 +499,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final s = d.desktopSettings;
+    final sessionId = d.sid;
     final regions = (network?['regions'] as List? ?? [])
         .whereType<Map>()
         .toList();
@@ -553,7 +560,11 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   borderRadius: BorderRadius.circular(20),
                 ),
                 child: Text(
-                  d.authenticated ? '服务已连接' : '访客模式',
+                  d.recoveringAccount
+                      ? d.accountStatus
+                      : d.signalingOnline
+                      ? '服务已连接'
+                      : '服务未连接',
                   style: TextStyle(
                     color: d.authenticated ? success : muted,
                     fontSize: 12,
@@ -574,6 +585,26 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 onPressed: widget.checkUpdates,
                 child: const Text('检查更新'),
               ),
+            ),
+          ]),
+          const SizedBox(height: 16),
+        ],
+        if (defaultTargetPlatform == TargetPlatform.windows) ...[
+          group('手柄', Icons.sports_esports_outlined, [
+            WindowsGamepadDriverTile(
+              onReady: () async {
+                try {
+                  await refreshReceiverGamepads(d, sessionId);
+                } catch (e) {
+                  if (context.mounted && d.sid == sessionId) {
+                    message(
+                      context,
+                      userActionError(e),
+                      kind: NoticeKind.error,
+                    );
+                  }
+                }
+              },
             ),
           ]),
           const SizedBox(height: 16),
@@ -599,6 +630,38 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                       ),
               ),
             ),
+            if (d.gamepadAuto case final bool automatic)
+              SwitchListTile.adaptive(
+                key: const Key('incoming-gamepad-auto'),
+                title: const Text('自动接入同账号设备的手柄'),
+                subtitle: const Text('已允许键鼠输入的远控会话中，手柄接入后自动映射到本机。'),
+                contentPadding: EdgeInsets.zero,
+                value: automatic,
+                onChanged: d.changingIncoming
+                    ? null
+                    : (value) => action(
+                        context,
+                        () => d.setIncomingPolicy(gamepad: value),
+                      ),
+              ),
+            if (d.supportsAccountCapabilities)
+              for (final tool in capabilityLabels.entries)
+                SwitchListTile.adaptive(
+                  key: Key('incoming-tool-${tool.key}'),
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('允许同账号设备访问${tool.value}'),
+                  value: d.accountCapabilities.contains(tool.key),
+                  onChanged: d.changingIncoming
+                      ? null
+                      : (enabled) => action(
+                          context,
+                          () => d.setIncomingPolicy(
+                            capabilities: enabled
+                                ? {...d.accountCapabilities, tool.key}
+                                : d.accountCapabilities.difference({tool.key}),
+                          ),
+                        ),
+                ),
             if (d.sameAccountApproval == 'auto')
               ListTile(
                 contentPadding: EdgeInsets.zero,
@@ -617,7 +680,9 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               contentPadding: EdgeInsets.zero,
               title: const Text('连接设置'),
               subtitle: Text(
-                d.guestStarting
+                d.recoveringAccount
+                    ? d.accountStatus
+                    : d.guestStarting
                     ? '正在连接…'
                     : d.guestReconnecting
                     ? '协助服务正在重连…'

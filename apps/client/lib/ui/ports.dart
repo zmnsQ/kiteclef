@@ -18,7 +18,7 @@ class PortsPage extends StatefulWidget {
 
 class _PortsPageState extends State<PortsPage> {
   String? session, error;
-  List<Obj> rules = [];
+  List<Obj> rules = [], presets = [];
   Timer? polling;
   bool busy = false, reading = false, unavailable = false;
   int revision = 0;
@@ -56,6 +56,7 @@ class _PortsPageState extends State<PortsPage> {
       session = sid;
       revision++;
       rules = [];
+      presets = [];
       error = null;
       busy = reading = false;
       unavailable =
@@ -68,6 +69,9 @@ class _PortsPageState extends State<PortsPage> {
       mounted && widget.d.ready && widget.d.sid == sid && revision == seq;
 
   void accept(Obj reply) {
+    if (reply['available_rules'] case final List available) {
+      presets = available.whereType<Obj>().toList();
+    }
     rules = [
       for (final v in reply['rules'] as List)
         Map<String, dynamic>.from(v as Map),
@@ -120,12 +124,17 @@ class _PortsPageState extends State<PortsPage> {
     }
   }
 
-  Future<void> edit([Obj? rule]) async {
+  Future<void> edit([Obj? rule, Obj? preset]) async {
     final sid = session;
     if (sid == null) return;
     final values = await showDialog<Obj>(
       context: context,
-      builder: (context) => _PortForm(rule: rule),
+      builder: (context) => _PortForm(
+        rule: rule,
+        preset: preset,
+        canRemember:
+            widget.d.isSessionHost && widget.d.sessionCapability == 'ports',
+      ),
     );
     if (!mounted || values == null) return;
     if (rule == null) {
@@ -160,6 +169,18 @@ class _PortsPageState extends State<PortsPage> {
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: Text(error!, style: const TextStyle(color: danger)),
+          ),
+        if (sid != null && presets.isNotEmpty)
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              for (final preset in presets)
+                ActionChip(
+                  label: Text('使用 ${preset['name']}'),
+                  onPressed: busy ? null : () => edit(null, preset),
+                ),
+            ],
           ),
         if (rules.isEmpty)
           ProductCard(
@@ -337,8 +358,9 @@ String _bytes(dynamic value) {
 }
 
 class _PortForm extends StatefulWidget {
-  const _PortForm({this.rule});
-  final Obj? rule;
+  const _PortForm({this.rule, this.preset, required this.canRemember});
+  final Obj? rule, preset;
+  final bool canRemember;
   @override
   State<_PortForm> createState() => _PortFormState();
 }
@@ -346,11 +368,16 @@ class _PortForm extends StatefulWidget {
 class _PortFormState extends State<_PortForm> {
   final name = TextEditingController(), port = TextEditingController();
   late String direction;
+  bool remember = true;
   String? error;
   @override
   void initState() {
     super.initState();
-    direction = widget.rule?['direction'] ?? 'local_to_remote';
+    direction =
+        widget.rule?['direction'] ??
+        widget.preset?['direction'] ??
+        'local_to_remote';
+    name.text = widget.preset?['name'] as String? ?? '';
   }
 
   @override
@@ -413,6 +440,13 @@ class _PortFormState extends State<_PortForm> {
                 listen ? '仅本机应用可以连接这个监听端口。' : '对端获准通过此规则访问这个本机服务，请核对端口后确认。',
                 style: const TextStyle(color: muted, fontSize: 13),
               ),
+              if (!create && widget.canRemember)
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('为这台设备记住此端口规则'),
+                  value: remember,
+                  onChanged: (v) => setState(() => remember = v ?? false),
+                ),
               if (error != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
@@ -440,6 +474,7 @@ class _PortFormState extends State<_PortForm> {
             }
             Navigator.pop(context, <String, dynamic>{
               'local_port': p,
+              if (!create && widget.canRemember && remember) 'remember': true,
               if (create) 'direction': direction,
               if (create) 'name': name.text.trim(),
             });

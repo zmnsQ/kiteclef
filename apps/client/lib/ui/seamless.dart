@@ -16,12 +16,15 @@ class SeamlessWorkspace extends StatefulWidget {
     required this.sid,
     required this.host,
     required this.mayControl,
+    this.mayRemember = false,
+    this.editBackgroundAccess,
     required this.events,
     required this.rpc,
     required this.requestPermission,
   });
   final String sid;
-  final bool host, mayControl;
+  final bool host, mayControl, mayRemember;
+  final Future<void> Function(BuildContext)? editBackgroundAccess;
   final DesktopToolRpc rpc;
   final Stream<NodeEvent> events;
   final Future<void> Function(String kind) requestPermission;
@@ -35,6 +38,7 @@ class _SeamlessState extends State<SeamlessWorkspace>
   final windows = <String>{}, apps = <String>{};
   late StreamSubscription<NodeEvent> sub;
   Timer? debounce;
+  bool remember = true;
   bool control = false,
       launch = false,
       busy = false,
@@ -140,6 +144,8 @@ class _SeamlessState extends State<SeamlessWorkspace>
     await widget.rpc('seamless.share', {
       'window_ids': w,
       'app_ids': a,
+      if (!stop && widget.mayRemember && apps.isNotEmpty && remember)
+        'remember': true,
       'control': !stop && control && widget.mayControl,
       'allow_launch': !stop && launch && widget.mayControl,
     });
@@ -224,9 +230,41 @@ class _SeamlessState extends State<SeamlessWorkspace>
             child: const Text('申请辅助功能'),
           ),
         ),
+      if (status['background_actions'] case {
+        'supported': true,
+        'accessibility': final bool ax,
+      })
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('后台操作'),
+          subtitle: Text(ax ? '仅可操作这台设备已获准访问的应用。' : '本机需要辅助功能权限。'),
+          trailing: ax
+              ? widget.editBackgroundAccess == null
+                    ? null
+                    : TextButton(
+                        onPressed: busy
+                            ? null
+                            : () => act(
+                                () => widget.editBackgroundAccess!(context),
+                              ),
+                        child: const Text('管理已授权应用'),
+                      )
+              : TextButton(
+                  onPressed: busy ? null : () => permitted('input'),
+                  child: const Text('申请辅助功能'),
+                ),
+        ),
       _section('共享到对方桌面的窗口', '未找到可共享的窗口', selectRows('windows', windows)),
       const SizedBox(height: 10),
       _section('授权的应用', '暂无可选应用', selectRows('apps', apps)),
+      if (widget.mayRemember)
+        SwitchListTile.adaptive(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('为这台设备记住所选应用'),
+          subtitle: const Text('下次访问时沿用此选择，单独选中的窗口仅本次共享。'),
+          value: remember,
+          onChanged: busy ? null : (value) => setState(() => remember = value),
+        ),
       SwitchListTile.adaptive(
         contentPadding: EdgeInsets.zero,
         title: const Text('允许操作已选窗口'),
@@ -274,13 +312,75 @@ class _SeamlessState extends State<SeamlessWorkspace>
     ];
   }
 
+  bool backgroundAllowed(String action, Obj window, Obj binding) {
+    final capabilities = status['background_actions'];
+    if (capabilities is! Map ||
+        capabilities['supported'] != true ||
+        capabilities['accessibility'] != true) {
+      return false;
+    }
+    if (binding['lease'] is! int ||
+        window['window_id'] != binding['window_id']) {
+      return false;
+    }
+    return [window, binding].every(
+      (entry) =>
+          entry['background_actions'] is List &&
+          (entry['background_actions'] as List).contains(action),
+    );
+  }
+
   Future<void> operate(String op, Obj window, Obj binding) => act(() async {
     final name = toolTitle(window['title'], '此窗口'),
         params = <String, dynamic>{
           'window_id': window['window_id'],
           'lease': binding['lease'],
         };
-    if (op == 'close') {
+    if (op == 'set_text') {
+      if (!backgroundAllowed(op, window, binding)) return;
+      var value = '';
+      final text = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('向“$name”的已选文本框输入'),
+          content: TextField(
+            autofocus: true,
+            maxLines: 4,
+            onChanged: (v) => value = v,
+            decoration: const InputDecoration(helperText: '请先在独立窗口中点选目标文本框。'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, value),
+              child: const Text('发送文字'),
+            ),
+          ],
+        ),
+      );
+      if (text == null || text.isEmpty || !mounted) return;
+      await refresh();
+      if (!mounted) return;
+      final liveWindow = _rows(status['windows'])
+          .where((w) => w['window_id'] == window['window_id'])
+          .firstOrNull;
+      final liveBinding = _rows(status['attached'])
+          .where(
+            (b) =>
+                b['window_id'] == window['window_id'] &&
+                b['lease'] == binding['lease'],
+          )
+          .firstOrNull;
+      if (liveWindow == null ||
+          liveBinding == null ||
+          !backgroundAllowed(op, liveWindow, liveBinding)) {
+        throw const RpcFailure('FORBIDDEN', '本窗口的后台操作授权已结束');
+      }
+      params['text'] = text;
+    } else if (op == 'close') {
       final ok = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -362,7 +462,14 @@ class _SeamlessState extends State<SeamlessWorkspace>
             contentPadding: EdgeInsets.zero,
             leading: const Icon(Icons.filter_none, color: primary),
             title: Text(toolTitle(w['title'], '共享窗口')),
-            subtitle: Text(toolTitle(w['app_name'], '远程应用')),
+            subtitle: Text(
+              [
+                toolTitle(w['app_name'], '远程应用'),
+                if (attached.containsKey(w['window_id']) &&
+                    backgroundAllowed('press', w, attached[w['window_id']]!))
+                  '可在独立窗口中直接点击控件',
+              ].join(' · '),
+            ),
             trailing: attached.containsKey(w['window_id'])
                 ? PopupMenuButton<String>(
                     tooltip: '管理独立窗口',
@@ -374,6 +481,15 @@ class _SeamlessState extends State<SeamlessWorkspace>
                         value: 'detach',
                         child: Text('移除本机窗口'),
                       ),
+                      if (backgroundAllowed(
+                        'set_text',
+                        w,
+                        attached[w['window_id']]!,
+                      ))
+                        const PopupMenuItem(
+                          value: 'set_text',
+                          child: Text('向已选文本框输入文字…'),
+                        ),
                       if (widget.mayControl && status['control'] == true)
                         for (final item in const {
                           'focus': '聚焦对方窗口',

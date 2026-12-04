@@ -333,6 +333,7 @@
                 "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/rd-host",
                 "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/rd-viewer",
                 "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/rd-screen-helper",
+                "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/rd-mirror-helper",
             );
             runOnlyForDeploymentPostprocessing = 0;
             shellPath = /bin/bash;

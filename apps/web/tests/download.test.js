@@ -25,17 +25,17 @@ test("recommend the matching platform and Windows installer architecture", () =>
   ]);
   check({ platform: "Windows" }, ["windows-x64", "windows-arm64"]);
   check({ platform: "macOS", architecture: "arm" }, ["macos"]);
-  check({ platform: "macOS", architecture: "x86" }, ["ios"]);
+  check({ platform: "macOS", architecture: "x86" }, ["macos"]);
   check({ platform: "iPhone" }, ["ios"]);
   check({ platform: "MacIntel", maxTouchPoints: 5 }, ["ios"]);
   check({ platform: "Linux aarch64", userAgent: "Android 14" }, ["android"]);
   check({ platform: "Linux x86_64" }, ["ios"]);
   check({}, []);
 });
-test("desktop Safari's compatibility token does not establish the Mac chip", () => {
+test("desktop Safari receives the Universal DMG without chip detection", () => {
   const hint = recommendation({
     platform: "MacIntel",
     userAgent: "Macintosh; Intel Mac OS X",
   });
-  assert.deepEqual(hint, { cards: ["macos"], label: "请核对芯片" });
+  assert.deepEqual(hint, { cards: ["macos"], label: "适合此设备" });
 });

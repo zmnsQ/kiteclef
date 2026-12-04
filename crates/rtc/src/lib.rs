@@ -131,6 +131,7 @@ fn requires_ready(label: &str) -> bool {
 
 #[derive(Default)]
 struct ReadyChannels {
+    tool_channels: Option<&'static [&'static str]>,
     base_only: bool,
     // A remote DCEP OPEN can beat the local control-message reader. At most one
     // candidate per named service is quarantined; no application can access it.
@@ -174,9 +175,13 @@ impl PeerConnectionEventHandler for Handler {
 
     async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
         let label = dc.label().await.unwrap_or_default();
-        let base_only = self.ready.lock().expect("ready channels").base_only;
+        let (base_only, tool) = {
+            let gate = self.ready.lock().expect("ready channels");
+            (gate.base_only, gate.tool_channels)
+        };
         let valid = (ALL_CHANNELS.contains(&label.as_str())
             || (!base_only && EXTENSION_CHANNELS.contains(&label.as_str())))
+            && tool.is_none_or(|labels| label == CTRL || labels.contains(&label.as_str()))
             && dc.protocol().await.is_ok_and(|v| v.is_empty())
             && dc.ordered().await.ok() == Some(!unreliable(&label))
             && dc.max_packet_life_time().await.ok() == Some(None)
@@ -184,14 +189,15 @@ impl PeerConnectionEventHandler for Handler {
                 == Some(if unreliable(&label) { Some(0) } else { None });
         if valid {
             let mut gate = self.ready.lock().expect("ready channels");
-            if requires_ready(&label) && gate.allowed.is_none() {
+            let gated = requires_ready(&label) || (tool.is_some() && label != CTRL);
+            if gated && gate.allowed.is_none() {
                 if let std::collections::hash_map::Entry::Vacant(slot) =
                     gate.early.entry(label.clone())
                 {
                     slot.insert(dc);
                     return;
                 }
-            } else if !requires_ready(&label)
+            } else if !gated
                 || (gate.receiver
                     && gate
                         .allowed
@@ -649,8 +655,22 @@ impl RtcEngine {
         wait_for(&mut self.connected_rx.clone(), self.connect_timeout).await
     }
 
-    /// Create the three protocol data channels (offerer side).
+    /// Narrow a new connection to control plus a single authenticated tool.
+    pub fn restrict_to_tool(&self, labels: &'static [&'static str]) {
+        self.ready.lock().expect("ready channels").tool_channels = Some(labels);
+    }
+
+    /// Create base channels needed for this connection (offerer side).
     pub async fn create_data_channels(&self) -> Result<()> {
+        let tool = self
+            .ready
+            .lock()
+            .expect("ready channels")
+            .tool_channels
+            .is_some();
+        if tool {
+            return self.create_channel(CTRL).await;
+        }
         for label in ALL_CHANNELS {
             self.create_channel(label).await?;
         }
@@ -663,11 +683,16 @@ impl RtcEngine {
         let rejected = {
             let mut gate = self.ready.lock().expect("ready channels");
             anyhow::ensure!(gate.allowed.is_none(), "ready channels already committed");
-            let allowed: Vec<String> = names
-                .iter()
-                .filter(|s| requires_ready(s))
-                .cloned()
-                .collect();
+            let allowed: Vec<String> = if let Some(labels) = gate.tool_channels {
+                anyhow::ensure!(names.len() == 1, "missing tool negotiation");
+                labels.iter().map(|s| s.to_string()).collect()
+            } else {
+                names
+                    .iter()
+                    .filter(|s| requires_ready(s))
+                    .cloned()
+                    .collect()
+            };
             let mut channels = self.channels.lock().expect("channels lock");
             let mut rejected = Vec::new();
             for (label, dc) in gate.early.drain() {
@@ -694,16 +719,18 @@ impl RtcEngine {
                 && !self.ready.lock().expect("ready channels").base_only,
             "unsupported extension channel"
         );
-        if requires_ready(label) {
+        {
             let gate = self.ready.lock().expect("ready channels");
-            anyhow::ensure!(
-                !gate.receiver
-                    && gate
-                        .allowed
-                        .as_ref()
-                        .is_some_and(|names| names.iter().any(|n| n == label)),
-                "extension not negotiated"
-            );
+            if requires_ready(label) || gate.tool_channels.is_some() {
+                anyhow::ensure!(
+                    !gate.receiver
+                        && gate
+                            .allowed
+                            .as_ref()
+                            .is_some_and(|names| names.iter().any(|n| n == label)),
+                    "extension not negotiated"
+                );
+            }
         }
         self.create_channel(label).await
     }

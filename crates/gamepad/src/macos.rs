@@ -10,7 +10,10 @@ extern "C" {
         id_len: usize,
         name: *mut std::ffi::c_char,
         name_len: usize,
-    );
+        category: *mut std::ffi::c_char,
+        category_len: usize,
+    ) -> bool;
+    fn rd_unmapped_pads(out: *mut UnmappedPad, capacity: usize) -> usize;
     fn rd_pad_poll_events();
     fn rd_pad_start_sampling(pad: *mut c_void);
     fn rd_pad_poll(pad: *mut c_void, state: *mut PadState) -> bool;
@@ -33,15 +36,22 @@ impl PhysicalPad {
         unsafe { rd_pad_start_sampling(self.0.as_ptr()) }
     }
     pub fn description(&self) -> (String, String) {
+        let (id, name, _, _) = self.details();
+        (id, name)
+    }
+    pub(super) fn details(&self) -> (String, String, String, bool) {
         let mut id = [0; 64];
         let mut name = [0; 256];
+        let mut category = [0; 128];
         unsafe {
-            rd_pad_describe(
+            let usable = rd_pad_describe(
                 self.0.as_ptr(),
                 id.as_mut_ptr(),
                 id.len(),
                 name.as_mut_ptr(),
                 name.len(),
+                category.as_mut_ptr(),
+                category.len(),
             );
             (
                 std::ffi::CStr::from_ptr(id.as_ptr())
@@ -50,6 +60,10 @@ impl PhysicalPad {
                 std::ffi::CStr::from_ptr(name.as_ptr())
                     .to_string_lossy()
                     .into_owned(),
+                std::ffi::CStr::from_ptr(category.as_ptr())
+                    .to_string_lossy()
+                    .into_owned(),
+                usable,
             )
         }
     }
@@ -80,4 +94,34 @@ impl Drop for PhysicalPad {
             rd_pad_release(self.0.as_ptr());
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UnmappedPad {
+    id: u64,
+    vendor: u16,
+    name: [std::ffi::c_char; 256],
+}
+pub(super) fn unmapped_devices() -> Vec<crate::runtime::Device> {
+    let mut entries = [UnmappedPad {
+        id: 0,
+        vendor: 0,
+        name: [0; 256],
+    }; SLOTS];
+    let n = unsafe { rd_unmapped_pads(entries.as_mut_ptr(), entries.len()) }.min(entries.len());
+    entries[..n]
+        .iter()
+        .map(|entry| {
+            let name = unsafe { std::ffi::CStr::from_ptr(entry.name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            crate::runtime::Device {
+                id: format!("hid:{}", entry.id),
+                family: crate::runtime::family(&name, "", entry.vendor),
+                name,
+                usable: false,
+            }
+        })
+        .collect()
 }

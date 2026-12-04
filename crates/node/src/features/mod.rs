@@ -18,6 +18,7 @@ use tokio::{
 use uuid::Uuid;
 
 pub(super) struct Grants {
+    pub(super) pad_reports: bool,
     values: watch::Sender<Vec<String>>,
     file_epoch: Arc<AtomicU32>,
     input_epoch: Arc<AtomicU32>,
@@ -26,6 +27,7 @@ impl Grants {
     pub(super) fn new(initial: Vec<String>) -> Self {
         Self {
             values: watch::channel(initial).0,
+            pad_reports: false,
             file_epoch: Arc::new(AtomicU32::new(0)),
             input_epoch: Arc::new(AtomicU32::new(0)),
         }
@@ -43,6 +45,7 @@ mod ports;
 mod seamless;
 mod terminal;
 mod usb;
+pub(super) use seamless::local_background_apps;
 pub(crate) use terminal::Registry as TerminalRegistry;
 pub(super) use usb::devices as usb_devices;
 
@@ -60,7 +63,7 @@ pub(super) fn family(method: &str) -> Option<&'static str> {
     }
 }
 
-fn channels(feature: &str) -> &'static [&'static str] {
+pub(super) fn channels(feature: &str) -> &'static [&'static str] {
     match feature {
         "files" => &["rd.fs.v1", "rd.fs.data.v1"],
         "ports" => &["rd.ports.v1", "rd.ports.data.v1"],
@@ -80,6 +83,10 @@ struct FeatureContext {
     terminal_registry: Arc<TerminalRegistry>,
     peer_key_version: u32,
     persistent_peer: bool,
+    account_capability: bool,
+    pad_reports: bool,
+    gamepad_auto: watch::Receiver<bool>,
+    resources: Option<crate::capability::GrantStore>,
     grants: watch::Receiver<Vec<String>>,
     file_epoch: Arc<AtomicU32>,
     input_epoch: Arc<AtomicU32>,
@@ -163,6 +170,15 @@ impl Features {
                 terminal_registry: opts.login.terminal_registry.clone(),
                 peer_key_version: opts.version,
                 persistent_peer: opts.persistent_peer,
+                pad_reports: grants.pad_reports,
+                gamepad_auto: opts.login.gamepad_auto.subscribe(),
+                account_capability: opts.persistent_peer && opts.capability.is_some(),
+                resources: opts
+                    .login
+                    .incoming_file
+                    .as_deref()
+                    .filter(|_| opts.persistent_peer && opts.capability.is_some() && opts.host)
+                    .map(|path| crate::capability::GrantStore::new(path, opts.peer, &opts.public)),
                 grants: grants.values.subscribe(),
                 file_epoch: grants.file_epoch.clone(),
                 input_epoch: grants.input_epoch.clone(),

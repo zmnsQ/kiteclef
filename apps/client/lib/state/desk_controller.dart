@@ -1,5 +1,8 @@
 import '../rpc/native_media.dart';
 import 'device_names.dart';
+import 'desk_notice.dart';
+
+export 'desk_notice.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -7,6 +10,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../rpc/node_rpc_client.dart';
+
+part 'tool_sessions.dart';
 
 typedef NodeStarter = Future<NodeTransport> Function(NodeConfig);
 const allScopes = [
@@ -18,8 +23,15 @@ const allScopes = [
   'file.read',
   'file.write',
 ];
-const requestableScopes = [...allScopes, 'terminal', 'seamless'];
+const requestableScopes = [...allScopes, 'terminal', 'seamless', 'ports'];
+const capabilityLabels = {'files': '文件传输', 'ports': '端口映射', 'seamless': '融合桌面'};
+const capabilityScopes = <String, Set<String>>{
+  'files': {'file.read', 'file.write'},
+  'ports': {'ports'},
+  'seamless': {'seamless'},
+};
 const scopeNames = {
+  'ports': '端口映射',
   'terminal': '远程终端',
   'seamless': '融合桌面',
   'view': '画面',
@@ -102,12 +114,114 @@ class Preview {
   final Uint8List bytes;
 }
 
+enum AccountRecovery { idle, checking, offline, expired }
+
 class DeskController extends ChangeNotifier {
   DeskController({NodeStarter? starter, NodeConfig? initial})
     : start = starter ?? NodeRpcClient.start,
       config = initial ?? NodeConfig.local();
   final NodeStarter start;
   final NodeConfig config;
+  final _tools = <(String, String), _ToolDesk>{};
+  final _early = <String, List<NodeEvent>>{};
+  List<DeskController> get toolSessions => List.unmodifiable(_tools.values);
+
+  DeskController deviceTool(String peer, String capability) {
+    if (!signedIn ||
+        peer.isEmpty ||
+        !capabilityScopes.containsKey(capability)) {
+      throw const RpcFailure('FORBIDDEN', '此账号无法打开设备工具');
+    }
+    final key = (peer, capability);
+    if (!_tools.containsKey(key) && _tools.length >= 16) {
+      final idle = _tools.entries.where((e) => !e.value._hasVisit).firstOrNull;
+      if (idle == null) throw const RpcFailure('CONFLICT', '活动工具已达上限');
+      _tools.remove(idle.key)?.dispose();
+    }
+    final tool = _tools.putIfAbsent(
+      key,
+      () => _ToolDesk(this, peer, capability),
+    );
+    tool.syncOwner();
+    return tool;
+  }
+
+  void _clearTools() {
+    _early.clear();
+    final retired = _tools.values.toList();
+    _tools.clear();
+    for (final tool in retired) {
+      tool._resetSession();
+      tool.invite = null;
+      tool.identity = null;
+      tool.changed();
+      tool.dispose();
+    }
+  }
+
+  // The subscription on the authenticated node is unique. Bind early DTLS
+  // notifications to their RPC's returned sid before updating any workspace.
+  void _dispatch(NodeEvent e) {
+    final id = e.data['sid'];
+    if (id is! String) {
+      _handle(e);
+      return;
+    }
+    final kind = e.data['capability'], remote = e.data['peer_id'];
+    if (e.method == 'session.invited' && kind is String) {
+      if (signedIn &&
+          e.data['same_account'] == true &&
+          e.data['grant_id'] == null &&
+          remote is String &&
+          capabilityScopes.containsKey(kind)) {
+        final tool = deviceTool(remote, kind);
+        tool._handle(e);
+      }
+      return;
+    }
+    for (final tool in _tools.values) {
+      if (tool.sid == id || tool.invite?['sid'] == id) {
+        tool.syncOwner();
+        tool._handle(e);
+        return;
+      }
+    }
+    if (id == sid || id == invite?['sid'] || e.method == 'session.invited') {
+      _handle(e);
+      return;
+    }
+    if (_closedSids.contains(id)) return;
+    if ((connecting && sid == null ||
+            _tools.values.any((t) => t.connecting && t.sid == null)) &&
+        const {
+          'dtls.verified',
+          'session.ready',
+          'session.closed',
+          'session.permissions.changed',
+          'engine',
+          'session.display_capabilities',
+        }.contains(e.method)) {
+      if (_early.length == 16 && !_early.containsKey(id)) {
+        _early.remove(_early.keys.first);
+      }
+      final batch = _early.putIfAbsent(id, () => []);
+      if (batch.length < 20) batch.add(e);
+      return;
+    }
+    // No session owns this id. Only pre-invite diagnostics are actionable.
+    if (e.method == 'session.incoming_failed') _handle(e);
+  }
+
+  void _claimPending(String id) {
+    for (final e in _early.remove(id) ?? const <NodeEvent>[]) {
+      _dispatch(e);
+    }
+    if (!(connecting && sid == null) &&
+        !_tools.values.any((t) => t.connecting && t.sid == null)) {
+      _early.clear();
+    }
+  }
+
   NodeTransport? _node;
   NodeTransport? _challengeNode;
   Obj? loginChallenge;
@@ -116,6 +230,27 @@ class DeskController extends ChangeNotifier {
   Timer? _restoreTimer;
   int _restoreDelay = 2;
   bool get awaitingRestore => _restoreTimer != null;
+  AccountRecovery _recovery = AccountRecovery.idle;
+  String? _cachedAccountEmail;
+  AccountRecovery get accountRecovery => _recovery;
+  bool get recoveringAccount =>
+      _recovery == AccountRecovery.checking ||
+      _recovery == AccountRecovery.offline;
+  String get accountStatus => switch (_recovery) {
+    AccountRecovery.checking => '正在恢复登录…',
+    AccountRecovery.offline when _cachedAccountEmail != null => '账号离线 · 正在重连',
+    AccountRecovery.offline => '服务暂时不可用 · 正在重连',
+    AccountRecovery.expired => '登录已过期',
+    AccountRecovery.idle => signedIn ? '已登录' : '登录账号',
+  };
+
+  void prepareAccountRestore() {
+    if (config.bidirectional &&
+        !authenticated &&
+        _recovery == AccountRecovery.idle) {
+      _recovery = AccountRecovery.checking;
+    }
+  }
 
   void _retryRestore() {
     if (_disposed || !_restoreEnabled || _signingOut || signedIn) return;
@@ -185,8 +320,14 @@ class DeskController extends ChangeNotifier {
     _restoreEnabled = true;
     _restoreTimer?.cancel();
     _restoreTimer = null;
+    if (_recovery != AccountRecovery.offline) {
+      _recovery = AccountRecovery.checking;
+    }
     await _establish(guest: false, restore: true);
-    if (!_disposed && attempt == _identityAttempt && !authenticated) {
+    if (!_disposed &&
+        attempt == _identityAttempt &&
+        !authenticated &&
+        !recoveringAccount) {
       await startGuest();
     }
   }
@@ -198,7 +339,7 @@ class DeskController extends ChangeNotifier {
           _ => null,
         };
   StreamSubscription<NodeEvent>? _sub;
-  final notices = StreamController<String>.broadcast();
+  final notices = StreamController<DeskNotice>.broadcast();
   final sound = StreamController<Uint8List>.broadcast();
   final toolEvents = StreamController<NodeEvent>.broadcast(sync: true);
   Obj seamlessStatus = {}, terminalStatus = {};
@@ -226,10 +367,15 @@ class DeskController extends ChangeNotifier {
     final current = await call('config.get');
     if (stamp != _epoch || !authenticated) return;
     final prefs = Map<String, dynamic>.from(current['preferences']);
-    prefs['desktop_settings'] = {
-      ...?prefs['desktop_settings'] as Map?,
-      key: value,
-    };
+    final settings = Map<String, dynamic>.from(
+      prefs['desktop_settings'] as Map? ?? {},
+    );
+    if (value == null) {
+      settings.remove(key);
+    } else {
+      settings[key] = value;
+    }
+    prefs['desktop_settings'] = settings;
     final response = await call('config.put', {
       'expected_revision': current['revision'],
       'preferences': prefs,
@@ -245,8 +391,49 @@ class DeskController extends ChangeNotifier {
   List<Obj>? profileFormats;
   bool extendedProfiles = false;
   bool remoteVirtualDisplay = false, virtualDisplayAuthorized = false;
-  Obj? appliedRemoteProfile;
+  Obj? appliedRemoteProfile, nativeDisplaySize;
+  int maxProfileBitrate = 120000000;
+  String? virtualDisplayPlatform, appliedBitrateMode;
+  List<Obj> mirrorProfiles = [];
+  bool manualBitrate = false;
+  String? profileSwitchError;
+  Timer? _profileReply;
+  bool get awaitingProfile => _profileReply != null;
+
+  Future<void> requestProfile(Obj request) async {
+    if (awaitingProfile) return;
+    final session = sid;
+    profileSwitchError = null;
+    _profileReply = Timer(const Duration(seconds: 45), () {
+      _profileReply = null;
+      profileSwitchError = '主机还未确认切换。请查看实际画面分辨率，再试一次。';
+      changed();
+    });
+    changed();
+    try {
+      await active('media.profile.request', request);
+    } catch (_) {
+      if (sid == session) {
+        _profileReply?.cancel();
+        _profileReply = null;
+        changed();
+      }
+      rethrow;
+    }
+  }
+
   void _displayCapabilities(Obj p) {
+    virtualDisplayPlatform = p['virtual_display_platform'] as String?;
+    mirrorProfiles = (p['mirror_profiles'] as List? ?? const [])
+        .whereType<Obj>()
+        .toList();
+    manualBitrate = (p['bitrate_modes'] as List? ?? const []).contains(
+      'manual',
+    );
+    maxProfileBitrate = p['max_bitrate'] as int? ?? 120000000;
+    nativeDisplaySize = p['native_display_size'] is Obj
+        ? p['native_display_size'] as Obj
+        : null;
     remoteProfiles = p['remote_profiles'] == true;
     profileFormats = p['profile_formats'] is List
         ? (p['profile_formats'] as List).whereType<Obj>().toList()
@@ -332,7 +519,11 @@ class DeskController extends ChangeNotifier {
     return display is String && display.trim().isNotEmpty ? display : '远端设备';
   }
 
-  bool get hasInbound => isSessionHost && sid != null && (ready || connecting);
+  bool get hasInbound =>
+      sessionCapability == null &&
+      isSessionHost &&
+      sid != null &&
+      (ready || connecting);
   bool get canLockHostInputs =>
       canLockInput && _hostCapabilities['input'] == true;
   bool get canMuteHost =>
@@ -533,7 +724,7 @@ class DeskController extends ChangeNotifier {
   String? sid, peer;
   Set<String> sessionExtensions = {};
   Set<String> _pendingPortRequests = {};
-  Obj micStatus = {};
+  Obj micStatus = {}, gamepadStatus = {};
   Set<String> scopes = {};
   bool connecting = false,
       ready = false,
@@ -545,15 +736,23 @@ class DeskController extends ChangeNotifier {
   List<String> get diagnostics => _node?.diagnostics ?? const [];
   bool get authenticated => identity != null;
   bool get signedIn => authenticated && identity!['guest'] != true;
-  bool get isGuest => !signedIn;
+  bool get isGuest => identity?['guest'] == true;
   bool guestStarting = false;
   bool _guestReconnecting = false;
   bool get guestReconnecting => authenticated && isGuest && _guestReconnecting;
   bool get signalingOnline => authenticated && !guestReconnecting;
   String? guestError;
   int _identityAttempt = 0;
-  bool get _hasVisit => invite != null || sid != null || connecting;
-  String? sessionRole;
+  bool get _hasVisit =>
+      invite != null ||
+      sid != null ||
+      connecting ||
+      _tools.values.any((t) => t._hasVisit);
+  String? sessionRole, sessionCapability;
+  int sessionAttempt = 0;
+  Set<String> accountCapabilities = {};
+  bool? gamepadAuto;
+  bool supportsAccountCapabilities = false;
   bool get isSessionHost =>
       sessionRole == 'host' ||
       (sessionRole == null && !config.bidirectional && config.host);
@@ -574,7 +773,8 @@ class DeskController extends ChangeNotifier {
     final key = paired(device);
     if (key == null) return;
     if ((peer == device && (ready || connecting)) ||
-        invite?['peer_id'] == device) {
+        invite?['peer_id'] == device ||
+        _tools.values.any((t) => t.boundPeer == device && t._hasVisit)) {
       throw const RpcFailure('CONFLICT', '请先结束与此设备的会话或访问请求');
     }
     final stamp = _epoch;
@@ -593,8 +793,8 @@ class DeskController extends ChangeNotifier {
     }
   }
 
-  void alert(String msg) {
-    if (!_disposed) notices.add(msg);
+  void alert(String msg, {NoticeKind kind = NoticeKind.info}) {
+    if (!_disposed) notices.add(DeskNotice(msg, kind: kind, sessionId: sid));
   }
 
   void changed() {
@@ -607,6 +807,7 @@ class DeskController extends ChangeNotifier {
     openToolOnConnect = null;
     openFilesOnConnect = false;
     sessionRole = null;
+    sessionCapability = null;
     peerDisplayName = null;
     inboundStarted = null;
     approvedScopes.clear();
@@ -623,6 +824,7 @@ class DeskController extends ChangeNotifier {
     sessionExtensions = {};
     _pendingPortRequests.clear();
     micStatus = {};
+    gamepadStatus = {};
     seamlessStatus = {};
     terminalStatus = {};
     preview.value = null;
@@ -639,6 +841,10 @@ class DeskController extends ChangeNotifier {
     proof = {};
     _displayCapabilities({});
     appliedRemoteProfile = null;
+    appliedBitrateMode = null;
+    profileSwitchError = null;
+    _profileReply?.cancel();
+    _profileReply = null;
     for (final entry in transfers.entries) {
       transferHistory[entry.key] = {
         ...entry.value,
@@ -754,6 +960,7 @@ class DeskController extends ChangeNotifier {
         !config.bidirectional ||
         signedIn ||
         busy ||
+        recoveringAccount ||
         (!force && (guestStarting || authenticated))) {
       return;
     }
@@ -769,6 +976,7 @@ class DeskController extends ChangeNotifier {
   Future<void> login() async {
     if (_disposed ||
         (busy && !_restoring) ||
+        recoveringAccount ||
         signedIn ||
         loginChallenge != null) {
       return;
@@ -819,7 +1027,7 @@ class DeskController extends ChangeNotifier {
     changed();
     NodeTransport? candidate;
     StreamSubscription<NodeEvent>? events;
-    var installed = false;
+    var installed = false, restoredCandidate = false;
     final pending = <NodeEvent>[];
     bool current() => !_disposed && attempt == _identityAttempt;
     try {
@@ -844,8 +1052,15 @@ class DeskController extends ChangeNotifier {
       if (!current()) return;
       events = node.events.listen((event) {
         if (_disposed) return;
+        if (current() &&
+            restore &&
+            !installed &&
+            event.method == 'auth.restoring') {
+          _cachedAccountEmail = event.data['email'] as String?;
+          return;
+        }
         if (installed) {
-          if (identical(_node, node)) _handle(event);
+          if (identical(_node, node)) _dispatch(event);
         } else if (current() &&
             event.method != 'presence' &&
             pending.length < 32) {
@@ -861,10 +1076,18 @@ class DeskController extends ChangeNotifier {
           : 'login';
       final me = await node.call(method, params);
       if (!current()) return;
-      if (restore && me['restored'] != true) {
+      if (restore && me['restored'] is! bool) {
+        throw const RpcFailure('PROTOCOL', '登录恢复响应格式错误');
+      }
+      if (restore && me['restored'] == false) {
+        _recovery = _cachedAccountEmail == null
+            ? AccountRecovery.idle
+            : AccountRecovery.expired;
+        _cachedAccountEmail = null;
         _stopRestoreRetry();
         return;
       }
+      restoredCandidate = restore;
       if (method == 'login' && me['mfa_required'] == true) {
         if (me['challenge_id'] is! String ||
             (me['challenge_id'] as String).isEmpty ||
@@ -935,8 +1158,16 @@ class DeskController extends ChangeNotifier {
           : config.host;
       sameAccountApproval = 'ask';
       autoScopes = {'view'};
+      accountCapabilities = {};
+      gamepadAuto = null;
+      supportsAccountCapabilities = false;
       _readIncomingPolicy(me);
-      if (!guest) _stopRestoreRetry();
+      if (!guest) {
+        _recovery = AccountRecovery.idle;
+        _cachedAccountEmail = null;
+        _restoreEnabled = config.bidirectional;
+        _stopRestoreRetry();
+      }
       identity = me;
       if (restore && me['email'] is String) config.email = me['email'];
       _guestReconnecting = false;
@@ -945,7 +1176,7 @@ class DeskController extends ChangeNotifier {
       _refreshDeviceNames();
       guestError = null;
       for (final event in pending) {
-        _handle(event);
+        _dispatch(event);
       }
       changed();
       if (!guest && signedIn) {
@@ -962,14 +1193,21 @@ class DeskController extends ChangeNotifier {
         } else if (!restore) {
           error = e.toString();
           if (e is RpcFailure) verificationRetryAfter = e.retryAfter;
+        } else if (!restoredCandidate &&
+            e is RpcFailure &&
+            (e.code == 'METHOD_NOT_FOUND' ||
+                e.message.contains('unknown method'))) {
+          _recovery = AccountRecovery.idle;
+          _cachedAccountEmail = null;
+          _stopRestoreRetry();
         } else if (e is RpcFailure &&
-            !e.message.contains('unknown method') &&
-            const {
-              'UNAVAILABLE',
-              'OFFLINE',
-              'CLOSED',
-              'TIMEOUT',
-            }.contains(e.code)) {
+            e.code == 'UNAUTHENTICATED' &&
+            !restoredCandidate) {
+          _recovery = AccountRecovery.expired;
+          _cachedAccountEmail = null;
+          _stopRestoreRetry();
+        } else {
+          _recovery = AccountRecovery.offline;
           _retryRestore();
         }
       }
@@ -1001,6 +1239,16 @@ class DeskController extends ChangeNotifier {
   }
 
   void _readIncomingPolicy(Obj value) {
+    if (value['gamepad_auto'] case final bool automatic) {
+      gamepadAuto = automatic;
+    }
+    if (value['account_capabilities'] case final List caps) {
+      supportsAccountCapabilities = true;
+      accountCapabilities = caps
+          .whereType<String>()
+          .where(capabilityLabels.containsKey)
+          .toSet();
+    }
     if (value['same_account_approval'] case 'auto' || 'ask') {
       sameAccountApproval = value['same_account_approval'] as String;
     }
@@ -1013,13 +1261,24 @@ class DeskController extends ChangeNotifier {
   }
 
   Future<void> setAllowIncoming(bool enabled) => _setIncoming(enabled: enabled);
-  Future<void> setIncomingPolicy({String? approval, Set<String>? scopes}) =>
-      _setIncoming(approval: approval, permissions: scopes);
+  Future<void> setIncomingPolicy({
+    String? approval,
+    Set<String>? scopes,
+    Set<String>? capabilities,
+    bool? gamepad,
+  }) => _setIncoming(
+    gamepad: gamepad,
+    approval: approval,
+    permissions: scopes,
+    capabilities: capabilities,
+  );
 
   Future<void> _setIncoming({
     bool? enabled,
     String? approval,
     Set<String>? permissions,
+    Set<String>? capabilities,
+    bool? gamepad,
   }) async {
     if (!authenticated) throw const RpcFailure('CLOSED', '请先登录');
     if (changingIncoming) throw const RpcFailure('CONFLICT', '正在更新入站设置');
@@ -1031,7 +1290,18 @@ class DeskController extends ChangeNotifier {
             !permissions.every(allScopes.contains))) {
       throw const RpcFailure('INVALID_MESSAGE', '请检查自动连接的权限');
     }
-    if ((enabled == null || enabled == allowIncoming) &&
+    if (capabilities != null &&
+        (!supportsAccountCapabilities ||
+            !capabilities.every(capabilityLabels.containsKey))) {
+      throw const RpcFailure('UNAVAILABLE', '节点不支持此工具访问设置');
+    }
+    if (gamepad != null && gamepadAuto == null) {
+      throw const RpcFailure('UNAVAILABLE', '节点不支持手柄自动映射');
+    }
+    if ((gamepad == null || gamepad == gamepadAuto) &&
+        (capabilities == null ||
+            setEquals(capabilities, accountCapabilities)) &&
+        (enabled == null || enabled == allowIncoming) &&
         (approval == null || approval == sameAccountApproval) &&
         (permissions == null || setEquals(permissions, autoScopes))) {
       return;
@@ -1046,11 +1316,22 @@ class DeskController extends ChangeNotifier {
       final result = await call('incoming.set', {
         'enabled': ?enabled,
         'same_account_approval': ?approval,
+        'gamepad_auto': ?gamepad,
+        if (capabilities != null) 'account_capabilities': capabilities.toList(),
         if (permissions != null)
           'auto_scopes': allScopes.where(permissions.contains).toList(),
       });
       if (stamp != _epoch) return;
       if (result['enabled'] is! bool ||
+          (gamepad != null && result['gamepad_auto'] != gamepad) ||
+          (capabilities != null &&
+              (result['account_capabilities'] is! List ||
+                  !setEquals(
+                    capabilities,
+                    (result['account_capabilities'] as List)
+                        .whereType<String>()
+                        .toSet(),
+                  ))) ||
           (enabled != null && result['enabled'] != enabled) ||
           (approval != null && result['same_account_approval'] != approval) ||
           (permissions != null &&
@@ -1113,6 +1394,7 @@ class DeskController extends ChangeNotifier {
     required bool fallback,
     String? approval,
     String? grantId,
+    String? capability,
   }) async {
     if (!signedIn && approval == null) {
       throw const RpcFailure('UNAUTHENTICATED', '请先登录再发起远控');
@@ -1134,6 +1416,10 @@ class DeskController extends ChangeNotifier {
     final epoch = _epoch;
     final expectedRole = approval == null ? 'viewer' : 'host';
     sessionRole = expectedRole;
+    sessionCapability =
+        capability ??
+        (approval != null ? (invite?['capability'] as String?) : null);
+    sessionAttempt++;
     if (approval != null) {
       peerDisplayName = invite?['peer_name'] as String?;
       inboundStarted = DateTime.now();
@@ -1151,6 +1437,10 @@ class DeskController extends ChangeNotifier {
     proof = {};
     _displayCapabilities({});
     appliedRemoteProfile = null;
+    appliedBitrateMode = null;
+    profileSwitchError = null;
+    _profileReply?.cancel();
+    _profileReply = null;
     error = null;
     if (approval != null) sid = approval;
     changed();
@@ -1159,6 +1449,7 @@ class DeskController extends ChangeNotifier {
         'peer_id': device,
         'pinned_key': ?key,
         'scopes': grants.toList(),
+        'capability': ?sessionCapability,
         'preferred': mode,
         'allow_fallback': fallback,
         'sid': ?approval,
@@ -1170,6 +1461,7 @@ class DeskController extends ChangeNotifier {
       }
       sid = res['sid'] as String;
       invite = null;
+      _claimPending(sid!);
     } catch (e) {
       if (epoch == _epoch) _resetSession();
       if (e is RpcFailure && e.code == 'IDENTITY_MISMATCH') {
@@ -1312,18 +1604,20 @@ class DeskController extends ChangeNotifier {
       case 'node.exit':
       case 'signal.closed':
         if (identity != null) {
-          error = p['reason']?.toString() ?? '信令已断开，请重新登录';
+          error = p['reason']?.toString() ?? '服务连接已中断';
           final recover = signedIn && _restoreEnabled && !_signingOut;
           final attempt = _identityAttempt + 1;
           unawaited(
-            disconnectIdentity(keepError: true).then((_) {
+            disconnectIdentity(keepError: true, recoverAccount: recover).then((
+              _,
+            ) {
               if (recover && attempt == _identityAttempt) _retryRestore();
             }),
           );
         }
         return;
       case 'pairing.mismatch':
-        alert('这台设备的身份已变化，连接已停止。');
+        alert('这台设备的身份已变化，连接已停止。', kind: NoticeKind.error);
         return;
       case 'presence':
         final device = devices
@@ -1332,12 +1626,25 @@ class DeskController extends ChangeNotifier {
         if (device == null) {
           if (authenticated) {
             unawaited(
-              refresh().catchError((Object e) => alert(userActionError(e))),
+              refresh().catchError(
+                (Object e) => alert(userActionError(e), kind: NoticeKind.error),
+              ),
             );
           }
         } else {
           device['presence'] = p['state'];
           changed();
+        }
+        return;
+      case 'session.incoming_failed':
+        if (id != null && p['role'] == 'host' && !_closedSids.contains(id)) {
+          _rememberClosed(id);
+          alert(
+            p['reason'] == 'host_screen_permission'
+                ? '本机无法共享屏幕，请检查屏幕录制权限和显示器，再让对方重新连接。'
+                : '本机暂时无法接受远控，请检查连接状态后重试。',
+            kind: NoticeKind.error,
+          );
         }
         return;
       case 'session.invited':
@@ -1353,6 +1660,8 @@ class DeskController extends ChangeNotifier {
         if (p['approval_policy'] == 'auto' && config.bidirectional) {
           final granted = p['granted_scopes'];
           final requested = p['scopes'];
+          final tool = p['capability'];
+          final toolScopes = capabilityScopes[tool];
           final eligible =
               signedIn &&
               p['same_account'] == true &&
@@ -1360,11 +1669,16 @@ class DeskController extends ChangeNotifier {
               sameAccountApproval == 'auto' &&
               p['peer_id'] is String &&
               granted is List &&
-              granted.contains('view') &&
               requested is List &&
-              granted.every(
-                (v) => autoScopes.contains(v) && requested.contains(v),
-              );
+              granted.isNotEmpty &&
+              granted.every(requested.contains) &&
+              (tool == null
+                  ? granted.contains('view') &&
+                        granted.every(autoScopes.contains)
+                  : accountCapabilities.contains(tool) &&
+                        toolScopes != null &&
+                        granted.every(toolScopes.contains) &&
+                        requested.every(toolScopes.contains));
           if (!eligible) {
             _rememberClosed(id);
             unawaited(
@@ -1373,7 +1687,7 @@ class DeskController extends ChangeNotifier {
                 'generation': 1,
               }).catchError((Object _) => <String, dynamic>{}),
             );
-            alert('本次连接超出本机允许的范围，已中止');
+            alert('本次连接超出本机允许的范围，已中止', kind: NoticeKind.error);
             return;
           }
           _resetSession();
@@ -1381,6 +1695,8 @@ class DeskController extends ChangeNotifier {
           peer = p['peer_id'] as String;
           _pendingPeerKey = p['peer_key'] as String?;
           sessionRole = 'host';
+          sessionAttempt++;
+          sessionCapability = tool as String?;
           peerDisplayName = p['peer_name'] as String?;
           inboundStarted = DateTime.now();
           scopes = Set<String>.from(granted);
@@ -1417,7 +1733,18 @@ class DeskController extends ChangeNotifier {
       case 'session.closed':
         _rememberClosed(id);
         _resetSession();
-        alert(_disconnectMessage(p));
+        alert(
+          _disconnectMessage(p),
+          kind: switch (p['reason']) {
+            'user' || 'peer closed or declined' => NoticeKind.info,
+            'ice_failed' ||
+            'media_capture_failed' ||
+            'format_mismatch' ||
+            'transport' ||
+            'signaling closed' => NoticeKind.error,
+            _ => NoticeKind.warning,
+          },
+        );
         break;
       case 'dtls.verified':
         proof = {...p};
@@ -1458,11 +1785,32 @@ class DeskController extends ChangeNotifier {
         _displayCapabilities(p);
         break;
       case 'media.profile.result':
-        if (p['applied'] == true && p['profile'] is Obj) {
+        _profileReply?.cancel();
+        _profileReply = null;
+        final ok = p['applied'] == true;
+        if (ok && p['profile'] is Obj) {
           appliedRemoteProfile = {...p['profile']};
-          changed();
+          appliedBitrateMode = p['bitrate_mode'] as String?;
         }
-        alert(p['applied'] == true ? '画质已切换' : '当前屏幕或编码器暂不能应用此档位');
+        final reason = p['reason']?.toString() ?? '';
+        profileSwitchError = ok
+            ? null
+            : switch (reason) {
+                _ when reason.contains('privacy') => '请先关闭主机防窥，或等待上一次切换完成。',
+                _ when reason.contains('CONFLICT') => '主机仍在处理上一次切换，请稍后再试。',
+                _ when reason.contains('screen source') =>
+                  '本场使用演示画面，请在主机开启真实屏幕采集。',
+                _
+                    when reason.contains('negotiated') ||
+                        reason.contains('signed invitation') =>
+                  '本场没有协商该档位，请重新连接后再试。',
+                _ => '当前屏幕或编码器暂不能应用此档位。',
+              };
+        changed();
+        alert(
+          ok ? '画质已切换' : profileSwitchError!,
+          kind: ok ? NoticeKind.success : NoticeKind.warning,
+        );
         return;
       case 'ports.changed':
         if (!ready || !sessionExtensions.contains('ports')) return;
@@ -1474,11 +1822,11 @@ class DeskController extends ChangeNotifier {
             .toSet();
         final hasNew = pending.difference(_pendingPortRequests).isNotEmpty;
         _pendingPortRequests = pending;
-        if (hasNew) alert('对方申请端口映射，请在「端口映射」中确认');
+        if (hasNew) alert('对方申请端口映射，请在「端口映射」中确认', kind: NoticeKind.access);
         return;
       case 'usb.changed':
         if (ready && sessionExtensions.contains('usb') && p['request'] is Map) {
-          alert('对方申请使用 USB 设备，请在「外设管理」中确认');
+          alert('对方申请使用 USB 设备，请在「外设管理」中确认', kind: NoticeKind.access);
         }
         return;
       case 'seamless.changed':
@@ -1507,10 +1855,23 @@ class DeskController extends ChangeNotifier {
           toolEvents.add(e);
         }
         return;
+      case 'gamepad.status':
+        if (!ready ||
+            !sessionExtensions.contains('avinput') ||
+            !scopes.contains('input')) {
+          return;
+        }
+        gamepadStatus = {...p};
+        break;
       case 'mic.status':
         micStatus = {...p};
         break;
       case 'session.ready':
+        if (p['capability'] != sessionCapability) {
+          unawaited(disconnect().catchError((_) {}));
+          alert('会话用途与请求不一致，连接已停止。', kind: NoticeKind.error);
+          return;
+        }
         sessionExtensions = (p['extensions'] as List? ?? [])
             .whereType<String>()
             .toSet();
@@ -1551,7 +1912,7 @@ class DeskController extends ChangeNotifier {
               ..clear()
               ..addAll(scopes);
           }
-          if (isSessionHost) {
+          if (isSessionHost && sessionCapability == null) {
             inboundStarted = DateTime.now();
             unawaited(_readHostState(id, readGrants: !permissionControlsReady));
           }
@@ -1579,7 +1940,7 @@ class DeskController extends ChangeNotifier {
               p['height'] as int?,
             );
           } on FormatException {
-            alert('节点返回了无效的图像');
+            alert('节点返回了无效的图像', kind: NoticeKind.error);
           }
         }
         return;
@@ -1603,7 +1964,7 @@ class DeskController extends ChangeNotifier {
         inputEcho = {...p};
         break;
       case 'file.offered':
-        alert('收到文件「${p['name']}」，请在文件面板确认');
+        alert('收到文件「${p['name']}」，请在文件面板确认', kind: NoticeKind.file);
         transfers[p['file_id']] = {
           ...p,
           'inbound': true,
@@ -1676,7 +2037,14 @@ class DeskController extends ChangeNotifier {
   }
 
   // Transport shutdown preserves the account cache across sleep and process exit.
-  Future<void> disconnectIdentity({bool keepError = false}) async {
+  Future<void> disconnectIdentity({
+    bool keepError = false,
+    bool recoverAccount = false,
+  }) async {
+    _cachedAccountEmail = recoverAccount
+        ? (identity?['email'] as String? ?? config.email)
+        : null;
+    _recovery = recoverAccount ? AccountRecovery.offline : AccountRecovery.idle;
     _stopRestoreRetry();
     _restoring = false;
     final cleanup = cancelLoginChallenge();
@@ -1692,6 +2060,7 @@ class DeskController extends ChangeNotifier {
     autoScopes = {'view'};
     _incomingIntent = null;
     identity = null;
+    _clearTools();
     desktopSettings = {};
     _names = null;
     _aliases = {};
@@ -1714,7 +2083,9 @@ class DeskController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _profileReply?.cancel();
     _disposed = true;
+    _clearTools();
     _stopRestoreRetry();
     unawaited(cancelLoginChallenge());
     for (final timer in _mailCooldowns.values) {

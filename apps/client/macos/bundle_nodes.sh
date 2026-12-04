@@ -31,9 +31,10 @@ for arch in "${archs[@]}"; do
   for node in rd-viewer rd-host rd-seamless-window; do
     install -m 755 "$target_dir/$profile/$node" "$slice/$node"
   done
+  xcrun clang -fobjc-arc -Wall -Wextra -Werror -target "$arch-apple-macos13.0" -framework Foundation -framework CoreGraphics -framework ColorSync crates/media/macos/MirrorDisplay.m -o "$slice/rd-mirror-helper"
   xcrun swiftc "${swift_flags[@]}" -target "$arch-apple-macos13.0" crates/media/macos/Capture.swift -o "$slice/rd-screen-helper"
 done
-for helper in rd-viewer rd-host rd-screen-helper rd-seamless-window; do
+for helper in rd-viewer rd-host rd-screen-helper rd-mirror-helper rd-seamless-window; do
   inputs=()
   for arch in "${archs[@]}"; do inputs+=("$slices/$arch/$helper"); done
   if [[ ${#inputs[@]} == 1 ]]; then

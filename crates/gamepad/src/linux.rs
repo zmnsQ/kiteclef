@@ -38,10 +38,43 @@ pub struct PhysicalPad {
 }
 impl PhysicalPad {
     pub fn devices() -> Vec<(PathBuf, String)> {
+        Self::inventory()
+            .into_iter()
+            .map(|(p, d)| (p, d.name))
+            .collect()
+    }
+    fn key(device: &Device) -> io::Result<String> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(format!("/proc/self/fd/{}", device.as_raw_fd()))?;
+        Ok(format!("evdev:{}:{}", meta.dev(), meta.ino()))
+    }
+    pub(super) fn inventory() -> Vec<(PathBuf, crate::runtime::Device)> {
         evdev::enumerate()
             .filter(|(_, d)| physical(d))
-            .map(|(p, d)| (p, d.name().unwrap_or("Gamepad").to_string()))
+            .filter_map(|(path, d)| {
+                let name = d.name().unwrap_or("Gamepad").to_owned();
+                Some((
+                    path,
+                    crate::runtime::Device {
+                        id: Self::key(&d).ok()?,
+                        family: crate::runtime::family(&name, "", d.input_id().vendor()),
+                        name,
+                        usable: true,
+                    },
+                ))
+            })
             .collect()
+    }
+    pub(super) fn open_registered(id: &str) -> io::Result<Self> {
+        let (path, _) = Self::inventory()
+            .into_iter()
+            .find(|(_, d)| d.id == id)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let native = Self::open(path)?;
+        if Self::key(&native.device)? != id {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(native)
     }
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         let device = Device::open(path)?;

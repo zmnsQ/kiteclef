@@ -1,5 +1,7 @@
 //! Private JSON-RPC 2.0 transport inherited from the parent desktop application.
 mod auth;
+mod capability;
+use capability::Capability;
 mod close_reason;
 mod connection;
 mod device;
@@ -20,7 +22,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use rd_identity::{verify_frame, DeviceKeypair};
 use rd_session::{ControlClient, Register, SignalClient, SocketAuth};
 use serde_json::{json, Value};
-use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     sync::{mpsc, oneshot},
@@ -78,6 +80,7 @@ struct Login {
     account: Uuid,
     key_version: u32,
     incoming_file: Option<PathBuf>,
+    gamepad_auto: tokio::sync::watch::Sender<bool>,
     pairings: Arc<pairings::Pairings>,
     control: ControlClient,
     stun: Vec<String>,
@@ -88,9 +91,10 @@ struct Login {
 }
 enum Incoming {
     Frame(Uuid, Value),
+    SignalError(Uuid, Uuid, Value),
     Closed(Uuid, String),
     GuestLink(Uuid, bool),
-    Finished(Uuid, Result<()>),
+    Finished(Uuid, Uuid, Result<()>),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Role {
@@ -116,11 +120,14 @@ impl NodeMode {
     }
 }
 struct Pending {
+    capability: Option<Capability>,
+    peer: Uuid,
     frame: Value,
     peer_key: String,
     deadline: tokio::time::Instant,
 }
 struct Active {
+    capability: Option<Capability>,
     role: Role,
     sid: Uuid,
     peer: Uuid,
@@ -146,8 +153,8 @@ struct Node {
     last_account: Option<auth::Account>,
     identity_dir: PathBuf,
     signal_gate: Option<oneshot::Receiver<()>>,
-    pending: Option<Pending>,
-    active: Option<Active>,
+    pending: BTreeMap<Uuid, Pending>,
+    active: BTreeMap<Uuid, Active>,
     tx: mpsc::Sender<Incoming>,
     root: PathBuf,
     source: String,
@@ -174,8 +181,8 @@ impl Node {
             last_account: None,
             signal_gate: None,
             identity_dir,
-            pending: None,
-            active: None,
+            pending: BTreeMap::new(),
+            active: BTreeMap::new(),
             tx,
             root,
             source: source.into(),
@@ -388,6 +395,7 @@ impl Node {
             let _ = tx.send(Incoming::Closed(epoch, reason)).await;
         }));
         self.login = Some(Login {
+            gamepad_auto: tokio::sync::watch::channel(policy.gamepad_auto).0,
             epoch,
             guest,
             terminal_registry: Arc::default(),
@@ -413,6 +421,8 @@ impl Node {
             result["mode"] = json!(if guest { "guest" } else { "bidirectional" });
             result["incoming_enabled"] = json!(self.policy.enabled);
             result["same_account_approval"] = json!(self.policy.same_account_approval);
+            result["gamepad_auto"] = json!(self.policy.gamepad_auto);
+            result["account_capabilities"] = json!(self.policy.account_capabilities);
             result["auto_scopes"] = json!(self.policy.auto_scopes);
         }
         Ok(result)
@@ -449,10 +459,7 @@ impl Node {
             !host || self.policy.enabled,
             "FORBIDDEN: incoming sessions disabled"
         );
-        ensure!(
-            self.active.is_none() && (host || self.pending.is_none()),
-            "CONFLICT: device busy"
-        );
+        let approval_sid = if host { Some(id(p, "sid")?) } else { None };
         let login = self.login.as_ref().context("login required")?.clone();
         if login.guest {
             ensure!(host, "FORBIDDEN: guest cannot control other devices");
@@ -471,16 +478,13 @@ impl Node {
                 json!({"from":"bridge.gamestream","to":"builtin.rtc","reason":"CAPABILITY_UNAVAILABLE"}),
             );
         }
-        if host && self.source == "screen" {
-            rd_media::preflight_screen().await?;
-        }
         let peer = id(p, "peer_id")?;
         let device = login.control.get_device(peer).await?;
         let public = device.public_key.clone();
         login.pairings.check(peer, &public)?;
         let has_grant = if host {
-            self.pending
-                .as_ref()
+            approval_sid
+                .and_then(|sid| self.pending.get(&sid))
                 .is_some_and(|pending| pending.frame["payload"]["grant_id"].is_string())
         } else {
             p["grant_id"].is_string()
@@ -504,14 +508,49 @@ impl Node {
             "untrusted, revoked or offline peer"
         );
         ensure!(peer != login.id, "FORBIDDEN: cannot connect to this device");
-        let scopes: Vec<String> = serde_json::from_value(p["scopes"].clone())?;
+        let intent: Option<Capability> = serde_json::from_value(p["capability"].clone())?;
+        let scopes: Vec<String> = match (intent, p.get("scopes")) {
+            (Some(tool), None) => tool.scopes(),
+            (_, Some(raw)) => serde_json::from_value(raw.clone())?,
+            _ => bail!("INVALID_MESSAGE: missing scopes"),
+        };
+        let capability = Capability::from_scopes(&scopes)?;
+        ensure!(
+            if host {
+                intent.is_none() || intent == capability
+            } else {
+                intent == capability
+            },
+            "INVALID_MESSAGE: mismatched session intent"
+        );
+        ensure!(
+            self.slot_free(capability, approval_sid),
+            "CONFLICT: a session for this tool or desktop is already open"
+        );
+        if let Some(tool) = capability {
+            ensure!(
+                !login.guest && !has_grant && device.account_id == login.account,
+                "FORBIDDEN: dedicated tools require account-owned devices"
+            );
+            ensure!(
+                !host || self.policy.account_capabilities.contains(&tool),
+                "FORBIDDEN: this tool is disabled"
+            );
+        } else if host && self.source == "screen" {
+            rd_media::preflight_screen()
+                .await
+                .context(close_reason::Failure::ScreenPermission)?;
+        }
         if login.guest {
             guest::scopes(&scopes)?;
         }
-        ensure!(scopes.iter().any(|s| s == "view"), "view scope required");
+
         let grant_id = p.get("grant_id").map(|_| id(p, "grant_id")).transpose()?;
         let invite = if host {
-            let pending = self.pending.as_ref().context("no pending invitation")?;
+            let pending = self
+                .pending
+                .get(&id(p, "sid")?)
+                .context("no pending invitation")?;
             ensure!(
                 pending.deadline > tokio::time::Instant::now(),
                 "EXPIRED: invitation expired"
@@ -530,10 +569,13 @@ impl Node {
             verify_frame(f, &public)?;
             let offered: Vec<String> = serde_json::from_value(f["payload"]["scopes"].clone())?;
             ensure!(
-                scopes.iter().all(|s| offered.contains(s)),
+                Capability::from_scopes(&offered)? == capability
+                    && scopes.iter().all(|s| offered.contains(s)),
                 "FORBIDDEN: approval exceeds invitation"
             );
-            self.pending.take().map(|pending| pending.frame)
+            self.pending
+                .remove(&id(p, "sid")?)
+                .map(|pending| pending.frame)
         } else {
             None
         };
@@ -546,8 +588,10 @@ impl Node {
         let tx = self.tx.clone();
         let (relay_request, relay_reply) = relay::channel();
         self.remember_local_signal(relay_reply.id);
+        let epoch = login.epoch;
         let ctx = session::Peer::new(
             session::Options {
+                capability,
                 sid,
                 peer,
                 public: public.clone(),
@@ -569,42 +613,73 @@ impl Node {
         );
         let task = tokio::spawn(async move {
             let result = ctx.run(invite, commands).await;
-            let _ = tx.send(Incoming::Finished(sid, result)).await;
+            let _ = tx.send(Incoming::Finished(epoch, sid, result)).await;
         });
-        self.active = Some(Active {
-            role,
+        self.active.insert(
             sid,
-            peer,
-            public,
-            version: device.key_version,
-            signal: wire,
-            relay_reply,
-            cmd,
-            task,
-        });
-        Ok(json!({"sid":sid,"role":role.name()}))
+            Active {
+                capability,
+                role,
+                sid,
+                peer,
+                public,
+                version: device.key_version,
+                signal: wire,
+                relay_reply,
+                cmd,
+                task,
+            },
+        );
+        Ok(json!({"sid":sid,"role":role.name(),"capability":capability}))
+    }
+    fn slot_free(&self, kind: Option<Capability>, approving: Option<Uuid>) -> bool {
+        !self.active.values().any(|a| a.capability == kind)
+            && !self
+                .pending
+                .iter()
+                .any(|(sid, p)| Some(*sid) != approving && p.capability == kind)
     }
     async fn end(&mut self, reason: &str) {
         self.end_with_detail(reason, reason).await;
     }
     async fn end_with_detail(&mut self, reason: &str, detail: &str) {
-        if let Some(mut a) = self.active.take() {
-            let sid = a.sid;
+        for sid in self.active.keys().copied().collect::<Vec<_>>() {
+            self.end_one(sid, reason, detail).await;
+        }
+    }
+    async fn end_one(&mut self, sid: Uuid, reason: &str, detail: &str) {
+        if let Some(mut a) = self.active.remove(&sid) {
             a.task.abort();
             let _ = (&mut a.task).await;
             event(
                 "session.closed",
-                json!({"sid":sid,"generation":1,"role":a.role.name(),"reason":reason,"detail":detail,"keys":[],"buttons":[]}),
+                json!({"sid":sid,"generation":1,"role":a.role.name(),"capability":a.capability,
+                        "reason":reason,"detail":detail,"keys":[],"buttons":[]}),
             );
         }
     }
-    fn clear_pending(&mut self, reason: &str) -> Option<Pending> {
-        let pending = self.pending.take()?;
+    fn clear_one(&mut self, sid: Uuid, reason: &str) -> Option<Pending> {
+        let p = self.pending.remove(&sid)?;
         event(
             "session.invite_cancelled",
-            json!({"sid":pending.frame["sid"],"role":"host","reason":reason}),
+            json!({"sid":sid,"generation":1,"role":"host","capability":p.capability,"reason":reason}),
         );
-        Some(pending)
+        Some(p)
+    }
+    fn clear_pending(&mut self, reason: &str) {
+        for sid in self.pending.keys().copied().collect::<Vec<_>>() {
+            self.clear_one(sid, reason);
+        }
+    }
+
+    async fn reject_selected(&mut self, login: &Login, sids: Vec<Uuid>, reason: &str) {
+        for sid in sids {
+            if let Some(pending) = self.clear_one(sid, reason) {
+                if let Err(error) = self.reject(login, &pending.frame, "declined").await {
+                    eprintln!("invitation cancelled locally: {error}");
+                }
+            }
+        }
     }
 
     async fn send_local(&mut self, login: &Login, mut frame: Value) -> Result<()> {
@@ -628,18 +703,32 @@ impl Node {
         self.local_signals.push_back(request);
     }
 
-    async fn reject(&mut self, login: &Login, invite: &Value) -> Result<()> {
-        self.send_local(login,json!({"sid":invite["sid"],"to":invite["from"],"type":"session.reject","payload":{"invite_hash":rd_identity::frame_hash(invite)?,"reason":"declined"}})).await
+    async fn reject(&mut self, login: &Login, invite: &Value, reason: &str) -> Result<()> {
+        self.send_local(login,json!({"sid":invite["sid"],"to":invite["from"],"type":"session.reject","payload":{"invite_hash":rd_identity::frame_hash(invite)?,"reason":reason}})).await
     }
 
-    async fn stop_session(&mut self, reason: &str) -> Result<()> {
-        let Some(active) = self.active.as_ref() else {
+    async fn stop_one(&mut self, sid: Uuid, reason: &str) -> Result<()> {
+        let Some(a) = self.active.get(&sid) else {
             return Ok(());
         };
-        let close = json!({"sid":active.sid,"to":active.peer,"type":"session.close","payload":{"reason":"user"}});
-        self.end(reason).await;
+        let close =
+            json!({"sid":sid,"to":a.peer,"type":"session.close","payload":{"reason":"user"}});
+        self.end_one(sid, reason, reason).await;
         let login = self.login.as_ref().context("offline")?.clone();
         self.send_local(&login, close).await
+    }
+    async fn stop_selected(&mut self, selected: Vec<Uuid>, reason: &str) -> Result<()> {
+        let mut result = Ok(());
+        for sid in selected {
+            if let Err(e) = self.stop_one(sid, reason).await {
+                result = Err(e);
+            }
+        }
+        result
+    }
+    async fn stop_session(&mut self, reason: &str) -> Result<()> {
+        self.stop_selected(self.active.keys().copied().collect(), reason)
+            .await
     }
 
     async fn receive_invite(&mut self, frame: Value) -> Result<()> {
@@ -654,11 +743,11 @@ impl Node {
         );
         verify_frame(&frame, &peer.public_key)?;
         let seconds = session::until(&frame["payload"], 5 * 60)?;
-        if !self.policy.enabled || self.active.is_some() || self.pending.is_some() {
-            return self.reject(&login, &frame).await;
+        if !self.policy.enabled {
+            return self.reject(&login, &frame, "declined").await;
         }
         if let Err(e) = login.pairings.check(peer.device_id, &peer.public_key) {
-            self.reject(&login, &frame).await?;
+            self.reject(&login, &frame, "declined").await?;
             if e.to_string().starts_with("IDENTITY_MISMATCH") {
                 event(
                     "pairing.mismatch",
@@ -671,17 +760,39 @@ impl Node {
         let has_grant = frame["payload"]["grant_id"].is_string();
         let same_account = peer.account_id == login.account;
         if !same_account && !has_grant {
-            return self.reject(&login, &frame).await;
+            return self.reject(&login, &frame, "declined").await;
         }
         let requested: Vec<String> = serde_json::from_value(frame["payload"]["scopes"].clone())?;
+        let capability = match Capability::from_scopes(&requested) {
+            Ok(value) => value,
+            Err(_) => return self.reject(&login, &frame, "unsupported").await,
+        };
+        if self.active.contains_key(&sid) || self.pending.contains_key(&sid) {
+            return Ok(());
+        }
+        if !self.slot_free(capability, None) {
+            return self.reject(&login, &frame, "declined").await;
+        }
+        if let Some(tool) = capability {
+            if !same_account
+                || has_grant
+                || login.guest
+                || !self.policy.account_capabilities.contains(&tool)
+            {
+                return self.reject(&login, &frame, "declined").await;
+            }
+        }
         if login.guest
             && (!has_grant
                 || frame["payload"]["mode"] != "builtin.rtc"
                 || guest::scopes(&requested).is_err())
         {
-            return self.reject(&login, &frame).await;
+            return self.reject(&login, &frame, "declined").await;
         }
-        let mut notice = json!({"sid":sid,"role":"host","peer_id":frame["from"],"scopes":requested,"expires_at":frame["payload"]["expires_at"],"peer_name":peer.display_name,"peer_key":peer.public_key,"same_account":same_account,"approval_policy":"ask","granted_scopes":[]});
+        let mut notice = json!({"sid":sid,"generation":1,"role":"host","peer_id":frame["from"],"scopes":requested,"expires_at":frame["payload"]["expires_at"],"peer_name":peer.display_name,"peer_key":peer.public_key,"same_account":same_account,"approval_policy":"ask","granted_scopes":[]});
+        if let Some(tool) = capability {
+            notice["capability"] = json!(tool);
+        }
         if has_grant {
             notice["grant_id"] = frame["payload"]["grant_id"].clone();
             notice["verification"] = json!(device::verification(
@@ -690,45 +801,80 @@ impl Node {
                 &peer.public_key
             ));
         }
-        self.pending = Some(Pending {
-            frame,
-            peer_key: peer.public_key.clone(),
-            deadline: tokio::time::Instant::now() + Duration::from_secs(seconds as u64),
-        });
-        if let Some(scopes) = self.policy.automatic(same_account, has_grant, &requested) {
-            let needs_screen = self.source == "screen";
-            let needs_input = self.os_input && scopes.iter().any(|s| s == "input");
-            let authorized = if needs_screen || needs_input {
-                platform_inventory("platform.permissions")
-                    .await
-                    .is_ok_and(|v| {
-                        (!needs_screen || v["screen"] == true)
-                            && (!needs_input || v["input"] == true)
-                    })
-            } else {
-                true
-            };
-            if authorized {
-                let options = json!({"sid":sid,"peer_id":peer.device_id,"pinned_key":peer.public_key,"scopes":scopes});
-                if self.start(&options, Role::Host).await.is_ok() {
+        self.pending.insert(
+            sid,
+            Pending {
+                capability,
+                peer: peer.device_id,
+                frame,
+                peer_key: peer.public_key.clone(),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(seconds as u64),
+            },
+        );
+        let automatic = if capability.is_some() {
+            (self.policy.same_account_approval == device::Approval::Auto).then(|| requested.clone())
+        } else {
+            self.policy.automatic(same_account, has_grant, &requested)
+        };
+        if let Some(scopes) = automatic {
+            // start() validates capture before accepting. The live session opens an
+            // OS input lease and degrades to view-only if that lease is denied.
+            let options = json!({"sid":sid,"peer_id":peer.device_id,"pinned_key":peer.public_key,"scopes":scopes});
+            match self.start(&options, Role::Host).await {
+                Ok(_) => {
                     notice["approval_policy"] = json!("auto");
                     notice["granted_scopes"] = json!(scopes);
                 }
-            } else {
-                notice["requires_local_permissions"] = json!(true);
+                Err(error) => {
+                    let cause = close_reason::Failure::classify(&error);
+                    event(
+                        "session.incoming_failed",
+                        json!({"sid":sid,"generation":1,"role":"host","capability":capability,"reason":cause.code()}),
+                    );
+                    if let Some(pending) = self.pending.remove(&sid) {
+                        let reason = if cause == close_reason::Failure::ScreenPermission {
+                            "unsupported"
+                        } else {
+                            "declined"
+                        };
+                        self.reject(&login, &pending.frame, reason).await?;
+                    }
+                    return Ok(());
+                }
             }
         }
         event("session.invited", notice);
         Ok(())
     }
+    async fn forward(&mut self, sid: Uuid, frame: Value) -> Result<()> {
+        if let Some(active) = self.active.get(&sid) {
+            if active.signal.try_send(frame).is_err() {
+                // A congested association cannot interrupt any other session on the socket.
+                self.stop_one(sid, "signaling backlog").await?;
+            }
+        }
+        Ok(())
+    }
+    fn expire_pending(&mut self) {
+        let now = tokio::time::Instant::now();
+        let expired = self
+            .pending
+            .iter()
+            .filter_map(|(sid, p)| (p.deadline <= now).then_some(*sid))
+            .collect::<Vec<_>>();
+        for sid in expired {
+            self.clear_one(sid, "expired");
+        }
+    }
     async fn incoming(&mut self, msg: Incoming) -> Result<()> {
         let epoch = match &msg {
             Incoming::Frame(epoch, _)
+            | Incoming::SignalError(epoch, _, _)
+            | Incoming::Finished(epoch, _, _)
             | Incoming::GuestLink(epoch, _)
-            | Incoming::Closed(epoch, _) => Some(*epoch),
-            Incoming::Finished(_, _) => None,
+            | Incoming::Closed(epoch, _) => *epoch,
         };
-        if epoch.is_some_and(|epoch| self.login.as_ref().is_none_or(|login| login.epoch != epoch)) {
+        if self.login.as_ref().is_none_or(|login| login.epoch != epoch) {
             return Ok(());
         }
         match msg {
@@ -755,60 +901,85 @@ impl Node {
                 self.policy.enabled = false;
                 event("signal.closed", json!({}));
             }
-            Incoming::Finished(sid, r) => {
-                if self.active.as_ref().is_some_and(|a| a.sid == sid) {
-                    if let Err(error) = r {
-                        let cause = close_reason::Failure::classify(&error);
-                        self.end_with_detail(cause.code(), &format!("{error:#}"))
-                            .await;
-                    } else {
-                        self.end("user").await;
+            Incoming::Finished(_, sid, result) => {
+                if let Err(error) = result {
+                    let cause = close_reason::Failure::classify(&error);
+                    self.end_one(sid, cause.code(), &format!("{error:#}")).await;
+                } else {
+                    self.end_one(sid, "user", "user").await;
+                }
+            }
+            Incoming::SignalError(_, sid, f) => {
+                let Some(a) = self.active.get_mut(&sid) else {
+                    return Ok(());
+                };
+                if a.relay_reply.deliver(sid, &f) {
+                    return Ok(());
+                }
+                if let Ok(request) = id(&f["payload"], "request_id") {
+                    if let Some(at) = self.local_signals.iter().position(|r| *r == request) {
+                        self.local_signals.remove(at);
+                        return Ok(());
                     }
                 }
+                self.forward(sid, f).await?;
             }
             Incoming::Frame(_, f) => {
                 let typ = val(&f, "type")?;
-                if self
-                    .active
-                    .as_mut()
-                    .is_some_and(|a| a.relay_reply.deliver(a.sid, &f))
-                {
-                    return Ok(());
+                let sid = id(&f, "sid").ok();
+                if let Some(a) = sid.and_then(|sid| self.active.get_mut(&sid)) {
+                    if a.relay_reply.deliver(a.sid, &f) {
+                        return Ok(());
+                    }
                 }
                 if matches!(typ, "ack" | "error") {
                     if let Ok(request) = id(&f["payload"], "request_id") {
-                        if let Some(at) = self.local_signals.iter().position(|v| *v == request) {
+                        if let Some(at) = self.local_signals.iter().position(|r| *r == request) {
                             self.local_signals.remove(at);
-                            return Ok(());
                         }
                     }
+                    // The connection routes only correlated server errors through SignalError.
+                    return Ok(());
                 }
                 match typ {
-                    "presence" => {
-                        event("presence", f["payload"].clone());
-                        if f["payload"]["state"] == "offline"
-                            && self
-                                .pending
-                                .as_ref()
-                                .is_some_and(|p| f["payload"]["device_id"] == p.frame["from"])
-                        {
-                            self.clear_pending("peer offline");
-                        }
-                        if self.active.as_ref().is_some_and(|a| {
-                            f["payload"]["device_id"] == a.peer.to_string()
-                                && f["payload"]["state"] == "offline"
-                        }) {
-                            self.end("peer offline").await;
+                    "session.revoked" => {
+                        let local = self.login.as_ref().context("offline")?.id;
+                        if let Some(sid) = revoked_session(&f, local) {
+                            self.clear_one(sid, "revoked");
+                            self.end_one(sid, "revoked", "access revoked by control server")
+                                .await;
                         }
                     }
-                    "ack" | "relay.ticket" => {}
+                    "presence" => {
+                        event("presence", f["payload"].clone());
+                        if f["payload"]["state"] == "offline" {
+                            let peer = id(&f["payload"], "device_id")?;
+                            for sid in self
+                                .pending
+                                .iter()
+                                .filter_map(|(sid, p)| (p.peer == peer).then_some(*sid))
+                                .collect::<Vec<_>>()
+                            {
+                                self.clear_one(sid, "peer offline");
+                            }
+                            for sid in self
+                                .active
+                                .values()
+                                .filter_map(|a| (a.peer == peer).then_some(a.sid))
+                                .collect::<Vec<_>>()
+                            {
+                                self.end_one(sid, "peer offline", "peer offline").await;
+                            }
+                        }
+                    }
+                    "relay.ticket" => {}
                     "session.invite" => {
                         if let Err(e) = self.receive_invite(f).await {
                             eprintln!("ignored invalid invitation: {e}");
                         }
                     }
                     "session.close" | "session.reject" => {
-                        if let Some(pending) = &self.pending {
+                        if let Some(pending) = sid.and_then(|sid| self.pending.get(&sid)) {
                             if f["sid"] == pending.frame["sid"]
                                 && f["from"] == pending.frame["from"]
                                 && f["to"] == pending.frame["to"]
@@ -816,11 +987,11 @@ impl Node {
                                 && f["key_version"] == pending.frame["key_version"]
                             {
                                 verify_frame(&f, &pending.peer_key)?;
-                                self.clear_pending("peer cancelled");
+                                self.clear_one(id(&f, "sid")?, "peer cancelled");
                                 return Ok(());
                             }
                         }
-                        if let Some(a) = &self.active {
+                        if let Some(a) = sid.and_then(|sid| self.active.get(&sid)) {
                             if f["sid"] == a.sid.to_string() && f["from"] == a.peer.to_string() {
                                 ensure!(
                                     f["generation"] == 1
@@ -837,19 +1008,14 @@ impl Node {
                                 verify_frame(&f, &a.public)?;
                                 let reason =
                                     close_reason::peer_reason(typ, f["payload"]["reason"].as_str());
-                                self.end_with_detail(
-                                    reason,
-                                    &format!("peer sent {typ} ({reason})"),
-                                )
-                                .await;
+                                self.end_one(a.sid, reason, &format!("peer sent {typ} ({reason})"))
+                                    .await;
                             }
                         }
                     }
                     _ => {
-                        if let Some(a) = &self.active {
-                            if f["sid"] == a.sid.to_string() || typ == "error" {
-                                a.signal.try_send(f).context("session signal backlog")?;
-                            }
+                        if let Some(sid) = sid {
+                            self.forward(sid, f).await?;
                         }
                     }
                 }
@@ -886,9 +1052,11 @@ impl Node {
                 Some("viewer") => Role::Viewer,
                 Some("host") => Role::Host,
                 Some(_) => bail!("INVALID_MESSAGE: unknown role"),
-                None => self
-                    .active
-                    .as_ref()
+                None => p
+                    .get("sid")
+                    .and_then(|v| v.as_str()?.parse::<Uuid>().ok())
+                    .and_then(|sid| self.active.get(&sid))
+                    .or_else(|| self.active.values().find(|a| a.capability.is_none()))
                     .map(|a| a.role)
                     .unwrap_or(match self.mode {
                         NodeMode::Fixed(r) => r,
@@ -977,6 +1145,19 @@ impl Node {
                 let peer = id(p, "device_id")?;
                 login.control.revoke_key(peer).await?;
                 login.terminal_registry.revoke(peer);
+                let pending = self
+                    .pending
+                    .iter()
+                    .filter_map(|(sid, p)| (p.peer == peer).then_some(*sid))
+                    .collect();
+                self.reject_selected(&login, pending, "device revoked")
+                    .await;
+                let active = self
+                    .active
+                    .values()
+                    .filter_map(|a| (a.peer == peer).then_some(a.sid))
+                    .collect();
+                self.stop_selected(active, "device revoked").await?;
                 Ok(json!({}))
             }
             "pairings.list" => {
@@ -991,16 +1172,79 @@ impl Node {
             "pairings.forget" => {
                 let peer = id(p, "device_id")?;
                 ensure!(
-                    self.active.as_ref().is_none_or(|a| a.peer != peer)
-                        && self
-                            .pending
-                            .as_ref()
-                            .is_none_or(|offer| offer.frame["from"] != peer.to_string()),
+                    self.active.values().all(|a| a.peer != peer)
+                        && self.pending.values().all(|p| p.peer != peer),
                     "CONFLICT: pairing in use"
                 );
                 login.pairings.forget(peer, val(p, "expected_key")?)?;
                 login.terminal_registry.revoke(peer);
                 Ok(json!({"forgotten":true}))
+            }
+            "account.tools.get" | "account.tools.set" | "account.tools.apps" => {
+                ensure!(!login.guest, "FORBIDDEN");
+                let peer = id(p, "peer_id")?;
+                let device = login.control.get_device(peer).await?;
+                ensure!(
+                    peer != login.id && !device.revoked && device.account_id == login.account,
+                    "FORBIDDEN: account-owned peer required"
+                );
+                login.pairings.check(peer, &device.public_key)?;
+                if m == "account.tools.apps" {
+                    return features::local_background_apps().await;
+                }
+                let file = login
+                    .incoming_file
+                    .as_deref()
+                    .context("missing local identity policy")?;
+                let store = capability::GrantStore::new(file, peer, &device.public_key);
+                if m == "account.tools.get" {
+                    return Ok(serde_json::to_value(store.read()?)?);
+                }
+                ensure!(
+                    p.get("ports").is_some()
+                        || p.get("apps").is_some()
+                        || p.get("background_apps").is_some(),
+                    "INVALID_MESSAGE: missing resource list"
+                );
+                let updated = store.edit(|r| {
+                    if let Some(ports) = p.get("ports") {
+                        r.ports = serde_json::from_value(ports.clone())?;
+                    }
+                    if let Some(apps) = p.get("background_apps") {
+                        r.background_apps = serde_json::from_value(apps.clone())?;
+                    }
+                    if let Some(apps) = p.get("apps") {
+                        r.apps = serde_json::from_value(apps.clone())?;
+                    }
+                    Ok(())
+                })?;
+                let changed = |kind| match kind {
+                    Some(Capability::Ports) => p.get("ports").is_some(),
+                    Some(Capability::Seamless) => {
+                        p.get("apps").is_some() || p.get("background_apps").is_some()
+                    }
+                    _ => false,
+                };
+                let pending = self
+                    .pending
+                    .iter()
+                    .filter_map(|(sid, invite)| {
+                        (invite.peer == peer && changed(invite.capability)).then_some(*sid)
+                    })
+                    .collect();
+                self.reject_selected(&login, pending, "tool resources changed")
+                    .await;
+                let affected = self
+                    .active
+                    .values()
+                    .filter_map(|a| {
+                        (a.peer == peer && a.role == Role::Host && changed(a.capability))
+                            .then_some(a.sid)
+                    })
+                    .collect();
+                self.stop_selected(affected, "tool resources changed")
+                    .await?;
+                Ok(serde_json::to_value(updated)?)
             }
             "incoming.get" => Ok(serde_json::to_value(&self.policy)?),
             "incoming.set" if login.guest || self.mode == NodeMode::Bidirectional => {
@@ -1019,39 +1263,55 @@ impl Node {
                         }
                     })?
                 };
-                self.policy = updated;
-                if !self.policy.enabled {
-                    if let Some(pending) = self.clear_pending("disabled") {
-                        if let Err(e) = self.reject(&login, &pending.frame).await {
-                            eprintln!("pending invitation cancelled locally: {e}");
-                        }
-                    }
-                    if self.active.as_ref().is_some_and(|a| a.role == Role::Host) {
-                        if let Err(e) = self.stop_session("incoming disabled").await {
-                            eprintln!("incoming session ended locally: {e}");
-                        }
-                    }
+                if self.policy.gamepad_auto != updated.gamepad_auto {
+                    login.gamepad_auto.send_replace(updated.gamepad_auto);
                 }
+                self.policy = updated;
+                let allowed = |kind: Option<Capability>| {
+                    self.policy.enabled
+                        && kind.is_none_or(|tool| self.policy.account_capabilities.contains(&tool))
+                };
+                let pending = self
+                    .pending
+                    .iter()
+                    .filter_map(|(sid, p)| (!allowed(p.capability)).then_some(*sid))
+                    .collect();
+                let active = self
+                    .active
+                    .values()
+                    .filter_map(|a| {
+                        (a.role == Role::Host && !allowed(a.capability)).then_some(a.sid)
+                    })
+                    .collect();
+                let reason = if self.policy.enabled {
+                    "tool disabled"
+                } else {
+                    "incoming disabled"
+                };
+                self.reject_selected(&login, pending, reason).await;
+                self.stop_selected(active, reason).await?;
                 Ok(serde_json::to_value(&self.policy)?)
             }
             "connect" => self.start(p, Role::Viewer).await,
             "approve" => self.start(p, Role::Host).await,
             "assist.create" => bail!("FORBIDDEN: incoming sessions disabled"),
             "decline" => {
-                let pending = self.pending.as_ref().context("no invite")?;
+                let sid = id(p, "sid")?;
+                let pending = self.pending.get(&sid).context("no invite")?;
                 ensure!(id(&pending.frame, "sid")? == id(p, "sid")?, "wrong invite");
                 let frame = pending.frame.clone();
-                self.reject(&login, &frame).await?;
-                self.pending = None;
+                self.reject(&login, &frame, "declined").await?;
+                self.pending.remove(&sid);
                 Ok(json!({}))
             }
             "disconnect" => {
-                if let Some(a) = &self.active {
+                if !self.active.is_empty() {
+                    let sid = id(p, "sid")?;
                     ensure!(
-                        id(p, "sid")? == a.sid && p["generation"] == 1,
+                        self.active.contains_key(&sid) && p["generation"] == 1,
                         "STALE_GENERATION"
                     );
-                    self.stop_session("user").await?;
+                    self.stop_one(sid, "user").await?;
                 }
                 Ok(json!({}))
             }
@@ -1059,6 +1319,20 @@ impl Node {
         }
     }
 }
+/// WSS terminates at the authenticated control server. Signed peer frames can
+/// close their own sessions, but cannot impersonate a control-plane revocation.
+fn revoked_session(frame: &Value, local: Uuid) -> Option<Uuid> {
+    if frame["type"] != "session.revoked"
+        || frame["from"] != "server"
+        || id(frame, "to").ok() != Some(local)
+        || frame["generation"] != 1
+        || frame["payload"]["reason"] != "access_revoked"
+    {
+        return None;
+    }
+    id(frame, "sid").ok()
+}
+
 // The single-host deployment publishes coturn at the control hostname on UDP 3478.
 fn stun_for_server(base: &str, override_url: Option<String>) -> Result<Option<String>> {
     if let Some(value) = override_url {
@@ -1095,6 +1369,9 @@ async fn platform_inventory(method: &str) -> Result<Value> {
         "platform.permissions" => query(&["--permissions"]).await,
         "platform.probe" => query(&["--probe"]).await,
         "virtual_display.list" if cfg!(windows) => query(&["--virtual-list"]).await,
+        "virtual_display.list" if cfg!(target_os = "macos") => {
+            virtual_display::mac_list(&rd_media::desktop::helper()?, None).await
+        }
         "virtual_display.list" => {
             let d = query(&["--displays"]).await?;
             Ok(
@@ -1126,11 +1403,13 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
     let mut restores = tokio::task::JoinSet::new();
     let mut cancel_restore = None;
     let mut inventory = tokio::task::JoinSet::new();
+    let mut controller_events = tokio::time::interval(Duration::from_millis(80));
+    controller_events.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
-        let expiration = node.pending.as_ref().map(|p| p.deadline);
+        let expiration = node.pending.values().map(|p| p.deadline).min();
         tokio::select! {biased;
-            _ = async { if let Some(at)=expiration {tokio::time::sleep_until(at).await} else {std::future::pending::<()>().await} } => {node.clear_pending("expired");}
+            _ = async { if let Some(at)=expiration {tokio::time::sleep_until(at).await} else {std::future::pending::<()>().await} } => node.expire_pending(),
             Some(ready)=restores.join_next() => {
                 let (rid, mut staged, outcome, release): (_, Node, Result<Value>, oneshot::Sender<()>) = ready?;
                 if cancel_restore.take().is_some() && node.login.is_none() {
@@ -1148,9 +1427,15 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
                 }
             }
             Some(msg) = rx.recv() => {
-                if let Err(e)=node.incoming(msg).await {node.end_with_detail("transport", &format!("{e:#}")).await;}
+                if let Err(error)=node.incoming(msg).await {eprintln!("ignored invalid signaling frame: {error}");}
             }
             Some(_) = inventory.join_next() => {},
+            _ = controller_events.tick(), if cfg!(target_os="macos") && node.active.values().any(|a|a.role==Role::Viewer && a.capability.is_none()) => {
+                // This future is polled by the CLI main thread. GameController
+                // uses its run loop to publish hot-plug notifications to the registry.
+                #[cfg(target_os="macos")]
+                rd_gamepad::macos::PhysicalPad::pump_events();
+            },
             input = lines.next_line() => {
                 let Some(input)=input? else {break};
                 if input.len()>=256*1024 {reply_rpc(Value::Null,Err(anyhow!("RPC line too long")));continue;}
@@ -1194,7 +1479,7 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
                     reply_rpc(rid,Err(anyhow!("INVALID_MESSAGE: expected target host or local")));continue
                 }
                 let local_vdd_list = method == "virtual_display.list" && p["target"] != "host"
-                    && (p.get("sid").is_none() || (p["target"]=="local" && node.active.as_ref().is_some_and(|a|a.role==Role::Viewer)));
+                    && (p.get("sid").is_none() || (p["target"]=="local" && id(p,"sid").ok().and_then(|sid|node.active.get(&sid)).is_some_and(|a|a.role==Role::Viewer) && p["generation"]==1));
                 if matches!(method,"displays.list"|"platform.permissions"|"platform.probe") || local_vdd_list {
                     if node.login.is_none() || !(node.mode.supports(Role::Host) || local_vdd_list && p["target"]=="local") {
                         reply_rpc(rid,Err(anyhow!("FORBIDDEN: authenticated local device required")));continue
@@ -1203,7 +1488,7 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
                     let operation=method.to_owned();inventory.spawn(async move{reply_rpc(rid,platform_inventory(&operation).await)});continue
                 }
                 // A headless Windows host can provision its base display before screen preflight.
-                if node.active.is_none() && p.get("sid").is_none() && matches!(method,"virtual_display.create"|"virtual_display.remove") {
+                if node.active.is_empty() && p.get("sid").is_none() && matches!(method,"virtual_display.create"|"virtual_display.remove") {
                     let local = p.get("target").is_none_or(|v|v=="local");
                     if !cfg!(windows) || !node.mode.supports(Role::Host) || node.login.is_none() || !local {
                         reply_rpc(rid,Err(anyhow!("FORBIDDEN: authenticated local Windows Host required")));continue
@@ -1225,15 +1510,21 @@ async fn serve_mode(mode: NodeMode, source: &str, os_input: bool) -> Result<()> 
                 if permissions_method && node.login.is_none() {
                     reply_rpc(rid, Err(anyhow!("FORBIDDEN: authenticated local Host required")));continue;
                 }
-                if permissions_method && node.active.is_none() {
+                if permissions_method && node.active.is_empty() {
                     reply_rpc(rid, Err(anyhow!("STALE_GENERATION")));continue;
                 }
                 let session_method=features::family(method).is_some() || permissions_method || method.starts_with("input.") || method.starts_with("clipboard.") ||
                     method.starts_with("file.") || matches!(method,"preview.presented"|"stats"|"privacy.set"|"mute.set"|"host_input_lock.set"|"media.profile.request"|"media.profile.set"|"display.select"|"virtual_display.list"|"virtual_display.allow"|"virtual_display.create"|"virtual_display.remove");
                 if session_method {
-                    if let Some(a)=&node.active {
-                        if p["sid"]!=a.sid.to_string() || p["generation"]!=1 {
+                    if !node.active.is_empty() {
+                        let Some(a)=id(p,"sid").ok().and_then(|sid|node.active.get(&sid)) else {
+                            reply_rpc(rid,Err(anyhow!("STALE_GENERATION"))); continue;
+                        };
+                        if p["generation"]!=1 {
                             reply_rpc(rid,Err(anyhow!("STALE_GENERATION")));continue;
+                        }
+                        if a.capability.is_some_and(|tool| method!="stats" && features::family(method)!=Some(tool.extension())) {
+                            reply_rpc(rid,Err(anyhow!("FORBIDDEN: method outside signed tool capability"))); continue;
                         }
                         if permissions_method && a.role != Role::Host {
                             reply_rpc(rid, Err(anyhow!("FORBIDDEN: active local Host required")));continue;
@@ -1309,6 +1600,80 @@ fn reply_rpc(id: Value, r: Result<Value>) {
             };
             line(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message,"data":{"code":code}}}),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_routes_tests {
+    use super::*;
+
+    #[test]
+    fn revocation_is_bound_to_the_server_recipient_and_current_generation() {
+        let (local, sid) = (Uuid::new_v4(), Uuid::new_v4());
+        let valid = json!({"type":"session.revoked","from":"server","to":local,"sid":sid,"generation":1,
+                        "payload":{"reason":"access_revoked"}});
+        assert_eq!(revoked_session(&valid, local), Some(sid));
+        for (field, value) in [
+            ("from", json!(Uuid::new_v4())),
+            ("to", json!(Uuid::new_v4())),
+            ("generation", json!(2)),
+            ("sid", Value::Null),
+            ("payload", json!({"reason":"user"})),
+        ] {
+            let mut frame = valid.clone();
+            frame[field] = value;
+            assert_eq!(revoked_session(&frame, local), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pending_invite_reserves_only_its_kind_and_expires_independently() {
+        let (tx, _rx) = mpsc::channel(1);
+        let mut node = Node::idle(
+            NodeMode::Bidirectional,
+            "synthetic",
+            false,
+            PathBuf::new(),
+            PathBuf::new(),
+            tx,
+        );
+        let peer = Uuid::new_v4();
+        let mut sessions = Vec::new();
+        let now = tokio::time::Instant::now();
+        for kind in [
+            None,
+            Some(Capability::Files),
+            Some(Capability::Ports),
+            Some(Capability::Seamless),
+        ] {
+            let sid = Uuid::new_v4();
+            assert!(node.slot_free(kind, None));
+            node.pending.insert(
+                sid,
+                Pending {
+                    capability: kind,
+                    peer,
+                    frame: json!({"sid":sid}),
+                    peer_key: String::new(),
+                    deadline: if kind == Some(Capability::Files) {
+                        now
+                    } else {
+                        now + Duration::from_secs(30)
+                    },
+                },
+            );
+            assert!(!node.slot_free(kind, None));
+            assert!(node.slot_free(kind, Some(sid)));
+            sessions.push((kind, sid));
+        }
+        node.expire_pending();
+        assert_eq!(node.pending.len(), 3);
+        for (kind, sid) in sessions {
+            assert_eq!(
+                node.pending.contains_key(&sid),
+                kind != Some(Capability::Files)
             );
         }
     }

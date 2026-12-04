@@ -51,6 +51,25 @@ impl SignalClient {
     }
 
     pub async fn connect_with_ca(url: &str, ticket: &str, ca_der: Option<&[u8]>) -> Result<Self> {
+        Self::open(url, ticket, ca_der, false).await
+    }
+
+    /// Advertise support for authenticated, per-session access revocation.
+    /// Older control servers ignore the HTTP header and retain socket revocation.
+    pub async fn connect_with_session_revocations(
+        url: &str,
+        ticket: &str,
+        ca_der: Option<&[u8]>,
+    ) -> Result<Self> {
+        Self::open(url, ticket, ca_der, true).await
+    }
+
+    async fn open(
+        url: &str,
+        ticket: &str,
+        ca_der: Option<&[u8]>,
+        revocations: bool,
+    ) -> Result<Self> {
         let mut roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Some(der) = ca_der {
@@ -74,6 +93,12 @@ impl SignalClient {
             "Sec-WebSocket-Protocol",
             HeaderValue::from_static(SUBPROTOCOL),
         );
+        if revocations {
+            request.headers_mut().insert(
+                "Kiteclef-Session-Events",
+                HeaderValue::from_static("revoke-v1"),
+            );
+        }
         let (ws, resp) = connect_async_tls_with_config(
             request,
             None,

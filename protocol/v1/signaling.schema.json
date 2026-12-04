@@ -96,15 +96,43 @@
           "file.read",
           "file.write",
           "terminal",
-          "seamless"
+          "seamless",
+          "ports"
         ]
       },
       "minItems": 1,
       "maxItems": 9,
       "uniqueItems": true,
-      "contains": {
-        "const": "view"
-      }
+      "oneOf": [
+        {
+          "contains": {
+            "const": "view"
+          },
+          "not": {
+            "contains": {
+              "const": "ports"
+            }
+          }
+        },
+        {
+          "items": {
+            "enum": [
+              "file.read",
+              "file.write"
+            ]
+          }
+        },
+        {
+          "const": [
+            "seamless"
+          ]
+        },
+        {
+          "const": [
+            "ports"
+          ]
+        }
+      ]
     },
     "Hash": {
       "type": "string",
@@ -217,34 +245,14 @@
           ]
         },
         "scopes": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": [
-              "view",
-              "audio",
-              "input",
-              "clipboard.read",
-              "clipboard.write",
-              "file.read",
-              "file.write",
-              "terminal",
-              "seamless"
-            ]
-          },
-          "minItems": 1,
-          "maxItems": 9,
-          "uniqueItems": true,
-          "contains": {
-            "const": "view"
-          }
+          "$ref": "#/$defs/Scopes"
         },
         "formats": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/Format"
           },
-          "minItems": 1,
+          "minItems": 0,
           "maxItems": 16,
           "uniqueItems": true
         },
@@ -262,6 +270,41 @@
         "scopes",
         "formats",
         "expires_at"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "scopes": {
+                "contains": {
+                  "const": "view"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "formats": {
+                "minItems": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "formats": {
+                "maxItems": 0
+              },
+              "mode": {
+                "const": "builtin.rtc"
+              }
+            },
+            "not": {
+              "required": [
+                "grant_id"
+              ]
+            }
+          }
+        }
       ]
     },
     "Accept": {
@@ -280,27 +323,7 @@
           ]
         },
         "granted": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": [
-              "view",
-              "audio",
-              "input",
-              "clipboard.read",
-              "clipboard.write",
-              "file.read",
-              "file.write",
-              "terminal",
-              "seamless"
-            ]
-          },
-          "minItems": 1,
-          "maxItems": 9,
-          "uniqueItems": true,
-          "contains": {
-            "const": "view"
-          }
+          "$ref": "#/$defs/Scopes"
         },
         "expires_at": {
           "type": "string",
@@ -619,7 +642,8 @@
         "relay.request",
         "relay.ticket",
         "wol.dispatch",
-        "wol.result"
+        "wol.result",
+        "session.revoked"
       ]
     },
     "from": {},
@@ -1153,6 +1177,49 @@
               "generation"
             ]
           },
+          {
+            "required": [
+              "sig"
+            ]
+          },
+          {
+            "required": [
+              "key_version"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "session.revoked"
+        },
+        "from": {
+          "const": "server"
+        },
+        "to": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "reason"
+          ],
+          "properties": {
+            "reason": {
+              "const": "access_revoked"
+            }
+          }
+        }
+      },
+      "required": [
+        "sid",
+        "generation"
+      ],
+      "not": {
+        "anyOf": [
           {
             "required": [
               "sig"

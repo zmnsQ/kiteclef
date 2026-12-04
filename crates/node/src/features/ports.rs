@@ -1,6 +1,7 @@
 //! Each side chooses its own loopback endpoint in the local UI. A peer may
 //! propose a rule name and direction but cannot provide a socket address.
 use super::FeatureContext;
+use crate::capability::{PortGrant, PortRole};
 use anyhow::{bail, ensure, Context, Result};
 use rd_tunnel::{Rule, Stats, Tunnel};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,12 @@ enum Side {
     Target,
 }
 impl Side {
+    fn policy(self) -> PortRole {
+        match self {
+            Self::Listen => PortRole::Listen,
+            Self::Target => PortRole::Target,
+        }
+    }
     fn opposite(self) -> Self {
         match self {
             Self::Listen => Self::Target,
@@ -166,19 +173,33 @@ impl Entry {
         Ok(())
     }
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Available {
+    name: String,
+    direction: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Catalog {
+    available_rules: Vec<Available>,
+}
+
 struct Book {
+    available_rules: Vec<Available>,
     rules: BTreeMap<String, Entry>,
     host: bool,
 }
 impl Book {
     fn new(host: bool) -> Self {
         Self {
+            available_rules: vec![],
             rules: BTreeMap::new(),
             host,
         }
     }
     fn list(&self) -> Value {
-        json!({"rules":self.rules.values().map(Entry::status).collect::<Vec<_>>()})
+        json!({"available_rules":self.available_rules,"rules":self.rules.values().map(Entry::status).collect::<Vec<_>>()})
     }
     fn number(&self) -> u64 {
         loop {
@@ -211,7 +232,8 @@ impl Book {
         let accepted: &[&str] = match method {
             "ports.list" => &[],
             "ports.create" => &["name", "direction", "local_port"],
-            "ports.approve" | "ports.start" => &["rule_id", "local_port"],
+            "ports.approve" => &["rule_id", "local_port", "remember"],
+            "ports.start" => &["rule_id", "local_port"],
             "ports.stop" | "ports.reject" | "ports.remove" => &["rule_id"],
             _ => bail!("INVALID_MESSAGE: unsupported ports method"),
         };
@@ -386,10 +408,36 @@ impl Book {
         }
     }
 }
+async fn send_catalog(ctx: &FeatureContext, rules: &[PortGrant]) -> Result<()> {
+    let available_rules = rules
+        .iter()
+        .map(|r| Available {
+            name: r.name.clone(),
+            direction: match r.local_role {
+                PortRole::Target => Side::Listen,
+                PortRole::Listen => Side::Target,
+            }
+            .direction()
+            .to_owned(),
+        })
+        .collect();
+    ctx.pc
+        .send_text(
+            ctx.label,
+            &serde_json::to_string(&Catalog { available_rules })?,
+        )
+        .await
+}
+
 pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
     let stream = ctx.byte_stream("rd.ports.data.v1").await?;
     let tunnel = Tunnel::from_paired_datachannel(stream, ctx.host);
     let mut book = Book::new(ctx.host);
+    let mut grants = vec![];
+    if let Some(store) = &ctx.resources {
+        grants = store.read()?.ports;
+        send_catalog(&ctx, &grants).await?;
+    }
     let mut timer = tokio::time::interval(Duration::from_secs(2));
     let changed = |book: &Book| {
         crate::event(
@@ -406,7 +454,12 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
         }
     };
     loop {
-        if !ctx.grants.borrow_and_update().iter().any(|s| s == "view") {
+        if !ctx
+            .grants
+            .borrow_and_update()
+            .iter()
+            .any(|s| s == "view" || (ctx.account_capability && s == "ports"))
+        {
             break;
         }
         tokio::select! {biased;
@@ -414,16 +467,44 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
             _=tunnel.disconnected()=>break,
             req=ctx.commands.recv()=>{
                 let Some(req)=req else{break};
+                if req.method=="ports.approve" && req.params["remember"]==true && ctx.resources.is_none() {
+                    let _ = req.reply.send(Err(anyhow::anyhow!("FORBIDDEN: persistent grants require a local dedicated session")));
+                    continue;
+                }
                 let result=match book.command(&tunnel,&req.method,&req.params).await {
-                    Ok(Some(frame))=>{send(frame).await?;changed(&book);Ok(book.list())}
+                    Ok(Some(frame))=>{
+                        if req.method=="ports.approve" && req.params["remember"]==true {
+                            let e=&book.rules[&frame.rule_id];
+                            let grant=PortGrant{name:e.name.clone(),local_role:e.side.policy(),local_port:e.port.context("missing local port")?};
+                            let store=ctx.resources.as_ref().context("missing local policy")?;
+                            grants=store.edit(|p| {p.ports.retain(|g|g.name!=grant.name||g.local_role!=grant.local_role); p.ports.push(grant);Ok(())})?.ports;
+                            send_catalog(&ctx,&grants).await?;
+                        }
+                        send(frame).await?;changed(&book);Ok(book.list())
+                    }
                     Ok(None)=>Ok(book.list()),
                     Err(e)=>Err(e),
                 };
                 let _=req.reply.send(result);
             }
             raw=ctx.pc.recv_text(ctx.label,Duration::from_secs(3600))=>{
-                let raw=raw?;ensure!(raw.len()<=2048,"oversize port control");
-                if let Some(reply)=book.receive(&tunnel,serde_json::from_str(&raw)?).await?{send(reply).await?;}
+                let raw=raw?;ensure!(raw.len()<=16384,"oversize port control");
+                if !ctx.host && ctx.account_capability {
+                    if let Ok(catalog)=serde_json::from_str::<Catalog>(&raw) {
+                        ensure!(catalog.available_rules.len()<=LIMIT && catalog.available_rules.iter().all(|r|Book::valid_name(&r.name)&&matches!(r.direction.as_str(),"local_to_remote"|"remote_to_local")),"invalid port catalog");
+                        book.available_rules=catalog.available_rules; changed(&book);continue;
+                    }
+                }
+                ensure!(raw.len()<=2048,"oversize port control");
+                let frame:Frame=serde_json::from_str(&raw)?;
+                let offer=matches!(&frame.action,Action::Offer{..}).then(||frame.rule_id.clone());
+                if let Some(reply)=book.receive(&tunnel,frame).await?{send(reply).await?;}
+                if let Some(e)=offer.as_ref().and_then(|id|book.rules.get(id)).filter(|e|e.phase==Phase::AwaitingLocal) {
+                    if let Some(g)=grants.iter().find(|g|g.name==e.name && g.local_role==e.side.policy()) {
+                        let args=json!({"rule_id":offer,"local_port":g.local_port});
+                        if let Some(reply)=book.command(&tunnel,"ports.approve",&args).await? {send(reply).await?;}
+                    }
+                }
                 changed(&book);
             }
             _=timer.tick()=>{

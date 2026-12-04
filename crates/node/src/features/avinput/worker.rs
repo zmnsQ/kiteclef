@@ -23,6 +23,8 @@ pub(super) struct Metrics {
     pub rms: f32,
     pub peak: f32,
     pub connected: [bool; SLOTS],
+    pub generations: [u32; SLOTS],
+    pub physical_ids: [Option<String>; SLOTS],
     // Filled only by the synthetic endpoints. Physical input stays in the data plane.
     pub fixture_axes: [Option<i16>; SLOTS],
     pub fixture_rumble: Option<(u8, u16, u16, u16)>,
@@ -33,6 +35,7 @@ pub(super) enum Event {
 }
 pub(super) enum Incoming {
     Data(Vec<u8>),
+    Bindings([Option<String>; SLOTS]),
     TestRumble(u8),
 }
 pub(super) struct Worker {
@@ -211,13 +214,9 @@ fn play_mic(mut io: Io, opts: Options, test: bool) -> Result<()> {
 }
 fn capture_pads(mut io: Io, opts: Options, test: bool) -> Result<()> {
     let mut pads: [Option<Physical>; SLOTS] = std::array::from_fn(|_| None);
-    for (i, id) in opts.bindings.iter().enumerate() {
-        if let Some(id) = id {
-            if !test {
-                pads[i] = Some(Physical::open(id)?);
-            }
-        }
-    }
+    let mut bound: [Option<String>; SLOTS] = Default::default();
+    let mut desired = opts.bindings;
+    let mut retry = [Duration::ZERO; SLOTS];
     let mut slots = PhysicalSlots::default();
     let start = Instant::now();
     let mut previous = [None; SLOTS];
@@ -225,7 +224,15 @@ fn capture_pads(mut io: Io, opts: Options, test: bool) -> Result<()> {
     io.start();
     while io.running() {
         let now = start.elapsed();
-        while let Ok(Incoming::Data(bytes)) = io.rx.try_recv() {
+        while let Ok(incoming) = io.rx.try_recv() {
+            let bytes = match incoming {
+                Incoming::Data(bytes) => bytes,
+                Incoming::Bindings(bindings) => {
+                    desired = bindings;
+                    continue;
+                }
+                Incoming::TestRumble(_) => continue,
+            };
             if !io.running() {
                 break;
             }
@@ -247,8 +254,29 @@ fn capture_pads(mut io: Io, opts: Options, test: bool) -> Result<()> {
             }
         }
         for i in 0..SLOTS {
-            if opts.bindings[i].is_none() {
+            if bound[i] != desired[i] {
+                // An unplug/replacement retires the previous generation before
+                // the next pad can inherit the slot or receive its vibration.
+                for frame in slots.sample(i as u8, None, now)? {
+                    io.send(frame.encode()?)?;
+                }
+                pads[i] = None;
+                previous[i] = None;
+                sent[i] = None;
+                retry[i] = Duration::ZERO;
+                bound[i] = desired[i].clone();
+                io.report(|m| {
+                    m.connected[i] = false;
+                    m.generations[i] = 0;
+                    m.physical_ids[i] = bound[i].clone();
+                });
+            }
+            let Some(id) = bound[i].as_deref() else {
                 continue;
+            };
+            if !test && pads[i].is_none() && now >= retry[i] {
+                pads[i] = Physical::open(id).ok();
+                retry[i] = now + Duration::from_millis(500);
             }
             let sample = if test {
                 Some(PadState {
@@ -279,7 +307,14 @@ fn capture_pads(mut io: Io, opts: Options, test: bool) -> Result<()> {
             }
             for frame in slots.sample(i as u8, sample, now)? {
                 io.send(frame.encode()?)?;
-                io.report(|m| m.frames += 1);
+                io.report(|m| {
+                    m.frames += 1;
+                    m.generations[i] = if sample.is_some() {
+                        frame.generation
+                    } else {
+                        0
+                    };
+                });
             }
             previous[i] = sample;
             sent[i] = Some(now);
@@ -327,11 +362,13 @@ fn receive_pads(mut io: Io, test: bool) -> Result<()> {
                                     m.fixture_axes[frame.slot as usize] = Some(s.sticks[0]);
                                 }
                             }
-                            m.connected[frame.slot as usize] =
-                                !matches!(frame.input, Input::Disconnect);
+                            let i = frame.slot as usize;
+                            m.connected[i] = !matches!(frame.input, Input::Disconnect);
+                            m.generations[i] = if m.connected[i] { frame.generation } else { 0 };
                         });
                     }
                 }
+                Ok(Incoming::Bindings(_)) => continue,
                 Ok(Incoming::TestRumble(slot)) => {
                     ensure!(test, "fixture disabled");
                     feedback.push((

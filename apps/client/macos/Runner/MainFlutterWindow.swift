@@ -25,7 +25,107 @@ private final class WindowDragRegion: NSView {
   }
 }
 
+/// A second Flutter view on the existing engine shares the authenticated node,
+/// texture registry, and Dart controller with the workspace.
+final class RemoteCanvasWindow: NSWindow {
+  override func sendEvent(_ event: NSEvent) {
+    if !event.fromRemoteDesktopInput { super.sendEvent(event) }
+  }
+}
+
+private final class RemoteCanvasWindows: NSObject, NSWindowDelegate {
+  private let channel: FlutterMethodChannel
+  private weak var main: MainFlutterWindow?
+  private let engine: FlutterEngine
+  private var child: RemoteCanvasWindow?
+  private var session: String?
+
+  init(engine: FlutterEngine, main: MainFlutterWindow) {
+    self.engine = engine
+    self.main = main
+    channel = FlutterMethodChannel(name: "dev.remotedesktop/session-window", binaryMessenger: engine.binaryMessenger)
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, reply in
+      guard let self else { reply(FlutterMethodNotImplemented); return }
+      let args = call.arguments as? [String: Any]
+      guard let id = args?["sid"] as? String, !id.isEmpty else {
+        reply(FlutterError(code: "INVALID_SESSION", message: "会话已结束", details: nil)); return
+      }
+      switch call.method {
+      case "open":
+        if self.session != id { self.dismiss() }
+        if self.child == nil {
+          let view = FlutterViewController(engine: self.engine, nibName: nil, bundle: nil)
+          let window = RemoteCanvasWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 720),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+          window.isReleasedWhenClosed = false
+          window.contentViewController = view
+          window.delegate = self
+          window.minSize = NSSize(width: 480, height: 320)
+          window.title = args?["title"] as? String ?? "远程控制"
+          window.collectionBehavior.insert(.fullScreenPrimary)
+          window.setFrameAutosaveName("KiteclefRemoteCanvas")
+          if !window.setFrameUsingName("KiteclefRemoteCanvas") { window.center() }
+          self.child = window
+          self.session = id
+        }
+        guard let child = self.child, let view = child.contentViewController as? FlutterViewController else {
+          reply(FlutterError(code: "WINDOW_UNAVAILABLE", message: "无法创建远控窗口", details: nil)); return
+        }
+        if child.isMiniaturized { child.deminiaturize(nil) }
+        child.makeKeyAndOrderFront(nil)
+        reply(NSNumber(value: view.viewIdentifier))
+      case "screen":
+        // Read the display that owns this Flutter view. The workspace and the
+        // streaming window may be on different monitors with different scales.
+        let viewId = (args?["view_id"] as? NSNumber)?.int64Value
+        let childView = self.child?.contentViewController as? FlutterViewController
+        let window: NSWindow? = (viewId == 0) ? self.main :
+          ((self.session == id && childView.map { Int64($0.viewIdentifier) } == viewId) ? self.child : nil)
+        guard let screen = window?.screen,
+              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+              let mode = CGDisplayCopyDisplayMode(number.uint32Value) else {
+          reply(nil); return
+        }
+        let rotation = Int(CGDisplayRotation(number.uint32Value).rounded()) % 180
+        let landscape = rotation == 0
+        reply(["width": landscape ? mode.pixelWidth : mode.pixelHeight,
+               "height": landscape ? mode.pixelHeight : mode.pixelWidth,
+               "scale": screen.backingScaleFactor])
+      case "close":
+        if self.session == id { self.dismiss() }
+        reply(nil)
+      case "workspace":
+        if self.session == id {
+          self.main?.deminiaturize(nil)
+          self.main?.makeKeyAndOrderFront(nil)
+        }
+        reply(nil)
+      default: reply(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private func dismiss() {
+    guard let child else { return }
+    child.delegate = nil
+    child.orderOut(nil)
+    child.contentViewController = nil
+    child.close()
+    self.child = nil
+    session = nil
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if sender === child, let session {
+      channel.invokeMethod("closeRequested", arguments: session)
+    }
+    return false
+  }
+}
+
 class MainFlutterWindow: NSWindow {
+  private var canvasWindows: RemoteCanvasWindows?
   private var updater: AppUpdater?
   private var tray: TrayController?
 
@@ -62,7 +162,18 @@ class MainFlutterWindow: NSWindow {
     titlebarAppearsTransparent = true
     titlebarSeparatorStyle = .none
     styleMask.insert(.fullSizeContentView)
-    let controller = FlutterViewController()
+    let sharedEngine = FlutterEngine(name: "kiteclef.desktop", project: nil, allowHeadlessExecution: true)
+    let controller = FlutterViewController(engine: sharedEngine, nibName: nil, bundle: nil)
+    // Flutter 3.50's macOS embedder uses this same switch when its window
+    // controller creates multiple views. Keep ID 0 for the main window and
+    // for plugins that still obtain their presenter through engine.viewController.
+    let multiView = NSSelectorFromString("enableMultiView")
+    if sharedEngine.responds(to: multiView) {
+      sharedEngine.viewController = nil
+      _ = sharedEngine.perform(multiView)
+      sharedEngine.viewController = controller
+      canvasWindows = RemoteCanvasWindows(engine: sharedEngine, main: self)
+    }
     contentViewController = controller
     let dragRegion = WindowDragRegion()
     dragRegion.translatesAutoresizingMaskIntoConstraints = false

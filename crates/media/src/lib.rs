@@ -143,6 +143,8 @@ pub struct ScreenSource {
     out: Option<ChildStdout>,
     timed: bool,
     measured: bool,
+    capture_timing: bool,
+    expected_size: (u32, u32),
     reaped: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl ScreenSource {
@@ -170,7 +172,7 @@ impl ScreenSource {
             &p.codec,
         ]);
         if cfg!(target_os = "macos") && !audio {
-            command.args(["--timed-output", "--encoder-stats"]);
+            command.args(["--timed-output", "--encoder-stats", "--capture-timing"]);
         }
         if audio {
             command.arg("--audio");
@@ -193,13 +195,15 @@ impl ScreenSource {
             if audio {
                 &magic == b"RDA1"
             } else {
-                matches!(&magic, b"RDS1" | b"RDS2" | b"RDS3")
+                matches!(&magic, b"RDS1" | b"RDS2" | b"RDS3" | b"RDS4")
             },
             "screen capture unavailable"
         );
         Ok(Self {
             timed: &magic != b"RDS1" && !audio,
-            measured: &magic == b"RDS3",
+            measured: matches!(&magic, b"RDS3" | b"RDS4"),
+            capture_timing: &magic == b"RDS4",
+            expected_size: (p.width, p.height),
             reaped: None,
             child: Some(child),
             out: Some(out),
@@ -235,6 +239,7 @@ impl Drop for ScreenSource {
 }
 struct CapturedFrame {
     encode_ms: Option<f64>,
+    capture_delivery_ms: Option<f64>,
     dimensions: Option<(u32, u32)>,
     bytes: Vec<u8>,
     source: Option<(u64, u64)>,
@@ -248,16 +253,27 @@ impl ScreenSource {
         } else {
             None
         };
-        let (encode_ms, dimensions) = if self.measured {
+        let (encode_ms, capture_delivery_ms, dimensions) = if self.measured {
             let elapsed_ns = out.read_u64().await?;
+            let delivery = if self.capture_timing {
+                let ns = out.read_u64().await?;
+                (ns != u64::MAX).then_some(ns as f64 / 1_000_000.0)
+            } else {
+                None
+            };
             let dimensions = (out.read_u32().await?, out.read_u32().await?);
             ensure!(
-                desktop::MODES.contains(&dimensions),
-                "unexpected encoded dimensions"
+                dimensions == self.expected_size,
+                "capture encoder returned {dimensions:?} for requested {:?}",
+                self.expected_size
             );
-            (Some(elapsed_ns as f64 / 1_000_000.0), Some(dimensions))
+            (
+                Some(elapsed_ns as f64 / 1_000_000.0),
+                delivery,
+                Some(dimensions),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let length = out.read_u32().await? as usize;
         ensure!((1..=8_000_000).contains(&length), "bad access unit length");
@@ -265,6 +281,7 @@ impl ScreenSource {
         out.read_exact(&mut bytes).await?;
         Ok(CapturedFrame {
             encode_ms,
+            capture_delivery_ms,
             dimensions,
             bytes,
             source,
@@ -423,7 +440,7 @@ pub async fn send_video(
     rate.record(last_sent);
     let _ = tx.try_send(json!({"event":"sent.video","count":1,"capture_epoch":0,
         "source_sequence":first.source.map(|v|v.0),"source_pts_ns":first.source.map(|v|v.1),
-        "pipe_pulled":first.pulled,"encode_ms":first.encode_ms,"fps":null,
+        "pipe_pulled":first.pulled,"encode_ms":first.encode_ms,"capture_delivery_ms":first.capture_delivery_ms,"fps":null,
         "width":first.dimensions.map(|v|v.0),"height":first.dimensions.map(|v|v.1)}));
     let mut active = Some(initial);
     let mut count = 1_u64;
@@ -504,7 +521,7 @@ pub async fn send_video(
         count += 1;
         let _ = tx.try_send(json!({"event":"sent.video","count":count,"capture_epoch":epoch,
             "source_sequence":data.source.map(|v|v.0),"source_pts_ns":data.source.map(|v|v.1),"pipe_pulled":data.pulled,
-            "encode_ms":data.encode_ms,"fps":rate.record(next_time),"width":data.dimensions.map(|v|v.0),"height":data.dimensions.map(|v|v.1),
+            "encode_ms":data.encode_ms,"capture_delivery_ms":data.capture_delivery_ms,"fps":rate.record(next_time),"width":data.dimensions.map(|v|v.0),"height":data.dimensions.map(|v|v.1),
             "source_interval_ms":capture_interval_ms,"packetize_send_ms":next_time.elapsed().as_secs_f64()*1000.}));
     }
 }
@@ -579,7 +596,7 @@ pub async fn receive(
     hevc: bool,
     mut dimensions: Vec<(u32, u32)>,
 ) -> Result<()> {
-    dimensions.retain(|d| desktop::MODES.contains(d));
+    dimensions.retain(|&(w, h)| desktop::native_raster(w, h));
     ensure!(!dimensions.is_empty(), "no negotiated video dimensions");
     let dimensions = Arc::new(dimensions);
     let mut readers = JoinSet::new();

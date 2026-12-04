@@ -16,6 +16,7 @@ struct Desktop {
     launches: usize,
     kill_on_capture: bool,
     fail_control: bool,
+    presses: Vec<u64>,
 }
 #[derive(Clone, Default)]
 struct TestBackend(Rc<RefCell<Desktop>>);
@@ -47,6 +48,16 @@ impl WindowBackend for TestBackend {
             Operation::Minimize => win.state = WindowState::Minimized,
             Operation::Close => {} // The OS can still display a save prompt.
         }
+        Ok(())
+    }
+    fn background(
+        &mut self,
+        window: &NativeWindow,
+        _: &FrameHeader,
+        _: rd_seamless::MappedPoint,
+        _: &rd_seamless::protocol::BackgroundAction,
+    ) -> Result<(), BackendError> {
+        self.0.borrow_mut().presses.push(window.id);
         Ok(())
     }
     fn capture(&mut self, _: u64) -> Result<Frame, BackendError> {
@@ -383,4 +394,42 @@ fn viewer_applies_ordered_deltas_or_resynchronizes() {
     assert_eq!(view.windows[0].title, "Updated");
     assert_eq!(view.apply(delta), Err(ControlError::RevisionMismatch));
     assert_eq!(Success::Snapshot(view), ok(&mut host, 2, Command::List {}));
+}
+
+#[test]
+fn background_control_needs_exact_application_grant_and_current_frame() {
+    use rd_seamless::protocol::BackgroundAction;
+    let (backend, mut host) = setup();
+    let binding = first(&mut host);
+    let (frame, _) = host.capture(&binding).unwrap();
+    let cmd = |frame: FrameHeader| Command::Background {
+        frame,
+        viewport: aspect_fit(400., 400., (400, 200)).unwrap(),
+        x: 200.,
+        y: 150.,
+        action: BackgroundAction::Press,
+    };
+    assert_eq!(
+        err(&mut host, 3, cmd(frame.clone())),
+        ControlError::PermissionDenied
+    );
+    host.set_background_apps(BTreeSet::from(["example.other".into()]));
+    assert_eq!(
+        err(&mut host, 4, cmd(frame.clone())),
+        ControlError::PermissionDenied
+    );
+    host.set_background_apps(BTreeSet::from(["example.fixture".into()]));
+    ok(&mut host, 5, cmd(frame.clone()));
+    let mut stale = frame.clone();
+    stale.geometry += 1;
+    assert_eq!(err(&mut host, 6, cmd(stale)), ControlError::StaleFrame);
+    let mut stale = frame.clone();
+    stale.lease += 1;
+    assert_eq!(err(&mut host, 7, cmd(stale)), ControlError::StaleLease);
+    host.set_background_apps(BTreeSet::new());
+    assert_eq!(
+        err(&mut host, 8, cmd(frame)),
+        ControlError::PermissionDenied
+    );
+    assert_eq!(backend.0.borrow().presses.len(), 1);
 }

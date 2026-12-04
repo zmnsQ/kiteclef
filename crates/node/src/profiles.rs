@@ -5,6 +5,154 @@ use rd_media::desktop::{self, Profile};
 use serde_json::{json, Value};
 
 const CATALOG: &str = "a=x-kiteclef-display-catalog:1";
+const NATIVE: &str = "a=x-kiteclef-native-raster:1";
+const RASTERS: &str = "a=x-kiteclef-native-formats:";
+const VIEWER_MODES: &str = "a=x-kiteclef-viewer-modes:";
+
+pub(super) fn viewer_modes(sdp: &str, displays: &Value) -> String {
+    let mut modes = Vec::new();
+    for d in displays["displays"].as_array().into_iter().flatten() {
+        let (Some(w), Some(h)) = (
+            d["width"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            d["height"].as_u64().and_then(|n| u32::try_from(n).ok()),
+        ) else {
+            continue;
+        };
+        let fps = d["refresh_hz"]
+            .as_f64()
+            .filter(|n| *n >= 24.0 && *n <= 241.0)
+            .map_or(60, |n| n.round() as u32);
+        if !desktop::native_raster(w, h) {
+            continue;
+        }
+        let mode = format!("{w}x{h}@{}", fps.clamp(24, 240));
+        if !modes.contains(&mode) && modes.len() < 8 {
+            modes.push(mode);
+        }
+    }
+    if modes.is_empty() {
+        return sdp.to_owned();
+    }
+    sdp.replacen(
+        "\r\nm=",
+        &format!("\r\n{VIEWER_MODES}{}\r\nm=", modes.join(",")),
+        1,
+    )
+}
+
+pub(super) fn requested_viewer_modes(sdp: &str) -> Result<&str> {
+    let Some(line) = session_lines(sdp).find_map(|l| l.strip_prefix(VIEWER_MODES)) else {
+        return Ok("");
+    };
+    ensure!(
+        line.len() <= 160 && line.split(',').count() <= 8,
+        "invalid viewer display sizes"
+    );
+    for mode in line.split(',') {
+        let (size, rate) = mode.split_once('@').context("invalid viewer refresh")?;
+        let (w, h) = size.split_once('x').context("invalid viewer size")?;
+        ensure!(
+            desktop::native_raster(w.parse()?, h.parse()?)
+                && (24..=240).contains(&rate.parse::<u32>()?),
+            "unsupported viewer display dimensions"
+        );
+    }
+    Ok(line)
+}
+
+fn session_lines(sdp: &str) -> impl Iterator<Item = &str> {
+    sdp.lines().take_while(|l| !l.starts_with("m="))
+}
+
+pub(super) fn offer_native(sdp: &str) -> String {
+    sdp.replacen("\r\nm=", &format!("\r\n{NATIVE}\r\nm="), 1)
+}
+pub(super) fn offered_native(sdp: &str) -> bool {
+    session_lines(sdp).any(|l| l == NATIVE)
+}
+pub(super) fn has_native_answer(sdp: &str) -> bool {
+    session_lines(sdp).any(|l| l.starts_with(RASTERS))
+}
+
+/// These exact rasters are in the signed Host answer, only if the Viewer
+/// explicitly advertised support in its signed offer. Fixed v1 catalogs remain stable.
+pub(super) fn answer_native(sdp: &str, codec: &str, probed: &Value) -> String {
+    let Some(formats) = probed["formats"].as_array() else {
+        return sdp.to_owned();
+    };
+    let rasters: Vec<_> = formats
+        .iter()
+        .filter_map(|f| {
+            let w = u32::try_from(f["width"].as_u64()?).ok()?;
+            let h = u32::try_from(f["height"].as_u64()?).ok()?;
+            let r = u32::try_from(f["fps"].as_u64()?).ok()?;
+            desktop::native_rate(w, h, r).then(|| format!("{w}x{h}@{r}"))
+        })
+        .take(64)
+        .collect();
+    if rasters.is_empty() {
+        return sdp.to_owned();
+    }
+    sdp.replacen(
+        "\r\nm=",
+        &format!("\r\n{RASTERS}{codec} {}\r\nm=", rasters.join(",")),
+        1,
+    )
+}
+
+pub(super) fn append_native(
+    offer: &str,
+    answer: &str,
+    available: &mut Vec<Value>,
+) -> Result<Vec<Value>> {
+    let mut verified = Vec::new();
+    if !offered_native(offer) {
+        return Ok(verified);
+    }
+    let mut lines = session_lines(answer).filter_map(|l| l.strip_prefix(RASTERS));
+    let Some(line) = lines.next() else {
+        return Ok(verified);
+    };
+    ensure!(
+        lines.next().is_none() && line.len() <= 1024,
+        "invalid signed native raster catalog"
+    );
+    let (codec, items) = line
+        .split_once(' ')
+        .context("missing native raster codec")?;
+    ensure!(
+        available.iter().any(|f| f["codec"] == codec),
+        "unoffered native raster codec"
+    );
+    for (i, item) in items.split(',').enumerate() {
+        let (size, rate) = item.split_once('@').context("missing native raster rate")?;
+        let (width, height) = size.split_once('x').context("invalid native raster")?;
+        let (w, h, fps) = (
+            width.parse::<u32>()?,
+            height.parse::<u32>()?,
+            rate.parse::<u32>()?,
+        );
+        ensure!(
+            i < 64 && desktop::native_rate(w, h, fps),
+            "unsupported signed native raster"
+        );
+        let format = Profile {
+            width: w,
+            height: h,
+            fps,
+            codec: codec.into(),
+            bitrate: desktop::bitrate_for_size(w, h, fps),
+        }
+        .format();
+        if !available.contains(&format) {
+            available.push(format.clone())
+        }
+        if !verified.contains(&format) {
+            verified.push(format);
+        }
+    }
+    Ok(verified)
+}
 
 pub(super) fn announce(sdp: &str) -> String {
     sdp.replacen("\r\nm=", &format!("\r\n{CATALOG}\r\nm="), 1)
@@ -86,7 +234,7 @@ pub(super) fn request(p: &Value, codec: &str) -> Result<Profile> {
     let bitrate = if fields.contains_key("bitrate") {
         number("bitrate")?
     } else {
-        desktop::bitrate_for_rate(width, fps)
+        desktop::bitrate_for_size(width, height, fps)
     };
     let codec = p
         .get("codec")
@@ -120,6 +268,7 @@ pub(super) fn profiles(formats: &[Value], display: Option<&Value>) -> Vec<Value>
         let height = f["height"].as_u64()?;
         let rate = u32::try_from(f["fps"].as_u64()?).ok()?;
         if let Some(d) = display {
+            if !desktop::display_has_size(d,width,u32::try_from(height).ok()?) { return None; }
             if d["width"].as_u64()? < u64::from(width) || d["height"].as_u64()? < height {
                 return None;
             }
@@ -127,8 +276,34 @@ pub(super) fn profiles(formats: &[Value], display: Option<&Value>) -> Vec<Value>
                 return None;
             }
         }
-        Some(json!({"width":width,"height":height,"fps":rate,"codec":f["codec"],"bitrate":desktop::bitrate_for_rate(width,rate)}))
+        Some(json!({"width":width,"height":height,"fps":rate,"codec":f["codec"],"bitrate":desktop::bitrate_for_size(width,u32::try_from(height).ok()?,rate)}))
     }).collect()
+}
+
+/// Prefer a 1:1 capture of the selected screen. Larger desktops keep their
+/// aspect ratio within the negotiated hardware budget.
+pub(super) fn automatic(
+    formats: &[Value],
+    display: &Value,
+    codec: &str,
+    max_fps: u32,
+) -> Option<Profile> {
+    let candidates = profiles(formats, Some(display));
+    let dw = display["width"].as_u64()?;
+    let dh = display["height"].as_u64()?;
+    candidates
+        .iter()
+        .filter_map(|v| request(v, codec).ok())
+        .filter(|p| p.codec == codec && p.fps <= max_fps)
+        .max_by_key(|p| {
+            let (w, h) = (u64::from(p.width), u64::from(p.height));
+            (
+                (w, h) == (dw, dh),
+                (w * dh).abs_diff(dw * h) * 200 <= dw * h,
+                w * h,
+                p.fps,
+            )
+        })
 }
 
 /// The monitor can have an aspect ratio absent from the negotiated video catalog.
@@ -173,7 +348,7 @@ impl AdaptiveBitrate {
         profile: &Profile,
         now: std::time::Instant,
     ) -> Option<u32> {
-        if profile.fps < 90 || self.ceiling == 0 {
+        if self.ceiling == 0 {
             return None;
         }
         let kind = path["kind"].as_str()?;
@@ -229,6 +404,65 @@ impl AdaptiveBitrate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_authenticated_opt_in_extends_the_catalog_with_host_rasters() {
+        let raw = "v=0\r\nm=video\r\n";
+        let offer = offer_native(raw);
+        let response = answer_native(
+            raw,
+            "h264",
+            &json!({"formats":[
+                {"width":3024,"height":1964,"fps":60},{"width":2268,"height":1472,"fps":60}
+            ]}),
+        );
+        let base = desktop::formats_for(false);
+        let mut old = base.clone();
+        append_native(raw, &response, &mut old).unwrap();
+        assert_eq!(base, old);
+        let mut available = base.clone();
+        append_native(&offer, &response, &mut available).unwrap();
+        let screen = json!({"width":3024,"height":1964,"logical_width":1512,"logical_height":982,
+            "refresh_hz":120,"capture_sizes":[{"width":3024,"height":1964},{"width":2268,"height":1472}]});
+        let selected = automatic(&available, &screen, "h264", 60).unwrap();
+        assert_eq!(
+            (selected.width, selected.height, selected.fps),
+            (3024, 1964, 60)
+        );
+        let other =
+            json!({"width":3840,"height":2160,"capture_sizes":[{"width":1920,"height":1080}]});
+        assert!(!profiles(&available, Some(&other))
+            .iter()
+            .any(|p| p["width"] == 3024));
+        for invalid in [
+            "h264 3025x1964@60",
+            "h264 5120x2880@60",
+            "hevc 3024x1964@60",
+            "h264 3024x1964@255",
+            "h264 1x2",
+        ] {
+            let sdp = format!("v=0\r\n{RASTERS}{invalid}\r\nm=video\r\n");
+            assert!(append_native(&offer, &sdp, &mut base.clone()).is_err());
+        }
+        let media_only = format!("{raw}{RASTERS}h264 3024x1964@60\r\n");
+        append_native(&offer, &media_only, &mut old).unwrap();
+        assert_eq!(old, base);
+    }
+    #[test]
+    fn viewer_offer_contains_only_bounded_pixel_sizes_and_refresh() {
+        let sdp = viewer_modes(
+            &offer_native("v=0\r\nm=video\r\n"),
+            &json!({"displays":[
+                {"display_id":"private-id","name":"Private Display","width":3024,"height":1964,"refresh_hz":119.88},
+                {"width":5120,"height":2880,"refresh_hz":60},{"width":3024,"height":1964,"refresh_hz":120}
+            ]}),
+        );
+        assert!(!sdp.contains("private-id") && !sdp.contains("Private Display"));
+        assert_eq!(requested_viewer_modes(&sdp).unwrap(), "3024x1964@120");
+        assert!(requested_viewer_modes(
+            "v=0\r\na=x-kiteclef-viewer-modes:99999x1440@60\r\nm=video\r\n"
+        )
+        .is_err());
+    }
     #[test]
     fn presets_and_explicit_profiles_use_the_same_bounds() {
         for (name, w, h, r) in [

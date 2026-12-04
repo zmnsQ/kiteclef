@@ -33,7 +33,7 @@ void call(String id, String method, Map<String, dynamic> params) {
 | `login` | `server`（含 `/v1` 的 HTTPS URL）、`email,password`，可选 `name` 或 `device_name` | 设备身份认证与信令上线后，返回 `mfa_required:false,email,device_id,public_key,key_version` 和原有角色字段。需要邮箱验证码时返回 `mfa_required:true,challenge_id,masked_email,expires_in,retry_after`。 |
 | `login.email_code` | `challenge_id` | 在发起登录的节点进程重发，沿用原挑战 ID，返回 `expires_in,retry_after`（秒）。限流错误携带 `error.data.status:429` 和服务端提供的 `error.data.retry_after`。 |
 | `login.verify` | `challenge_id,email_code,remember_device`，可选 `device_name` | 在同一节点提交六位数字字符串。成功结果与密码直登一致。选中记住设备后，下次登录同一服务器和邮箱时，节点自动附带信任凭据。 |
-| `auth.restore` | 可选 `server,ca` | 缺省尝试最近一次缓存的服务器。成功返回 `restored:true` 和完整登录身份。无缓存、刷新令牌失效或设备已吊销时返回 `{"restored":false}`。网络暂时不可用时返回错误并保留缓存。 |
+| `auth.restore` | 可选 `server,ca` | 缺省尝试最近一次缓存的服务器。如找到已存的会话，节点先发送 `auth.restoring {email}`（仅供展示），成功验证后返回 `restored:true` 和完整登录身份。无缓存、刷新令牌失效或设备已吊销时返回 `{"restored":false}`。网络暂时不可用时返回错误并保留缓存。 |
 | `auth.trusted_devices` / `auth.revoke_trusted_device` | `{}` / `{"id":"…"}` | 当前账号的列表为 `{"devices":[…]}`，条目含 `id,name,created_at,last_used_at,expires_at,current`。以条目 ID 吊销，成功返回 `{}`。 |
 | `logout` | 可选 `forget_device`，默认 false | 显式退出后清除当前刷新令牌；选择忘记设备时也清除该账号的信任凭据。返回 `logged_out:true`。发起远端吊销后，`server_revoked` 表示控制面是否确认。 |
 | `incoming.get` / `incoming.set` | `{}` / 偏好局部更新，可选 `enabled`、`same_account_approval`（`auto` 或 `ask`）、`auto_scopes` | 返回三项完整值。双向节点支持修改 |
@@ -48,13 +48,16 @@ void call(String id, String method, Map<String, dynamic> params) {
 | `wake` / `wake.status` | `device_id` / `wake_id` | 控制面的 Wake 对象，含 `state,expires_at` |
 | `devices.revoke` | `device_id` | 吊销设备。Go 服务端要求最近五分钟内已重新认证 |
 
-客户端启动时可发出 `auth.restore`，同时保留访客入口。用户在恢复期间选择访客时，访客可直接上线。退出应用时关闭 RPC 管道即可保留下次登录，只有用户显式退出账号才调用 `logout`。运行期间，节点按访问令牌期限提前轮转，并把新刷新令牌原子写回后继续使用。控制面明确拒绝该刷新令牌时，节点清除相应会话缓存。
+桌面端启动后先调用 `auth.restore`。临时网络故障时保持账号恢复状态并自动重试；确认没有可用会话后才启动访客协助。退出应用时关闭 RPC 管道即可保留下次登录，只有用户显式退出账号才调用 `logout`。运行期间，节点按访问令牌期限提前轮转，并把新刷新令牌原子写回后继续使用。控制面明确拒绝该刷新令牌时，节点清除相应会话缓存。
 
 身份目录中的 `auth-v1` 按角色和服务器隔离。每个服务器记录最近登录会话及按规范化邮箱索引的受信凭据。Unix 新建目录权限为 `0700`，凭据文件为 `0600`，跨进程文件锁保护同一服务器的刷新轮转。密码、访问令牌和待验证挑战只在内存中使用。自签实例可在登录和恢复中传入 `ca`（DER/PEM 文件路径或 PEM 文本），也可通过进程环境配置 `RD_CA_DER`。
 
 配对索引按服务、账号、本机 UUID 和本机公钥隔离。Rust 在双方同意本场会话、Ed25519 签名与 DTLS 三方指纹验证通过、双方交换匹配的 `session.ready` 后写入对端公钥。设备列表和邀请均不会建立配对。已固定的公钥发生冲突时，出站 RPC 返回 `IDENTITY_MISMATCH`，入站邀请被拒绝并通知 `pairing.mismatch {device_id,sid}`。用户明确忘记旧配对后，下一次完整握手成功才会登记新公钥。旧单角色程序继续支持已有 JSON-RPC 调用。
 
-`session.invited` 提供本地 `role:"host"`、已验签的 `peer_id,peer_name,peer_key`、`sid`、`same_account`、`approval_policy` 与 `granted_scopes`。收到 `approval_policy:"auto"` 时，Rust 已按本机策略开启握手，UI 直接按此 SID 显示会话状态。`"ask"` 需要本机调用 `approve` 或 `decline`。系统权限不足时另有 `requires_local_permissions:true`。协助码邀请带 `grant_id` 和 `verification`。邀请超时、取消或关闭接收时，`session.invite_cancelled {sid,role,reason}` 通知 UI 清理审批框。`session.ready` 与 `session.closed` 都含本场本地角色。
+同一设备身份和信令连接最多同时承载四个会话，包括待审批邀请。桌面、文件、端口、融合各占一个名额。文件、端口、融合通过 `connect {peer_id,capability}` 独立发起，`capability` 分别为 `files`、`ports`、`seamless`。同类重复请求返回 `CONFLICT`。所有后续工具命令和 `disconnect` 携带各自的 `sid` 与 `generation`。关闭某个会话会保留其余会话，关闭接收入站仅结束本机作为 Host 的会话，注销会结束全部。支持单会话撤权的控制面可经已认证 WSS 发送 `session.revoked`。旧控制面仍可通过关闭 WSS 撤权。
+
+
+`session.invited` 提供本地 `role:"host"`、已验签的 `peer_id,peer_name,peer_key`、`sid`、`same_account`、`approval_policy` 与 `granted_scopes`。收到 `approval_policy:"auto"` 时，Rust 已按本机策略开启握手，UI 直接按此 SID 显示会话状态。`"ask"` 需要本机调用 `approve` 或 `decline`。自动允许时，系统拒绝输入权限会保留画面并通知双方仅可观看；采集预检失败则通过 `session.incoming_failed {sid,role,reason}` 提示本机并拒绝本次邀请。协助码邀请带 `grant_id` 和 `verification`。邀请超时、取消或关闭接收时，`session.invite_cancelled {sid,role,reason}` 通知 UI 清理审批框。`session.ready` 与 `session.closed` 都含本场本地角色。
 
 `engine.probe` 会检查 Host 本机回环端口（默认 47989，环境变量 `RD_GAMESTREAM_PORT` 可覆盖）和 `/serverinfo` 响应。端口可达只表明存在监听者。M3 交付的 GameStream 适配器报告配对证书、双端公钥绑定覆盖网及播放器尚不可用，返回 `CAPABILITY_UNAVAILABLE`。请求桥接模式且明确传入 `allow_fallback:true` 时，新会话以原授权范围签名协商 `builtin.rtc`。UI 可订阅 `engine.fallback`。
 
@@ -139,7 +142,7 @@ RD_INBOX="$TMPDIR/rd-received" RD_SCREEN_HELPER=/tmp/rd-screen-helper target/deb
 | 查询 | 结果 |
 | --- | --- |
 | `displays.list {}` | `displays[]` 包含 `display_id,name,primary,width,height,logical_width,logical_height,scale,refresh_hz,rotation,kind`。尺寸单位为像素或逻辑点，旋转单位为度，刷新率未知时可为空。macOS 对未报告固定刷新率的模式使用屏幕报告的最高刷新率。macOS ID 来自 CoreGraphics 显示 UUID，Windows ID 来自 DisplayConfig 目标设备路径 |
-| `virtual_display.list {}` | `provider,configurable,displays`。Windows 返回已安装的 MIT VDD 状态、当前配置数量和安装指引。macOS 返回系统已枚举的显示器，`kind` 可标记虚拟或假负载名称线索。外接 EDID 模拟器有可能与实体屏呈现相同信息 |
+| `virtual_display.list {}` | `provider,configurable,displays`。Windows 返回已安装的 MIT VDD 状态、当前配置数量和安装指引。macOS 查询镜像 helper 的可用性、临时屏模式与系统显示器。指定 `width,height,fps` 可查询本场所需的自定义模式 |
 | `platform.probe {}` | macOS 返回 VideoToolbox 分格式硬件会话初始化结果、录屏与辅助功能权限；Windows 返回 DXGI 适配器、可用 FFmpeg 硬编后端与各档位试编码结果。详细探测可持续数十秒 |
 
 以下变更须附活动会话的 `sid,generation:1`。服务端和远端 Viewer 均不参与本机管理操作。
@@ -183,7 +186,11 @@ Viewer 从本机 `session.ready` 和后续 `session.display_capabilities` 读取
 | Viewer `virtual_display.create` | 传 `{sid,generation:1,target:"host",width:1920,height:1200,fps:144,auto_remove_on_disconnect:true,select:true}`。成功结果包含 `display_id`、实际显示器 `mode` 和 `selected`；已选中时 `profile` 给出实际编码尺寸。节点选择可装入物理屏的最大已协商编码框，等比缩放。Viewer 取本机物理像素宽高比并从 `supported_modes` 选择。 |
 | `virtual_display.remove` | Viewer 带本场 `display_id`，恢复先前采集源并释放该显示器。断线、Host 退出也会释放租赁。仅本机 Windows Host 可用 `auto_remove_on_disconnect:false` 显式配置持久屏，支持在连接前准备无头主机。 |
 
-1080p、1440p 支持 30、60、90、120、144、240；4K 支持前五档。具名预设以 fhd、qhd、uhd 加帧率构成，原有 fhd、hd、qhd、uhd 指向 60。4K90/120/144 默认目标为 67.5/90/108 Mbps，可显式指定至 120 Mbps。高刷会话在同一路径的实测 RTT 持续升高时降低码率，恢复稳定后逐步回升至最近一次手工设定的上限。
+在新 macOS Host 上，`native_display_size` 给出所选显示器的 backing 像素、缩放系数与系统枚举的 `capture_sizes`。首次连接且未设置默认画质时，节点优先选取已协商的原生尺寸，最高 60 fps。可用帧率取自当前刷新率及硬编码器探测。签名 SDP 传递双方兼容的尺寸，旧端继续使用原目录。单边最长 4096 像素，每帧至多 3840 × 2160 个像素；超限时选择相同比例的可用尺寸。
+
+Viewer 将当前屏幕的宽、高、帧率传给 `media.profile.request`。省略 `bitrate` 可启用自适应，显式传入 bps 固定目标码率，例如 3000000、8000000、15000000、30000000、50000000、80000000、150000000。`bitrate_modes` 和 `max_bitrate` 指示对端支持范围，应用结果带 `bitrate_mode` 与实际配置的 `profile.bitrate`。VideoToolbox 逐次核对硬件状态和目标码率。实际发送的比特数会随画面内容变化。`encode_ms` 计量编码提交到回调，包含编码器内部等待；`capture_delivery_ms` 另行计量 WindowServer 显示时刻到提交的耗时。两者使用 Host 本地时钟。
+
+`virtual_display_platform:"macos"` 时，`mirror_profiles` 列出已通过硬编探测及会话协商的候选。Host 屏幕缺少所需模式时，Viewer 先查 `virtual_display.list {target:"host",width,height,fps}`，确认 `supported_modes` 包含目标。Host 须授予本场 input 并在本机开启 `virtual_display.allow`。Viewer 随后发送 `virtual_display.create {target:"host",width,height,fps,mirror:true,select:true,auto_remove_on_disconnect:true}`。返回的 `selected` 和 `profile` 确认实际采集尺寸。替换或结束镜像时恢复原采集目标。
 
 ### 本场受控权限
 
@@ -204,7 +211,7 @@ Viewer 从本机 `session.ready` 和后续 `session.display_capabilities` 读取
 | 批量传输 | `fs.copy`、`fs.job`、`fs.pause`、`fs.resume` | `side` 指源端，`base` 与 `paths` 描述选择，`destination` 为另一端目录，同时传 `source_lease/destination_lease`。暂停和恢复均传 `job_id`。恢复前核验部分文件摘要，接收方核验完整 SHA-256 后原子发布。快速撤权再开启会使旧租约失效，须显式恢复。 |
 | 端口映射 | `ports.list/create/approve/reject/start/stop/remove` | 创建时传 `name`、`direction: local_to_remote/remote_to_local` 与 `local_port`。对端使用自己的 `local_port` 批准 `rule_id`。两侧各自选择回环监听端或固定回环服务。启停与删除针对该规则，重启须对端再次批准。`ports.changed.rules` 含状态、活跃连接数及累计收发字节。 |
 | 麦克风 | `mic.devices/status/configure/set` | 当前主动控制方采集，被控方选定本机音频输出。双方分别调用 `mic.set {enabled:true}` 后才启动，且须具有 `audio` 范围。发送端可选设备、增益和静音；`mic.status` 含实时电平。若需把音频作为第三方应用麦克风，被控端应选择已装虚拟音频设备的输出端。 |
-| 手柄 | `gamepad.devices/status/configure/set` | 当前主动控制方枚举物理手柄，被控端须具备虚拟手柄后端；双方逐场开启，受 `input` 范围约束。保留四个槽位，状态与反向震动按槽位匹配。macOS 可作物理手柄发送端，虚拟接收后端支持已配置相应驱动的 Windows 与 Linux。 |
+| 手柄 | `gamepad.devices/status/configure/set` | 两端支持自动映射时，同账号桌面在获得 `input` 后识别及热挂载四个槽位。Host 的 `incoming.set {gamepad_auto:false}` 可关闭自动挂载。跨账号协助需双方逐场开启。状态提供设备名称、类型、可映射性和宿主已接受的槽位。Windows 虚拟端依赖 ViGEmBus，Linux 依赖 uinput，macOS 依赖含相应 Apple 授权的构建。 |
 | USB 目录 | `usb.devices`、`usb.refresh/status/publish` | `usb.devices` 仅读本机。显式 `usb.publish {enabled:true}` 才向本场对端公布设备目录；`bus_id:null` 是只读条目。关闭目录共享同时收回设备共享。 |
 | USB 映射 | `usb.offer/decline/unshare/mount/unmount` | 双端皆可按本机驱动能力发起。每次指定 `bus_id`，挂载传入当前目录项的 `expected_offer`；换设备及过期授权会拒绝旧请求。先由系统绑定选定设备，应用才可导出。状态在 `usb.status`，待审批事件在 `usb.changed.request`。macOS 当前支持 IOKit 枚举与目录展示，系统导出/挂载未实现。 |
 
@@ -224,3 +231,22 @@ Viewer 从本机 `session.ready` 和后续 `session.display_capabilities` 读取
 | `seamless.window.*` | 主控端在当前租约内附着单窗，画面显示于独立的本机窗口。定位使用该帧的几何参数。变更远端窗口另需 `input` 授权及系统输入权限。撤回、断开或节点结束会释放承载窗。 |
 
 终端线协议与融合桌面租约的完整字段分别见 [rd.term.v1](../terminal/README.md) 和[融合桌面说明](../seamless/README.md)。
+
+### 同账号设备工具会话
+
+主控调用 `connect {peer_id, capability}`，其中 `capability` 为 `files`、`ports` 或 `seamless`。文件可通过 `scopes:["file.read"]` 或 `["file.write"]` 限定一个方向，省略时请求两个方向。连接在签名协商中使用空 `formats` 和该工具的精确授权；双端核对 DTLS 指纹并在 `session.ready.extensions` 中确认唯一服务。SDP 仅含 SCTP 数据通道。`session.invited` 和 `session.ready` 均带 `capability`，客户端据此打开该设备的工具页。早期控制面与客户端无法协商时，用户可更新后重试。
+
+本机 `incoming.get/set` 的 `account_capabilities` 是允许本机同账号设备访问的工具数组，默认三项开启。关闭本机被控或禁用指定工具后，现有对应的入站会话结束。`same_account_approval:"ask"` 保留每次人工审批。跨账号和访客继续使用带明确授权的常规协助会话。
+
+同一个已登录节点可同时运行一个远控桌面、一项文件传输、一项端口映射和一个融合桌面。各会话有独立的 `sid`。同一工具再次打开时，客户端复用该会话。关闭单个工具后，其余会话继续运行。退出账号会结束全部会话。
+
+同账号文件工具会列出两台电脑上实际存在的下载、文稿、桌面、图片、音乐和视频目录。两侧分别用 `fs.status {side}` 读取 `roots`，用 `fs.root.select {side,root_id,lease}` 选择书签，再以新租约执行 `fs.list` 或 `fs.copy`。书签名在目标电脑上解析。用户可以从本机另选共享目录。系统文件访问权限继续生效。
+
+- 本机 `account.tools.get {peer_id}` 返回 `{ports:[{name,local_role,local_port}],apps:null|[string],background_apps:[string]}`。`account.tools.set` 接收同样的 `peer_id` 与需替换的 `ports` 或 `apps` 数组；融合应用为 null 时允许选择常规桌面窗口，列出应用时仅共享清单内窗口，空数组清除该类授权，修改即断开对这台设备的该类活跃工具会话。资源授权与双方身份及对端已核验公钥绑定。
+- macOS 主机的 `account.tools.apps {peer_id}` 返回当前可共享应用的 `{name,identifier}` 和本机 `background_actions:{supported,accessibility}`。在 `account.tools.set {peer_id,background_apps:[identifier]}` 中保存允许后台操作的应用。默认空；编辑后中止该对端的融合工具会话，重新连接后按新范围生效。
+- 已核验同账号的融合会话中，`seamless.status` 同时公开宿主能力和每个可操作窗口的 `background_actions`。Viewer 点击原生承载窗内容时发送 `seamless.window.press`（坐标以实际已绘制画面与窗口租约为准）。普通按钮、复选框、单选按钮可按下；点击可写文本框后，`seamless.window.set_text {sid,generation,window_id,lease,text}` 替换其内容，最多 4096 字节。Host 在执行前核对窗口、最新几何、具体 AX 元素和权限。安全输入、系统审批、网页和未暴露相应 AX 操作的控件无法操作。应用自身对按钮动作的响应由该应用决定。
+
+- 端口授权仅允许回环 TCP，宿主预设 `local_role:"target"`（访问本机服务）或 `"listen"`（在本机监听）。主控从 `ports.list.available_rules` 选择 `name` 和 `direction`，再选本侧端口并调用 `ports.create`。首次以本机 `ports.approve` 选定端口时可传 `remember:true`。再次连接使用同名同方向规则会自动复用宿主原定的本地端口。
+- 融合桌面的 `seamless.local.list.apps` 额外返回本机 `identifier`。本机 `seamless.share` 配合 `remember:true` 保存所选应用，临时窗口 ID 仅当前会话有效。后续在同一对端上只恢复已选应用的只读窗口权限。默认目录会过滤系统授权窗口、筝序窗口和平台标记为不可共享的窗口。录屏权限在实际打开对应窗口时检查。
+
+新版节点通过 WSS 升级头 `Kiteclef-Session-Events: revoke-v1` 声明可独立处理撤权。服务器经 WSS 发送 `session.revoked`（from=server、to=本机、指定 sid/generation、payload.reason=access_revoked）。控制面在 ACL 减权及设备失效时回收对应 sid，并使其 TURN 票据申请失效。已吊销的设备断开信令；仍有其他有效会话的新版对端仅结束收到撤权的会话。旧节点沿用断开信令的行为。

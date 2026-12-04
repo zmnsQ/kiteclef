@@ -73,6 +73,107 @@ void main() {
   );
 
   testWidgets(
+    'authorized system roots, breadcrumbs and history bind reads and transfers to the chosen device',
+    (t) async {
+      await t.binding.setSurfaceSize(const Size(1060, 680));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      final roots = {'local': 'downloads', 'remote': 'downloads'};
+      final calls = <(String, Map<String, dynamic>)>[];
+      Future<Map<String, dynamic>> rpc(
+        String method, [
+        Map<String, dynamic> p = const {},
+      ]) async {
+        calls.add((method, p));
+        final side = p['side'] as String?;
+        switch (method) {
+          case 'fs.job':
+            return {'state': 'idle'};
+          case 'fs.root.select':
+            expect(p['lease'], '$side-${roots[side]}');
+            expect(p.keys, unorderedEquals(['side', 'lease', 'root_id']));
+            roots[side!] = p['root_id'] as String;
+            return {};
+          case 'fs.status':
+            return {
+              'shared': true,
+              'lease': '$side-${roots[side]}',
+              'name': roots[side] == 'documents' ? '文稿' : '下载',
+              'root_id': roots[side],
+              'roots': [
+                {'id': 'downloads', 'label': '下载'},
+                {'id': 'documents', 'label': '文稿'},
+              ],
+            };
+          case 'fs.list':
+            expect(p['lease'], '$side-${roots[side]}');
+            final path = p['path'];
+            return {
+              'entries': side == 'remote' && roots[side] == 'documents'
+                  ? switch (path) {
+                      '' => [
+                        {'path': '项目', 'kind': 'directory'},
+                      ],
+                      '项目' => [
+                        {'path': '项目/会议', 'kind': 'directory'},
+                      ],
+                      _ => [
+                        {'path': '项目/会议/纪要.txt', 'kind': 'file', 'size': 1042},
+                      ],
+                    }
+                  : [],
+            };
+          default:
+            return {};
+        }
+      }
+
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FileBrowser(
+              rpc: rpc,
+              mayReceive: true,
+              maySend: true,
+              pickDirectory: () async => null,
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      Future<void> click(Finder f) async {
+        await t.ensureVisible(f);
+        await t.tap(f);
+        await t.pumpAndSettle();
+      }
+
+      await click(find.byKey(const ValueKey('fs-root-remote-documents')));
+      expect(roots, {'local': 'downloads', 'remote': 'documents'});
+      await click(find.text('项目'));
+      await click(find.text('会议'));
+      await click(find.byKey(const ValueKey('fs-back-remote')));
+      expect(calls.last.$2['path'], '项目');
+      await click(find.byKey(const ValueKey('fs-forward-remote')));
+      expect(calls.last.$2['path'], '项目/会议');
+      await click(find.text('纪要.txt'));
+      await click(find.byKey(const ValueKey('fs-copy-remote')));
+      final copy = calls.singleWhere((c) => c.$1 == 'fs.copy').$2;
+      expect(copy['side'], 'remote');
+      expect(copy['source_lease'], 'remote-documents');
+      expect(copy['destination_lease'], 'local-downloads');
+      expect(copy['base'], '项目/会议');
+      expect(copy['paths'], ['项目/会议/纪要.txt']);
+      await click(find.byKey(const ValueKey('fs-crumb-remote-0')));
+      expect(calls.last.$2['path'], '');
+      await click(find.byKey(const ValueKey('fs-root-remote-downloads')));
+      expect(
+        t
+            .widget<IconButton>(find.byKey(const ValueKey('fs-back-remote')))
+            .onPressed,
+        isNull,
+      );
+    },
+  );
+  testWidgets(
     'Narrow folders retain selection and withhold remote reads without permission',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(410, 540));

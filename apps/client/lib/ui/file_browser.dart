@@ -37,7 +37,9 @@ class _Folder {
   _Folder(this.side);
   final String side;
   String path = '', name = '';
-  String? lease, error;
+  String? lease, rootId, error;
+  List<Obj> roots = [];
+  final back = <String>[], forward = <String>[];
   int version = 0;
   bool shared = false, loading = false;
   List<Obj> entries = [];
@@ -68,9 +70,12 @@ class FileBrowser extends StatefulWidget {
     required this.maySend,
     required this.mayReceive,
     required this.pickDirectory,
+    this.localName = '',
+    this.remoteName = '',
   });
   final BrowserRpc rpc;
   final bool maySend, mayReceive;
+  final String localName, remoteName;
   final Future<String?> Function() pickDirectory;
 
   @override
@@ -98,6 +103,11 @@ class _FileBrowserState extends State<FileBrowser> {
     if (oldWidget.mayReceive != widget.mayReceive) {
       remote.selected.clear();
       remote.entries = [];
+      if (!widget.mayReceive) {
+        remote.path = '';
+        remote.back.clear();
+        remote.forward.clear();
+      }
       unawaited(_refresh(remote));
     }
   }
@@ -108,7 +118,11 @@ class _FileBrowserState extends State<FileBrowser> {
     super.dispose();
   }
 
-  Future<void> _refresh(_Folder pane, {String? path}) async {
+  Future<void> _refresh(
+    _Folder pane, {
+    String? path,
+    int historyStep = 0,
+  }) async {
     final revision = ++pane.version;
     final desired = path ?? pane.path;
     setState(() {
@@ -120,8 +134,21 @@ class _FileBrowserState extends State<FileBrowser> {
       final state = await widget.rpc('fs.status', {'side': pane.side});
       if (!mounted || revision != pane.version) return;
       final lease = state['lease'] as String?;
-      final directory = pane.lease == lease ? desired : '';
+      final rootId = state['root_id'] as String?;
+      final rootChanged = pane.lease != lease || pane.rootId != rootId;
+      final directory = rootChanged ? '' : desired;
       pane.lease = lease;
+      pane.rootId = rootId;
+      pane.roots = (state['roots'] as List? ?? const [])
+          .whereType<Map>()
+          .where((r) => r['id'] is String && r['label'] is String)
+          .map((r) => Map<String, dynamic>.from(r))
+          .toList();
+      if (rootChanged) {
+        pane.path = '';
+        pane.back.clear();
+        pane.forward.clear();
+      }
       pane.shared = state['shared'] == true;
       pane.name = state['name'] as String? ?? '';
       final list = <Obj>[];
@@ -143,7 +170,28 @@ class _FileBrowserState extends State<FileBrowser> {
           page = {'cursor': result['cursor'], 'offset': result['next']};
         } while (true);
       }
+      if (directory != pane.path) {
+        if (historyStep < 0 && pane.back.isNotEmpty) {
+          pane.back.removeLast();
+          pane.forward.add(pane.path);
+        } else {
+          pane.back.add(pane.path);
+          if (historyStep > 0 && pane.forward.isNotEmpty) {
+            pane.forward.removeLast();
+          } else {
+            pane.forward.clear();
+          }
+        }
+      }
       pane.path = directory;
+      list.sort((a, b) {
+        final folderA = a['kind'] == 'directory',
+            folderB = b['kind'] == 'directory';
+        if (folderA != folderB) return folderA ? -1 : 1;
+        return _leaf(a['path'] as String)
+            .toLowerCase()
+            .compareTo(_leaf(b['path'] as String).toLowerCase());
+      });
       pane.entries = list;
     } catch (e) {
       if (mounted && revision == pane.version) {
@@ -217,6 +265,116 @@ class _FileBrowserState extends State<FileBrowser> {
     await widget.rpc('fs.share', {'path': selection});
     if (mounted) await _refresh(local);
   });
+
+  Future<void> _selectRoot(_Folder pane, String id) => _act(() async {
+    if (id == pane.rootId) {
+      await _refresh(pane, path: '');
+      return;
+    }
+    if (!pane.roots.any((r) => r['id'] == id) || pane.lease == null) return;
+    await widget.rpc('fs.root.select', {
+      'side': pane.side,
+      'lease': pane.lease,
+      'root_id': id,
+    });
+    if (mounted) await _refresh(pane, path: '');
+  });
+
+  Widget _locations(_Folder pane) {
+    final pieces = pane.path.isEmpty ? <String>[] : pane.path.split('/');
+    final canBrowse = pane.local || widget.mayReceive;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (pane.roots.isNotEmpty)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final root in pane.roots)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: ChoiceChip(
+                      key: ValueKey('fs-root-${pane.side}-${root['id']}'),
+                      label: Text(root['label'] as String),
+                      selected: root['id'] == pane.rootId,
+                      visualDensity: VisualDensity.compact,
+                      showCheckmark: false,
+                      onSelected: working || pane.loading
+                          ? null
+                          : (_) => _selectRoot(pane, root['id'] as String),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        if (pane.shared)
+          Row(
+            children: [
+              IconButton(
+                tooltip: '后退',
+                key: ValueKey('fs-back-${pane.side}'),
+                onPressed:
+                    !canBrowse || pane.loading || working || pane.back.isEmpty
+                    ? null
+                    : () =>
+                          _refresh(pane, path: pane.back.last, historyStep: -1),
+                icon: const Icon(Icons.chevron_left, size: 18),
+                visualDensity: VisualDensity.compact,
+              ),
+              IconButton(
+                tooltip: '前进',
+                key: ValueKey('fs-forward-${pane.side}'),
+                onPressed:
+                    !canBrowse ||
+                        pane.loading ||
+                        working ||
+                        pane.forward.isEmpty
+                    ? null
+                    : () => _refresh(
+                        pane,
+                        path: pane.forward.last,
+                        historyStep: 1,
+                      ),
+                icon: const Icon(Icons.chevron_right, size: 18),
+                visualDensity: VisualDensity.compact,
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (var depth = 0; depth <= pieces.length; depth++) ...[
+                        if (depth > 0)
+                          const Text('/', style: TextStyle(color: faint)),
+                        TextButton(
+                          key: ValueKey('fs-crumb-${pane.side}-$depth'),
+                          onPressed:
+                              !canBrowse ||
+                                  pane.loading ||
+                                  working ||
+                                  depth == pieces.length
+                              ? null
+                              : () => _refresh(
+                                  pane,
+                                  path: pieces.take(depth).join('/'),
+                                ),
+                          child: Text(
+                            depth == 0
+                                ? (pane.name.isEmpty ? '共享目录' : pane.name)
+                                : pieces[depth - 1],
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
 
   Future<void> _edit(_Folder pane, String op) => _act(() async {
     final lease = pane.lease,
@@ -422,7 +580,15 @@ class _FileBrowserState extends State<FileBrowser> {
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
-                    pane.local ? '本机文件夹' : '对方文件夹',
+                    pane.local
+                        ? (widget.localName.isEmpty
+                              ? '本机文件夹'
+                              : '本机 · ${widget.localName}')
+                        : (widget.remoteName.isEmpty
+                              ? '对方文件夹'
+                              : '远端 · ${widget.remoteName}'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                 ),
@@ -431,6 +597,8 @@ class _FileBrowserState extends State<FileBrowser> {
                   Icons.refresh,
                   pane.loading ? null : () => _refresh(pane),
                 ),
+                if (pane.local && pane.shared)
+                  tool('选择其他共享目录', Icons.folder_open, working ? null : _share),
                 if (pane.local && pane.shared)
                   tool(
                     '停止共享',
@@ -445,33 +613,22 @@ class _FileBrowserState extends State<FileBrowser> {
               ],
             ),
           ),
+          if (pane.shared || pane.roots.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              child: _locations(pane),
+            ),
           if (pane.shared)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4),
               child: Row(
                 children: [
-                  tool(
-                    '上一级',
-                    Icons.arrow_upward,
-                    enabled && pane.path.isNotEmpty
-                        ? () => _refresh(
-                            pane,
-                            path: pane.path
-                                .split('/')
-                                .take(pane.path.split('/').length - 1)
-                                .join('/'),
-                          )
-                        : null,
-                  ),
                   Expanded(
-                    child: Tooltip(
-                      message: '${pane.name}/${pane.path}',
-                      child: Text(
-                        '${pane.name}/${pane.path}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: muted, fontSize: 12),
-                      ),
+                    child: Text(
+                      pane.selected.isEmpty
+                          ? '${pane.entries.length} 项'
+                          : '已选 ${pane.selected.length} 项',
+                      style: const TextStyle(color: muted, fontSize: 12),
                     ),
                   ),
                   tool(

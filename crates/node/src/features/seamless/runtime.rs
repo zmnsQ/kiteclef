@@ -30,7 +30,7 @@ pub(super) fn reason(e: &ControlError) -> String {
         ControlError::StaleFrame | ControlError::OutsideWindow => {
             "CONFLICT: 画面已变化，请在窗口内容区重试"
         }
-        ControlError::Unsupported => "CAPABILITY_UNAVAILABLE: 当前系统不支持逐窗采集",
+        ControlError::Unsupported => "CAPABILITY_UNAVAILABLE: 选中的窗口或控件不支持此操作",
         ControlError::Backend { .. } => "CAPABILITY_UNAVAILABLE: 系统未能访问选中的窗口",
         _ => "INVALID_MESSAGE: 窗口操作无效",
     }
@@ -113,6 +113,7 @@ fn empty() -> Value {
 }
 struct OpenWindow {
     binding: Binding,
+    selected: Option<Value>,
     frames: u64,
     local: Value,
 }
@@ -149,6 +150,7 @@ impl Viewer {
                 "native_window_id": w.local["native_window_id"], "native_pid": w.local["native_pid"],
                 "viewport": w.local["viewport"]
             });
+            entry["background_actions"]=self.status["windows"].as_array().and_then(|rows|rows.iter().find(|r|r["window_id"]==w.binding.window_id)).map(|r|r["background_actions"].clone()).unwrap_or_else(||json!([]));
             for field in ["remote_focused", "local_foreground"] {
                 if let Some(value) = w.local.get(field) {
                     entry[field] = value.clone();
@@ -250,6 +252,7 @@ impl Viewer {
                         window_id.clone(),
                         OpenWindow {
                             binding,
+                            selected: None,
                             frames: 0,
                             local,
                         },
@@ -325,6 +328,83 @@ impl Viewer {
         );
         Ok(())
     }
+    fn can_act(&self, id: &str, op: &str) -> bool {
+        self.status["background_actions"]["supported"] == true
+            && self.status["background_actions"]["accessibility"] == true
+            && self.status["windows"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|w| {
+                    w["window_id"] == id
+                        && w["background_actions"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|a| a == op)
+                })
+    }
+    fn background(
+        &mut self,
+        id: &str,
+        lease: u64,
+        op: &str,
+        point: Option<Value>,
+        text: &Value,
+    ) -> Result<Command> {
+        ensure!(
+            self.can_act(id, op),
+            "FORBIDDEN: 此窗口尚未允许后台控件操作"
+        );
+        let window = self
+            .open
+            .get_mut(id)
+            .filter(|w| w.binding.lease == lease)
+            .context("CONFLICT: 窗口已关闭或重新打开")?;
+        let mut selection = point
+            .or_else(|| window.selected.clone())
+            .context("INVALID_MESSAGE: 请先在窗口中点击目标控件")?;
+        ensure!(
+            selection["frame"]["window_id"] == id
+                && selection["frame"]["lease"] == lease
+                && selection["frame"] == window.local["header"]
+                && selection["viewport"] == window.local["viewport"],
+            "CONFLICT: 窗口画面已变化，请重新点选控件"
+        );
+        let action = if op == "set_text" {
+            let value = text
+                .as_str()
+                .filter(|s| s.len() <= 4096 && !s.contains('\0'))
+                .context("INVALID_MESSAGE: 文本不能超过 4096 字节")?;
+            json!({"kind":"set_text","text":value})
+        } else {
+            json!({"kind":"press"})
+        };
+        if op == "press" {
+            window.selected = Some(selection.clone());
+        }
+        selection["action"] = action;
+        parse_command("seamless.window.background", &selection)
+    }
+    async fn action_rpc(&mut self, method: &str, p: &Value) -> Result<Command> {
+        let id = p["window_id"].as_str().context("window id")?;
+        let lease = p["lease"].as_u64().context("lease")?;
+        let point = if p.get("x").is_some() || p.get("y").is_some() {
+            let surface = self.local_result("map", p).await?;
+            Some(
+                json!({"frame":surface["header"],"viewport":surface["viewport"],"x":p["x"].as_f64().context("x")?,"y":p["y"].as_f64().context("y")?}),
+            )
+        } else {
+            None
+        };
+        self.background(
+            id,
+            lease,
+            method.rsplit('.').next().unwrap_or(""),
+            point,
+            &p["text"],
+        )
+    }
     async fn local_result(&mut self, method: &str, p: &Value) -> Result<Value> {
         let id = p["window_id"].as_str().context("window id")?;
         let win = self.open.get(id).context("CONFLICT: 窗口未打开")?;
@@ -365,12 +445,66 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
             }
         }
     });
+    let view_scope = if ctx.account_capability {
+        "seamless"
+    } else {
+        "view"
+    };
+    let background_apps = ctx
+        .resources
+        .as_ref()
+        .map(|r| r.read())
+        .transpose()?
+        .map(|r| r.background_apps.into_iter().collect())
+        .unwrap_or_default();
     let host = ctx
         .host
-        .then(|| Worker::new(ctx.grants.clone(), ctx.input_epoch.clone()))
+        .then(|| {
+            Worker::new(
+                ctx.grants.clone(),
+                ctx.input_epoch.clone(),
+                view_scope,
+                background_apps,
+            )
+        })
         .transpose()?;
     let mut viewer = Viewer::new();
     let mut local = empty();
+    if let (Some(worker), Some(store)) = (&host, &ctx.resources) {
+        let apps = store.read()?.apps;
+        if apps.as_ref().is_none_or(|list| !list.is_empty()) {
+            let restore = async {
+                let Some(apps) = apps else {
+                    return worker.ordinary().await;
+                };
+                let inventory = worker.local(None).await?;
+                let ids: Vec<_> = inventory["apps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|a| {
+                        a["identifier"]
+                            .as_str()
+                            .is_some_and(|id| apps.iter().any(|v| v == id))
+                    })
+                    .map(|a| a["id"].clone())
+                    .collect();
+                worker
+                    .share(
+                        json!({"window_ids":[],"app_ids":ids,"control":false,"allow_launch":false}),
+                    )
+                    .await
+            }
+            .await;
+            match restore {
+                Ok(state) => local = state,
+                Err(error) => {
+                    local["reason"] = json!(error.to_string());
+                }
+            }
+            send(&mut out, &Record::state(local.clone()).meta, &[]).await?;
+        }
+    }
     let mut last_call = 0u64;
     let mut wait_frame = false;
     let mut last_input = ctx.input_epoch.load(Ordering::Acquire);
@@ -383,10 +517,10 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                 if changed.is_err(){return Ok(());}
                 let input=ctx.input_epoch.load(Ordering::Acquire);
                 if let Some(h)=&host{
-                    if !allowed(&ctx.grants,"view") || (last_input!=input && (local["control"]==true||local["allow_launch"]==true)) {
+                    if !allowed(&ctx.grants,view_scope) || (last_input!=input && (local["control"]==true||local["allow_launch"]==true)) {
                         local=h.clear().await?;wait_frame=false;send(&mut out,&Record::state(local.clone()).meta,&[]).await?;notify(&ctx);
                     }
-                } else if !allowed(&ctx.grants,"view"){viewer.reset();viewer.status=empty();notify(&ctx);}
+                } else if !allowed(&ctx.grants,view_scope){viewer.reset();viewer.status=empty();notify(&ctx);}
                 last_input=input;
             }
             cmd=ctx.commands.recv()=>{
@@ -394,12 +528,21 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                 let result=match (cmd.method.as_str(),host.as_ref()){
                     ("seamless.status",Some(h))=>h.state().await,
                     ("seamless.status",None)=>Ok(viewer.summary()),
-                    ("seamless.local.list",Some(h)) if allowed(&ctx.grants,"view")=>{
+                    ("seamless.local.list",Some(h)) if allowed(&ctx.grants,view_scope)=>{
                         let pid=p.get("owner_pid").and_then(Value::as_u64).and_then(|n|n.try_into().ok());h.local(pid).await
                     }
                     ("seamless.share",Some(h))=>{
+                        let remembered = if p["remember"]==true {
+                            let Some(store) = ctx.resources.as_ref() else {
+                                let _=cmd.reply.send(Err(anyhow!("FORBIDDEN: saving a window grant requires an account tool session")));continue;
+                            };
+                            let inventory=h.local(None).await?;
+                            let selected=p["app_ids"].as_array().cloned().unwrap_or_default();
+                            let names=inventory["apps"].as_array().into_iter().flatten().filter(|a|selected.contains(&a["id"])).filter_map(|a|a["identifier"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+                            Some((store,names))
+                        } else {None};
                         match h.share(p.clone()).await{
-                            Ok(state)=>{local=state;wait_frame=false;send(&mut out,&Record::state(local.clone()).meta,&[]).await?;notify(&ctx);Ok(local.clone())}
+                            Ok(state)=>{if let Some((store,names))=remembered {store.edit(|r|{r.apps=Some(names);Ok(())})?;}local=state;wait_frame=false;send(&mut out,&Record::state(local.clone()).meta,&[]).await?;notify(&ctx);Ok(local.clone())}
                             Err(e)=>{
                                 local=h.clear().await?;wait_frame=false;
                                 send(&mut out,&Record::state(local.clone()).meta,&[]).await?;notify(&ctx);
@@ -407,9 +550,13 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                             }
                         }
                     }
-                    ("seamless.window.inspect",None) if allowed(&ctx.grants,"view")=>viewer.local_result("inspect",p).await,
-                    (method,None) if allowed(&ctx.grants,"view") && viewer.status["enabled"]==true=>{
-                        let cmd_type=if method=="seamless.window.map_input"{
+                    ("seamless.window.inspect",None) if allowed(&ctx.grants,view_scope)=>viewer.local_result("inspect",p).await,
+                    (method,None) if allowed(&ctx.grants,view_scope) && viewer.status["enabled"]==true=>{
+                        let cmd_type=if matches!(method,"seamless.window.press"|"seamless.window.set_text"){
+                            viewer.action_rpc(method,p).await
+                        }else if method=="seamless.window.background"{
+                            Err(anyhow!("INVALID_MESSAGE: 请使用选中窗口的控件操作"))
+                        }else if method=="seamless.window.map_input"{
                             match viewer.local_result("map",p).await{
                                 Ok(surface)=>parse_command(method,&json!({"frame":surface["header"],"viewport":surface["viewport"],"x":p["x"],"y":p["y"]})),
                                 Err(e)=>Err(e),
@@ -451,17 +598,17 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                             }
                         }
                     }
-                    (Some("state"),None) if allowed(&ctx.grants,"view")=>{viewer.state(meta["status"].clone()).await?;}
+                    (Some("state"),None) if allowed(&ctx.grants,view_scope)=>{viewer.state(meta["status"].clone()).await?;}
                     (Some("state"),None)=>{viewer.reset();viewer.status=empty();notify(&ctx);}
                     (Some("frame"),None)=>{
                         let epoch=meta["epoch"].clone();
-                        if allowed(&ctx.grants,"view"){viewer.frame(record).await?;}
+                        if allowed(&ctx.grants,view_scope){viewer.frame(record).await?;}
                         send(&mut out,&json!({"type":"ack","epoch":epoch}),&[]).await?;
                     }
                     (Some("reply"),None)=>{
                         let serial=meta["serial"].as_u64().context("window serial")?;
                         if let Some(p)=viewer.calls.remove(&serial){
-                            let result=if meta["epoch"]!=viewer.status["epoch"] || !allowed(&ctx.grants,"view"){Err(anyhow!("FORBIDDEN: 窗口授权失效"))}
+                            let result=if meta["epoch"]!=viewer.status["epoch"] || !allowed(&ctx.grants,view_scope){Err(anyhow!("FORBIDDEN: 窗口授权失效"))}
                             else if let Some(error)=meta["error"].as_str(){Err(anyhow!(error.to_string()))}
                             else{viewer.accept(&p.cmd,meta["result"].clone()).await};
                             if result.is_err() && matches!(p.cmd,Command::Attach{..}) && meta["epoch"]==viewer.status["epoch"] {
@@ -478,7 +625,7 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
             }
             _=timer.tick()=>{
                 if let Some(h)=&host{
-                    if local["enabled"]==true && !wait_frame && allowed(&ctx.grants,"view"){
+                    if local["enabled"]==true && !wait_frame && allowed(&ctx.grants,view_scope){
                         match h.tick().await{
                             Ok(Some(r))=>{if r.meta["type"]=="frame"{wait_frame=true;}else{local=r.meta["status"].clone();notify(&ctx);}send(&mut out,&r.meta,&r.bytes).await?;}
                             Ok(None)=>{}
@@ -490,6 +637,15 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                     if let Some(n)=viewer.native.as_mut(){
                         let updates=n.call(json!({"op":"poll"}),&[]).await?;
                         let intents:Vec<Command>=serde_json::from_value(updates["intents"].clone())?;
+                        for point in updates["content_presses"].as_array().into_iter().flatten(){
+                            let Some(id)=point["frame"]["window_id"].as_str() else{continue};
+                            let Some(lease)=point["frame"]["lease"].as_u64() else{continue};
+                            if viewer.calls.len()<24 && allowed(&ctx.grants,view_scope) {
+                                if let Ok(c)=viewer.background(id,lease,"press",Some(point.clone()),&Value::Null){
+                                    viewer.request(&mut out,c,None).await?;
+                                }
+                            }
+                        }
                         for intent in intents{
                             let command=match intent{
                                 Command::Close(b)=>Command::Detach(b),

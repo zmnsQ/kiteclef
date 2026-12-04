@@ -2252,6 +2252,7 @@ dependencies = [
  "evdev",
  "nix 0.29.0",
  "serde_json",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

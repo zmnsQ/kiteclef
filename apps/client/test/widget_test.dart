@@ -1,3 +1,5 @@
+import 'package:remote_desktop/ui/file_browser.dart';
+
 import 'dart:async';
 import 'dart:convert';
 
@@ -23,6 +25,8 @@ class FakeNode implements NodeTransport {
   bool incomingEnabled;
   Set<String>? sessionApproved, sessionEffective;
   String approval = 'auto';
+  bool gamepadAuto = true;
+  List<String> accountCapabilities = ['files', 'ports', 'seamless'];
   List<String> autoScopes = ['view', 'audio', 'input'];
   final RpcFailure? registrationError;
   String? failAction, closeReason;
@@ -86,6 +90,10 @@ class FakeNode implements NodeTransport {
       };
     }
     if (method == 'incoming.set') {
+      if (params['gamepad_auto'] case final bool value) gamepadAuto = value;
+      if (params['account_capabilities'] case final List values) {
+        accountCapabilities = List<String>.from(values);
+      }
       if (params['enabled'] case final bool value) incomingEnabled = value;
       if (params['same_account_approval'] case final String value) {
         approval = value;
@@ -111,11 +119,15 @@ class FakeNode implements NodeTransport {
         'incoming_enabled': incomingEnabled,
         'same_account_approval': approval,
         'auto_scopes': autoScopes,
+        'account_capabilities': accountCapabilities,
+        'gamepad_auto': gamepadAuto,
       },
       'incoming.set' || 'incoming.get' => {
         'enabled': incomingEnabled,
         'same_account_approval': approval,
         'auto_scopes': autoScopes,
+        'account_capabilities': accountCapabilities,
+        'gamepad_auto': gamepadAuto,
       },
       'pairings.list' => {
         'pairings': [
@@ -202,6 +214,45 @@ void main() {
     d.dispose();
     await t.pump();
   }
+
+  testWidgets(
+    'Local device is in the footer and both device toolbars keep only settings',
+    (t) async {
+      final (_, d) = await mount(t);
+      await t.tap(find.byKey(const Key('account-login')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('login')));
+      await t.pumpAndSettle();
+      await t.runAsync(() => Future<void>.delayed(Duration.zero));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('nav-all-devices')));
+      await t.pumpAndSettle();
+      final footer = find.byKey(const Key('sidebar-local-device'));
+      final toggle = find.byKey(const Key('host-mode-toggle'));
+      expect(footer, findsOneWidget);
+      expect(
+        t.getCenter(toggle).dy - t.getCenter(footer).dy,
+        inInclusiveRange(0, 80),
+      );
+      expect(find.byKey(const Key('home-copy-code')), findsNothing);
+      void uniqueActions() {
+        expect(find.byTooltip('远程协助'), findsOneWidget);
+        expect(find.byIcon(Icons.phonelink_lock_outlined), findsNothing);
+        expect(find.byKey(const Key('nav-settings')), findsOneWidget);
+      }
+
+      uniqueActions();
+      await t.tap(
+        find.byKey(const ValueKey('sidebar-device-${FakeNode.peer}')),
+      );
+      await t.pumpAndSettle();
+      uniqueActions();
+      await t.tap(footer);
+      await t.pumpAndSettle();
+      expect(find.byKey(const Key('home-copy-code')), findsOneWidget);
+      await clean(t, d);
+    },
+  );
 
   testWidgets('Host issues eight digits with selected permissions', (t) async {
     final (node, d) = await mount(t, host: true);
@@ -402,7 +453,14 @@ void main() {
       await t.runAsync(() => Future<void>.delayed(Duration.zero));
       await t.pumpAndSettle();
       final identity = d.identity;
+      expect(d.accountCapabilities, {'files', 'ports', 'seamless'});
+      await d.setIncomingPolicy(capabilities: {'files', 'seamless'});
+      expect(h.accountCapabilities, unorderedEquals(['files', 'seamless']));
+      expect(d.accountCapabilities, {'files', 'seamless'});
       expect(d.allowIncoming, true);
+      await d.setIncomingPolicy(gamepad: false);
+      expect(d.gamepadAuto, false);
+      expect(h.gamepadAuto, false);
       expect(d.isSessionHost, false);
       Future<void> toggle(String button) async {
         await t.tap(find.byKey(const Key('host-mode-toggle')));
@@ -412,7 +470,12 @@ void main() {
       }
 
       await toggle('取消');
-      expect(h.calls.where((c) => c.$1 == 'incoming.set'), isEmpty);
+      expect(
+        h.calls.where(
+          (c) => c.$1 == 'incoming.set' && c.$2.containsKey('enabled'),
+        ),
+        isEmpty,
+      );
       await toggle('关闭访问');
       expect(d.allowIncoming, false);
       final invitation = {
@@ -783,18 +846,24 @@ void main() {
     await t.pump(const Duration(milliseconds: 400));
     final req = node.calls.singleWhere((c) => c.$1 == 'connect').$2;
     expect(req['peer_id'], FakeNode.peer);
-    expect(req['scopes'], unorderedEquals(['view', 'file.read', 'file.write']));
+    expect(req['scopes'], unorderedEquals(['file.read', 'file.write']));
+    expect(req['capability'], 'files');
+    expect(find.textContaining('正在连接'), findsWidgets);
+    expect(find.byType(SessionPage), findsNothing);
     node.stream.add(
       const NodeEvent('session.ready', {
         'sid': 'session',
         'role': 'viewer',
-        'scopes': ['view', 'file.read', 'file.write'],
+        'capability': 'files',
+        'extensions': ['files'],
+        'scopes': ['file.read', 'file.write'],
         'path': {'badge': 'LAN'},
       }),
     );
     await t.pump();
     await t.pump(const Duration(milliseconds: 400));
-    expect(find.text('双栏文件管理'), findsOneWidget);
+    expect(find.byType(FileBrowser), findsOneWidget);
+    expect(find.byType(SessionPage), findsNothing);
     await clean(t, d);
   });
 
@@ -1123,7 +1192,7 @@ void main() {
       await enter(find.byKey(const Key('open-assist')));
       expect(find.byKey(const Key('incoming-panel')), findsOneWidget);
       final notices = <String>[];
-      final sub = d.notices.stream.listen(notices.add);
+      final sub = d.notices.stream.listen((n) => notices.add(n.text));
       addTearDown(sub.cancel);
       node.closeReason = 'peer closed or declined';
       await enter(disconnect);

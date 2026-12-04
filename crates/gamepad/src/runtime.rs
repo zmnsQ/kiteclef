@@ -2,12 +2,45 @@
 use crate::{Motors, PadSink, PadState, SLOTS};
 use std::io;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub id: String,
     pub name: String,
+    pub family: &'static str,
+    pub usable: bool,
 }
 
+/// The family describes the physical device, independent of the virtual
+/// controller type presented by a Windows/Linux host.
+pub fn family(name: &str, category: &str, vendor: u16) -> &'static str {
+    let label = format!("{category} {name}").to_ascii_lowercase();
+    if label.contains("sidewinder") || label.contains("wii") {
+        return "generic";
+    }
+    if vendor == 0x054c
+        || [
+            "dualsense",
+            "dualshock",
+            "playstation",
+            "ps4 controller",
+            "ps5 controller",
+        ]
+        .iter()
+        .any(|v| label.contains(v))
+    {
+        "playstation"
+    } else if vendor == 0x057e
+        || ["nintendo", "joy-con", "switch pro", "switch controller"]
+            .iter()
+            .any(|v| label.contains(v))
+    {
+        "switch"
+    } else if vendor == 0x045e || ["xbox", "x-box"].iter().any(|v| label.contains(v)) {
+        "xbox"
+    } else {
+        "generic"
+    }
+}
 pub fn devices() -> Vec<Device> {
     #[cfg(target_os = "macos")]
     {
@@ -15,30 +48,27 @@ pub fn devices() -> Vec<Device> {
         crate::macos::PhysicalPad::connected()
             .iter()
             .map(|p| {
-                let (id, name) = p.description();
-                Device { id, name }
+                let (id, name, category, usable) = p.details();
+                Device {
+                    id,
+                    usable,
+                    family: family(&name, &category, 0),
+                    name,
+                }
             })
+            .chain(crate::macos::unmapped_devices())
             .collect()
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux::PhysicalPad::devices()
+        crate::linux::PhysicalPad::inventory()
             .into_iter()
-            .map(|(p, name)| Device {
-                id: p.to_string_lossy().into_owned(),
-                name,
-            })
+            .map(|(_, d)| d)
             .collect()
     }
     #[cfg(windows)]
     {
-        (0..SLOTS as u8)
-            .filter(|slot| crate::windows::XInput::connected(*slot))
-            .map(|slot| Device {
-                id: slot.to_string(),
-                name: format!("XInput {}", slot + 1),
-            })
-            .collect()
+        crate::windows::NamedPad::devices()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -52,7 +82,7 @@ pub struct Physical {
     #[cfg(target_os = "linux")]
     native: crate::linux::PhysicalPad,
     #[cfg(windows)]
-    native: (crate::windows::XInput, u8),
+    native: crate::windows::PhysicalController,
 }
 impl Physical {
     pub fn open(id: &str) -> io::Result<Self> {
@@ -65,21 +95,12 @@ impl Physical {
             return Ok(Self { native });
         }
         #[cfg(target_os = "linux")]
-        if let Some((path, _)) = crate::linux::PhysicalPad::devices()
-            .into_iter()
-            .find(|(p, _)| p.to_str() == Some(id))
-        {
-            return Ok(Self {
-                native: crate::linux::PhysicalPad::open(path)?,
-            });
+        if let Ok(native) = crate::linux::PhysicalPad::open_registered(id) {
+            return Ok(Self { native });
         }
         #[cfg(windows)]
-        if let Ok(slot) = id.parse::<u8>() {
-            if slot < 4 && crate::windows::XInput::connected(slot) {
-                return Ok(Self {
-                    native: (Default::default(), slot),
-                });
-            }
+        if let Some(native) = crate::windows::PhysicalController::open(id) {
+            return Ok(Self { native });
         }
         Err(io::Error::new(
             io::ErrorKind::NotConnected,
@@ -98,8 +119,7 @@ impl Physical {
         }
         #[cfg(windows)]
         {
-            self.native.0.tick()?;
-            self.native.0.sample(self.native.1)
+            self.native.sample()
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -113,7 +133,7 @@ impl Physical {
         }
         #[cfg(windows)]
         {
-            self.native.0.rumble(self.native.1, motors)
+            self.native.rumble(motors)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
@@ -151,13 +171,19 @@ pub fn output_available() -> bool {
             .open("/dev/uinput")
             .is_ok()
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::apple_virtual::permitted()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         false
     }
 }
 
 pub struct NativeSink {
+    #[cfg(target_os = "macos")]
+    inner: crate::apple_virtual::VirtualPads,
     #[cfg(windows)]
     inner: crate::windows::ViGEmSink,
     #[cfg(target_os = "linux")]
@@ -184,7 +210,20 @@ impl NativeSink {
                 active: [false; SLOTS],
             })
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "macos")]
+        {
+            if !crate::apple_virtual::permitted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "macOS virtual HID entitlement required",
+                ));
+            }
+            Ok(Self {
+                inner: Default::default(),
+                active: [false; SLOTS],
+            })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -219,7 +258,7 @@ impl PadSink for NativeSink {
             .active
             .get_mut(usize::from(slot))
             .ok_or(io::ErrorKind::InvalidInput)?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         self.inner.submit(slot, state)?;
         *active = state.is_some();
         Ok(())

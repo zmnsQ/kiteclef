@@ -290,7 +290,11 @@ class _InboundWorkspaceState extends State<InboundWorkspace> {
           expanded = false;
         }
         if (!expanded && mounted && d.sid == id) {
-          message(context, '浮窗暂时无法展开，可在共享工具中查看本场访问权限。');
+          message(
+            context,
+            '浮窗暂时无法展开，可在共享工具中查看本场访问权限。',
+            kind: NoticeKind.warning,
+          );
         }
       case 'terminal' || 'seamless':
         await openDesktopTool(context, d, which);

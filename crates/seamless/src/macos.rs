@@ -25,6 +25,16 @@ extern "C" {
         b: i64,
         bundle: *const c_char,
     ) -> NativeResult;
+    fn rd_mac_background(
+        wid: u32,
+        pid: i32,
+        x: i32,
+        y: i32,
+        json: *const c_char,
+        previous: *mut c_void,
+        selected: *mut *mut c_void,
+    ) -> NativeResult;
+    fn rd_mac_release_field(field: *mut c_void);
     fn rd_mac_free(bytes: *mut c_void);
 }
 
@@ -57,13 +67,86 @@ impl Drop for NativeResult {
     }
 }
 
+struct SelectedField {
+    frame: crate::protocol::FrameHeader,
+    point: crate::MappedPoint,
+    handle: ptr::NonNull<c_void>,
+}
+impl Drop for SelectedField {
+    fn drop(&mut self) {
+        unsafe { rd_mac_release_field(self.handle.as_ptr()) }
+    }
+}
+
 #[derive(Default)]
 pub struct MacBackend {
     // Refuse unlisted handles. Revalidate their host process for every operation.
     owners: HashMap<u64, i32>,
+    fields: HashMap<u64, SelectedField>,
 }
 
 impl MacBackend {
+    pub fn background_in_window(
+        &mut self,
+        window: &crate::NativeWindow,
+        frame: &crate::protocol::FrameHeader,
+        point: crate::MappedPoint,
+        action: &crate::protocol::BackgroundAction,
+    ) -> Result<(), BackendError> {
+        let (wid, pid) = self.address(window.id)?;
+        if pid as u32 != window.pid {
+            return Err(BackendError::NotFound);
+        }
+        let payload =
+            CString::new(serde_json::json!({"bounds":window.bounds,"action":action}).to_string())
+                .map_err(|_| BackendError::Unsupported)?;
+        let is_press = matches!(action, crate::protocol::BackgroundAction::Press);
+        if is_press {
+            self.fields.remove(&window.id);
+        }
+        let previous = self
+            .fields
+            .get(&window.id)
+            .filter(|field| &field.frame == frame && field.point == point)
+            .map_or(ptr::null_mut(), |field| field.handle.as_ptr());
+        if !is_press && previous.is_null() {
+            return Err(BackendError::Unsupported);
+        }
+        let mut field = ptr::null_mut();
+        unsafe {
+            rd_mac_background(
+                wid,
+                pid,
+                point.screen_x,
+                point.screen_y,
+                payload.as_ptr(),
+                previous,
+                &mut field,
+            )
+        }
+        .check()?;
+        if let Some(handle) = ptr::NonNull::new(field) {
+            if self.fields.len() >= 4 {
+                self.fields.clear();
+            }
+            self.fields.insert(
+                window.id,
+                SelectedField {
+                    frame: frame.clone(),
+                    point,
+                    handle,
+                },
+            );
+        }
+        Ok(())
+    }
+    /// Eligible ordinary windows for authenticated, view-only app selection.
+    pub fn list_account_windows(&mut self) -> Result<Vec<NativeWindow>, BackendError> {
+        let result =
+            unsafe { rd_mac_window(8, 0, 0, 0, 0, c"{\"account_windows\":true}".as_ptr()) }
+                .check()?;
+        self.inventory(result)
+    }
     /// Limit cross-process metadata inspection to a local consent selection.
     pub fn list_selected(
         &mut self,
@@ -79,6 +162,7 @@ impl MacBackend {
         let windows: Vec<NativeWindow> = serde_json::from_slice(result.bytes())
             .map_err(|e| BackendError::Failed(format!("Invalid macOS window list: {e}")))?;
         self.owners = windows.iter().map(|w| (w.id, w.pid as i32)).collect();
+        self.fields.retain(|id, _| self.owners.contains_key(id));
         Ok(windows)
     }
     fn address(&self, window: u64) -> Result<(u32, i32), BackendError> {

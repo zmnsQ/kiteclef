@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc;
+mod pads;
 mod worker;
 use worker::{Event, Incoming, Worker};
 
@@ -80,6 +81,14 @@ struct Lane {
     // Kept for the whole session so unplugging one controller cannot renumber another.
     directory: [Option<rd_gamepad::runtime::Device>; 4],
     error: Option<String>,
+    automatic: bool,
+    sink_available: Option<bool>,
+    peer_mapped: Option<[bool; 4]>,
+    peer_generations: [u32; 4],
+    published: Option<Value>,
+    peer_devices: Vec<Value>,
+    last_report: Option<Value>,
+    fixture_devices: Vec<rd_gamepad::runtime::Device>,
 }
 fn nonce() -> u64 {
     rand::random::<u64>().max(1)
@@ -97,11 +106,24 @@ impl Lane {
             options: Options::default(),
             directory: Default::default(),
             error: None,
+            automatic: false,
+            sink_available: None,
+            peer_mapped: None,
+            peer_generations: [0; 4],
+            published: None,
+            peer_devices: Vec::new(),
+            last_report: None,
+            fixture_devices: pads::fixture_devices(),
         }
     }
     fn stop(&mut self) {
         self.worker = None;
         self.instance = 0;
+        self.peer_mapped = None;
+        self.peer_generations = [0; 4];
+        self.published = None;
+        self.peer_devices.clear();
+        self.last_report = None;
     }
     fn authorized(&self, ctx: &FeatureContext) -> bool {
         permitted(ctx, self.kind)
@@ -142,6 +164,31 @@ impl Lane {
             "connected": stats.connected,
             "error": self.error
         });
+        if self.kind == Kind::Pad {
+            result["auto_attach"] = json!(self.automatic);
+            result["sink_available"] = json!(self.sink_available);
+            if host && self.sink_available == Some(false) && cfg!(target_os = "macos") {
+                result["unavailable_reason"] = json!("macos_virtual_hid_unavailable");
+            }
+            result["mapped"] = if host {
+                json!(stats.connected)
+            } else {
+                json!(self
+                    .peer_mapped
+                    .map(|remote| std::array::from_fn::<_, 4, _>(|i| remote[i]
+                        && stats.connected[i]
+                        && self.directory[i].as_ref().map(|d| &d.id)
+                            == stats.physical_ids[i].as_ref()
+                        && self.peer_generations[i] != 0
+                        && self.peer_generations[i] == stats.generations[i])))
+            };
+            result["slot_generations"] = json!(stats.generations);
+            result["devices"] = if host {
+                json!(self.peer_devices)
+            } else {
+                json!(self.labels(true))
+            };
+        }
         if test && self.kind == Kind::Pad {
             result["fixture_axes"] = json!(stats.fixture_axes);
             result["fixture_rumble"] = json!(stats.fixture_rumble);
@@ -198,27 +245,20 @@ impl Lane {
                 } else {
                     tokio::task::spawn_blocking(rd_gamepad::runtime::output_available).await?
                 };
+                self.sink_available = Some(available);
                 Ok(
-                    json!({"available":available,"devices":[],"backend":if test{"test_fixture"}else if cfg!(windows){"vigembus"}else if cfg!(target_os="linux"){"uinput"}else{"unavailable"},"requires_driver":!test}),
+                    json!({"available":available,"devices":[],"backend":if test{"test_fixture"}else if cfg!(windows){"vigembus"}else if cfg!(target_os="linux"){"uinput"}else if cfg!(target_os="macos"){"macos_hid"}else{"unavailable"},"requires_driver":!test && !cfg!(target_os="macos"),"unavailable_reason":if !available && cfg!(target_os="macos"){Some("macos_virtual_hid_unavailable")}else{None}}),
                 )
             }
             Kind::Pad => {
                 let found = if test {
-                    (0..2)
-                        .map(|i| rd_gamepad::runtime::Device {
-                            id: format!("fixture-{i}"),
-                            name: format!("Test controller {}", i + 1),
-                        })
-                        .collect()
+                    self.fixture_devices.clone()
                 } else {
                     tokio::task::spawn_blocking(rd_gamepad::runtime::devices).await?
                 };
                 for slot in &mut self.directory {
-                    if slot
-                        .as_ref()
-                        .is_some_and(|d| !found.iter().any(|f| f.id == d.id))
-                    {
-                        *slot = None;
+                    if let Some(old) = slot {
+                        *slot = found.iter().find(|d| d.id == old.id).cloned();
                     }
                 }
                 for d in found {
@@ -230,7 +270,7 @@ impl Lane {
                 }
                 Ok(
                     json!({"available":self.directory.iter().any(Option::is_some),"backend":if test{"test_fixture"}else{"native"},
-                    "devices":self.directory.iter().enumerate().filter_map(|(slot,d)|d.as_ref().map(|d|json!({"id":d.id,"name":d.name,"slot":slot}))).collect::<Vec<_>>() }),
+                    "devices":self.labels(true) }),
                 )
             }
         }
@@ -303,6 +343,10 @@ impl Lane {
                     let device = self.directory[i]
                         .as_ref()
                         .context("CAPABILITY_UNAVAILABLE: controller disconnected")?;
+                    ensure!(
+                        device.usable,
+                        "CAPABILITY_UNAVAILABLE: no standard physical mapping"
+                    );
                     if let Some(requested) = p.get("bindings") {
                         ensure!(
                             requested.get(i.to_string()).and_then(Value::as_str)
@@ -394,7 +438,19 @@ impl Session {
         let lane = self.lane(kind);
         let allowed = permitted(ctx, kind);
         match action {
-            "devices" => lane.devices(host, test).await,
+            "devices" => {
+                let repair = host
+                    && kind == Kind::Pad
+                    && cmd.params["resume_auto"] == true
+                    && lane.sink_available == Some(false)
+                    && lane.local.is_none();
+                let inventory = lane.devices(host, test).await?;
+                if repair && lane.sink_available == Some(true) {
+                    lane.enable_auto_if_available(ctx, test, &tx).await?;
+                    Self::notify(ctx, lane, test);
+                }
+                Ok(inventory)
+            }
             "status" => Ok(lane.status(host, test, allowed)),
             "configure" => {
                 ensure!(allowed, "FORBIDDEN: scope absent");
@@ -405,6 +461,23 @@ impl Session {
                 lane.options = lane.configure(&cmd.params, host, test).await?;
                 lane.error = None;
                 Ok(lane.status(host, test, allowed))
+            }
+            "test.devices" if test && kind == Kind::Pad && !host => {
+                let names: Vec<String> = serde_json::from_value(cmd.params["names"].clone())?;
+                ensure!(
+                    names.len() <= 4 && names.iter().all(|n| !n.is_empty() && n.len() <= 96),
+                    "invalid fixture labels"
+                );
+                lane.fixture_devices = names
+                    .into_iter()
+                    .map(|name| rd_gamepad::runtime::Device {
+                        id: format!("test:{name}"),
+                        family: rd_gamepad::runtime::family(&name, "", 0),
+                        name,
+                        usable: true,
+                    })
+                    .collect();
+                Ok(json!({}))
             }
             "set" => {
                 let enable = cmd.params["enabled"]
@@ -430,6 +503,7 @@ impl Session {
                     lane.local = None;
                     lane.error = None;
                 }
+                lane.automatic = false;
                 Self::announce(ctx, lane).await?;
                 lane.reconcile(ctx, test, &tx)?;
                 Self::notify(ctx, lane, test);
@@ -478,6 +552,9 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
         test,
         tx,
     };
+    s.pad.start_auto(&ctx, test, &s.tx).await?;
+    let mut scan = tokio::time::interval(Duration::from_millis(500));
+    scan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let pc = ctx.pc.clone();
     let wait = Duration::from_secs(3600);
     let mut meter = tokio::time::interval(Duration::from_millis(250));
@@ -485,6 +562,15 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
     loop {
         tokio::select! {
             biased;
+            changed=ctx.gamepad_auto.changed(), if ctx.host && ctx.pad_reports => {
+                if changed.is_err(){return Ok(())}
+                if !*ctx.gamepad_auto.borrow() {
+                    s.pad.stop();s.pad.local=None;s.pad.automatic=false;
+                    Session::announce(&ctx,&s.pad).await?;
+                } else if s.pad.local.is_none() {s.pad.start_auto(&ctx,test,&s.tx).await?;}
+                Session::notify(&ctx,&s.pad,test);
+            }
+            _=scan.tick(), if ctx.pad_reports => {s.pad.tick(&ctx,test).await?;}
             grant = ctx.grants.changed() => {
                 if grant.is_err() { return Ok(()); }
                 for kind in [Kind::Mic, Kind::Pad] {
@@ -492,6 +578,7 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                     if lane.local.is_some() && !lane.authorized(&ctx) {
                         lane.stop();
                         lane.local = None;
+                        lane.automatic=false;
                         Session::announce(&ctx, lane).await?;
                         Session::notify(&ctx, lane, test);
                     }
@@ -504,8 +591,14 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
             }
             raw = pc.recv_text(ctx.label, wait) => {
                 let raw = raw?;
-                ensure!(raw.len() <= 192, "oversized consent");
-                let consent: Consent = serde_json::from_str(&raw)?;
+                ensure!(raw.len() <= 4096,"oversized device message");
+                let value:Value=serde_json::from_str(&raw)?;
+                if value.get("pad_report").is_some() {
+                    s.pad.receive_report(&ctx,&value)?;
+                    Session::notify(&ctx,&s.pad,test);
+                    continue;
+                }
+                let consent: Consent = serde_json::from_value(value)?;
                 ensure!(consent.epoch != Some(0), "invalid consent");
                 let tx = s.tx.clone();
                 let lane = s.lane(consent.feature);

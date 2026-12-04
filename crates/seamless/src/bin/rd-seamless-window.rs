@@ -29,12 +29,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut manager = None;
     let mut out = io::stdout().lock();
     let start = Instant::now();
+    let mut clicks = Vec::<Value>::new();
     let mut pending = Vec::<Command>::new();
     loop {
         if let Some(m) = manager.as_mut() as Option<&mut WindowManager<NativeWindows>> {
             for intent in m.poll(start.elapsed())? {
                 if pending.len() < 32 {
                     pending.push(Command::from(intent));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            for (surface, header) in m.presented_surfaces() {
+                while let Some((x, y, viewport)) = surface.take_content_click() {
+                    if clicks.len() < 32 {
+                        clicks.push(json!({"frame":header,"viewport":viewport,"x":x,"y":y}));
+                    }
                 }
             }
         }
@@ -60,7 +69,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let m = manager.as_mut().ok_or("no attached window")?;
             if method == "poll" {
-                return Ok(json!({"intents":std::mem::take(&mut pending)}));
+                return Ok(
+                    json!({"intents":std::mem::take(&mut pending),"content_presses":std::mem::take(&mut clicks)}),
+                );
             }
             let b: Binding = serde_json::from_value(meta["binding"].clone())?;
             match method {

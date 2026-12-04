@@ -136,7 +136,11 @@ class _AssistState extends State<AssistPage> {
               : connectionMessage(e),
         );
       } else if (navigator.mounted) {
-        message(navigator.context, connectionMessage(e));
+        message(
+          navigator.context,
+          connectionMessage(e),
+          kind: NoticeKind.error,
+        );
       }
     } finally {
       if (mounted) setState(() => busy = false);
@@ -295,7 +299,9 @@ class _AssistState extends State<AssistPage> {
                 ? () async {
                     try {
                       await shared.copy();
-                      if (context.mounted) message(context, '协助码已复制');
+                      if (context.mounted) {
+                        message(context, '协助码已复制', kind: NoticeKind.success);
+                      }
                     } catch (e) {
                       if (mounted) setState(() => error = connectionMessage(e));
                     }

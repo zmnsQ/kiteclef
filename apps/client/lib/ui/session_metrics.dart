@@ -23,6 +23,7 @@ class SessionMetrics {
       _ => '—',
     };
     encode = _duration(videoField('encode_ms'));
+    capture = _duration(videoField('capture_delivery_ms'));
     network = _duration(
       wire is Map ? wire['network_ms'] : field('network_ms') ?? path['rtt_ms'],
     );
@@ -38,7 +39,7 @@ class SessionMetrics {
         : '—';
   }
 
-  late final String route, encode, network, decode, fps, resolution;
+  late final String route, capture, encode, network, decode, fps, resolution;
 
   static num? _sample(dynamic value) =>
       value is num && value.isFinite && value >= 0 ? value : null;

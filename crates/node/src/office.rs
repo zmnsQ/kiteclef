@@ -412,6 +412,10 @@ impl Office {
                     .unwrap_or("h264");
                 let profile = crate::profiles::request(p, codec)?;
                 ensure!(
+                    profile.bitrate <= self.display.max_bitrate.unwrap_or(120_000_000),
+                    "CAPABILITY_UNAVAILABLE: requested bitrate exceeds peer capability"
+                );
+                ensure!(
                     self.formats.contains(&profile.format()),
                     "CAPABILITY_UNAVAILABLE: format not negotiated"
                 );
@@ -702,7 +706,7 @@ impl Office {
                 self.permit("view")?;
                 event(
                     "media.profile.result",
-                    json!({"sid":self.sid,"generation":1,"applied":p["applied"],"preset":p["preset"],"profile":p["profile"],"reason":p["reason"]}),
+                    json!({"sid":self.sid,"generation":1,"applied":p["applied"],"preset":p["preset"],"profile":p["profile"],"bitrate_mode":p["bitrate_mode"],"reason":p["reason"]}),
                 );
             }
             "media.profile.result" if !self.host && self.remote_profiles => {

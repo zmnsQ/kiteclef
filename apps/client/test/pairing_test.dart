@@ -18,15 +18,29 @@ final remoteDevice = <String, dynamic>{
 };
 
 class PairDesk extends DeskController {
-  PairDesk({this.trusted})
-    : super(
+  PairDesk({this.trusted, List<Obj>? calls})
+    : attempts = calls ?? [],
+      super(
         initial: NodeConfig(name: '本机测试', source: 'synthetic'),
       ) {
     identity = {'device_id': localId, 'public_key': 'A' * 43};
     devices = [remoteDevice];
   }
   String? trusted;
-  final attempts = <Obj>[], rpcs = <String>[];
+  final List<Obj> attempts;
+  final rpcs = <String>[];
+  final _tools = <(String, String), PairDesk>{};
+  @override
+  DeskController deviceTool(String peer, String capability) =>
+      _tools.putIfAbsent((peer, capability), () => PairDesk(calls: attempts));
+  @override
+  void dispose() {
+    for (final tool in _tools.values) {
+      tool.dispose();
+    }
+    super.dispose();
+  }
+
   bool incoming = true;
   @override
   bool get allowIncoming => authenticated && incoming;
@@ -46,6 +60,7 @@ class PairDesk extends DeskController {
     required bool fallback,
     String? approval,
     String? grantId,
+    String? capability,
   }) async {
     attempts.add({
       'device': device,
@@ -53,6 +68,7 @@ class PairDesk extends DeskController {
       'key': key,
       'approval': approval,
       'grant': grantId,
+      'capability': capability,
     });
   }
 
@@ -173,8 +189,9 @@ void main() {
       expect(find.byType(AlertDialog), findsNothing);
       await t.tap(find.byTooltip('传文件'));
       await t.pump();
-      expect(d.attempts.last['scopes'], {'view', 'file.write'});
-      expect(d.openFilesOnConnect, isTrue);
+      expect(d.attempts.last['scopes'], {'file.read', 'file.write'});
+      expect(d.attempts.last['capability'], 'files');
+      expect(d.openFilesOnConnect, isFalse);
       await t.pumpWidget(const SizedBox.shrink());
       d.dispose();
     },
@@ -292,7 +309,19 @@ void main() {
     'local copy and assist share the live code; desktop and compact layouts remain usable',
     (t) async {
       final d = PairDesk();
-      await layout(t, DevicesPage(d, onAssist: () {}), width: 420, height: 850);
+      await layout(
+        t,
+        Builder(
+          builder: (context) => TextButton(
+            onPressed: () => showIdentity(context, d),
+            child: const Text('本机信息'),
+          ),
+        ),
+        width: 420,
+        height: 850,
+      );
+      await t.tap(find.text('本机信息'));
+      await t.pumpAndSettle();
       String? copied;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform, (m) async {
@@ -309,6 +338,8 @@ void main() {
       await t.pumpAndSettle();
       expect(copied, '01234567');
       expect(d.rpcs, ['assist.create']);
+      await t.tap(find.widgetWithText(TextButton, '完成'));
+      await t.pumpAndSettle();
       await t.pumpWidget(MaterialApp(home: Scaffold(body: AssistPage(d))));
       await t.pumpAndSettle();
       expect(

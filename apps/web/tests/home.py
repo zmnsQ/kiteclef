@@ -3,19 +3,18 @@
 from urllib.parse import urlparse
 
 RELEASE = "https://github.com/zmnsQ/kiteclef/releases"
+TAG = "v0.2.3"
 ASSETS = {
-    RELEASE + "/download/v0.2.1/" + name for name in (
-        "Kiteclef-0.2.1-windows-x64-setup.exe",
-        "Kiteclef-0.2.1-windows-x64-portable.zip",
-        "Kiteclef-0.2.1-windows-arm64-setup.exe",
-        "Kiteclef-0.2.1-windows-arm64-portable.zip",
-        "Kiteclef-0.2.1-android-arm64-v8a-release.apk",
-        "Kiteclef-0.2.1-android-universal-release.apk",
+    f"{RELEASE}/download/{TAG}/{name}" for name in (
+        "Kiteclef-0.2.3-macos-universal.dmg",
+        "Kiteclef-0.2.3-windows-x64-setup.exe",
+        "Kiteclef-0.2.3-windows-x64-portable.zip",
+        "Kiteclef-0.2.3-windows-arm64-setup.exe",
+        "Kiteclef-0.2.3-windows-arm64-portable.zip",
+        "Kiteclef-0.2.3-android-arm64-v8a-release.apk",
+        "Kiteclef-0.2.3-android-universal-release.apk",
         "SHA256SUMS.txt",
     )
-} | {
-    RELEASE + "/download/v0.2.2/Kiteclef-0.2.2-macos-universal.dmg",
-    RELEASE + "/download/v0.2.2/SHA256SUMS.txt",
 }
 
 
@@ -29,7 +28,9 @@ def check_home(browser, mobile, origin, output=None):
         assert not desktop.locator("#login").count()
         hrefs = desktop.locator("a").evaluate_all("(links) => links.map(a => a.href)")
         assert {u for u in hrefs if "/releases/download/" in u} == ASSETS
-        assert RELEASE in hrefs
+        assert RELEASE in hrefs and f"{RELEASE}/tag/{TAG}" in hrefs
+        assert desktop.locator(".platform-card h3 small").all_text_contents() == [TAG] * 4
+        assert hrefs.count(f"{RELEASE}/download/{TAG}/SHA256SUMS.txt") == 1
         assert desktop.locator("#site-nav").is_visible()
         assert desktop.evaluate("document.documentElement.scrollWidth===innerWidth")
         if output:

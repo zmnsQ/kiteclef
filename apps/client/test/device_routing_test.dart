@@ -82,7 +82,7 @@ void main() {
       expect(t.widget<FilledButton>(primary).onPressed, isNull);
       expect(
         t.widget<InkWell>(find.byKey(const Key('device-files'))).onTap,
-        isNull,
+        isNotNull,
       );
 
       // Events may replace the active session before the next input/frame.
@@ -117,8 +117,9 @@ void main() {
       await t.tap(find.byKey(const Key('device-files')));
       await t.pumpAndSettle();
       expect(d.attempts.single['device'], peerId);
-      expect(d.attempts.single['scopes'], {'view', 'file.read', 'file.write'});
-      expect(d.openToolOnConnect, 'files');
+      expect(d.attempts.single['scopes'], {'file.read', 'file.write'});
+      expect(d.attempts.single['capability'], 'files');
+      expect(d.openToolOnConnect, isNull);
       selection.value = _second;
       await t.pumpAndSettle();
       await t.tap(find.byTooltip('更多设备功能'));
@@ -143,9 +144,12 @@ void main() {
       await t.pumpAndSettle();
       await t.tap(find.byKey(const Key('device-files')));
       await t.pump();
-      expect(find.text('对方未批准文件访问'), findsOneWidget);
+      expect(d.attempts.last['capability'], 'files');
+      expect(d.attempts.last['device'], _second);
+      expect(d.sid, 'view-only');
+      expect(d.disconnects, isEmpty);
       expect(find.text('双栏文件管理'), findsNothing);
-      expect(d.attempts.length, 2);
+      expect(d.attempts.length, 3);
       expect(d.rpcs, isEmpty);
       await t.pumpWidget(const SizedBox.shrink());
       selection.dispose();
@@ -162,7 +166,11 @@ void main() {
     Future<void> choose(String key, String tool, Set<String> scopes) async {
       await t.tap(find.byKey(Key('device-$key')));
       await t.pumpAndSettle();
-      expect(d.openToolOnConnect, tool, reason: '$key opens its own feature');
+      expect(
+        d.attempts.last['capability'] ?? d.openToolOnConnect,
+        tool,
+        reason: '$key opens its own feature',
+      );
       expect(d.attempts.last['device'], peerId);
       expect(
         d.attempts.last['scopes'],
@@ -172,7 +180,7 @@ void main() {
     }
 
     await choose('terminal', 'terminal', {'view', 'terminal'});
-    await choose('ports', 'ports', {'view'});
+    await choose('ports', 'ports', {'ports'});
     await t.tap(find.byTooltip('更多设备功能'));
     await t.pumpAndSettle();
     await choose('usb', 'usb', {'view'});
@@ -183,15 +191,7 @@ void main() {
     await t.pumpAndSettle();
     await choose('gaming', 'gaming', {'view'});
 
-    // The specialized seamless request is explicit and still opens the
-    // seamless workspace after the session is approved.
-    await t.tap(find.byKey(const Key('device-seamless')));
-    await t.pumpAndSettle();
-    expect(find.text('申请融合桌面'), findsOneWidget);
-    await t.tap(find.text('发送请求'));
-    await t.pumpAndSettle();
-    expect(d.openToolOnConnect, 'seamless');
-    expect(d.attempts.last['scopes'], {'view', 'seamless'});
+    await choose('seamless', 'seamless', {'seamless'});
     expect(d.attempts.length, 6);
 
     await t.pumpWidget(const SizedBox.shrink());

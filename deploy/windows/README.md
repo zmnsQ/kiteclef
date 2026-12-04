@@ -27,7 +27,7 @@ rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc
 每个 Release 包含入口程序 `remote_desktop.exe`、`rd-host.exe`、`rd-viewer.exe`、`rd-platform.exe`、`rd-gamepad-win.exe`、`rd-seamless-window.exe`、Flutter DLL、`data/icudtl.dat`、Dart AOT 快照和非空 Flutter 资源目录。脚本遍历子目录中的每个 EXE 和 DLL，验证 PE Machine 为 AMD64（`0x8664`）或 ARM64（`0xAA64`），再检查 `data/app.so` 的 ELF 架构。ZIP、Inno EXE、MSIX 的名称依次为 `Kiteclef-<版本>-<arch>.zip`、`.exe`、`.msix`。
 
 - ZIP 解压后运行 `remote_desktop.exe`。目录中随附 DLL、五个辅助程序、data、许可证和 `Kiteclef.ico`。
-- Inno 安装到 `%LOCALAPPDATA%\Programs\Kiteclef`，开始菜单入口为「筝序 · Kiteclef」。x64 包使用 Inno 的 `x64compatible`，允许支持 x64 仿真的 ARM64 Windows 安装。ARM64 包使用 `arm64`。[Inno 架构标识](https://jrsoftware.org/ishelp/topic_architecturesallowed.htm)
+- Inno 安装到 `%LOCALAPPDATA%\Programs\Kiteclef`，开始菜单入口为「筝序 · Kiteclef」。x64 包使用 Inno 的 `x64compatible`，允许支持 x64 仿真的 ARM64 Windows 安装。ARM64 包使用 `arm64`。普通用户新装或升级时，安装器会自动检查接收远程手柄所需的驱动。若需要安装，Windows 会要求管理员授权。静默安装同样执行检查，筝序安装器不显示结果对话框。以管理员身份或在系统服务会话中运行安装器时，检查推迟至本机用户正常启动应用。[Inno 架构标识](https://jrsoftware.org/ishelp/topic_architecturesallowed.htm)
 - MSIX 清单写入实际的 `ProcessorArchitecture`。在 ARM64 Windows 11 上优先运行与目标对应的 SDK 工具；x64 宿主交叉打包使用可执行的 x64 MakeAppx/SignTool。可用 `-WindowsSdkBinDir` 指定含 `x64`、`arm64` 子目录的 SDK 版本目录。默认 MSIX 未签名。
 - CRT 优先使用已有完整的 app-local 载荷，缺少必需 DLL 时按架构从 Visual Studio 的 `VC/Redist/MSVC/<版本>/<arch>/Microsoft.VC*.CRT` 查找。微软 14.44 的 ARM64 CRT 目录同时包含供仿真使用的 AMD64 `vcruntime140_1.dll`，脚本仅在打包 x64 CRT 时复制该文件。任何已经混入 Release 的错误架构文件都会触发失败。
 - 可选的 `-FFmpeg` 接受可再分发的目标架构单文件 EXE。双架构时使用父目录，其中分别放置 `x64/ffmpeg.exe` 和 `arm64/ffmpeg.exe`。被控端依次查找 RD_FFMPEG、应用目录和 PATH。
@@ -60,7 +60,7 @@ MakeAppx.exe unpack /p .\deploy\windows\build\Kiteclef-0.1.0.1-x64.msix /d .\dep
 ## 外设与驱动
 
 - 麦克风用 Windows 默认录音端点。先在 Windows 隐私设置中允许桌面应用使用麦克风，在经用户授权的会话开启时才启动 `rd-platform.exe --microphone --watch-stdin`。标准输出前四字节为 `RDA1`，随后是 48 kHz 单声道 S16LE PCM。调用方保持 stdin 打开，关闭后采集退出。已有 `--audio` 仍采集系统回放。协议消费者使用 960 样本组成一个 20 ms 帧。
-- 远端手柄注入需要兼容的签名 ViGEmBus 驱动。由管理员核验并安装适用版本，运行 `rd-gamepad-win.exe --probe` 查看能否连接总线。该项目已归档，应核验发布源和驱动签名。当前实现直接使用 ViGEmBus，Windows 的 VHF 路线另需已签名的内核 HID source driver。[ViGEmBus 发布说明](https://github.com/nefarius/ViGEmBus/releases) · [Microsoft VHF](https://learn.microsoft.com/en-us/windows-hardware/drivers/hid/virtual-hid-framework--vhf-)
+- Inno 安装器和应用首次启动均调用随包的 `rd-gamepad-win.exe --ensure-driver`。助手先检查已有总线，按用户和构建版本协调自动安装尝试，重复运行同一版本不会反复提示。用户也可以在本机手柄设置中通过 `--install-driver` 手动重试。缺少驱动时，助手下载原项目适配 x86、x64、ARM64 的 ViGEmBus 1.22.0 官方安装包，校验固定 SHA-256 和 Authenticode 签名后才交给 Windows 安装。驱动安装需要 Windows 管理员授权，应用仍安装在当前用户目录。助手以实际连接总线成功为就绪条件。自动检查返回 0 也可能表示此版本已经尝试过。取消、缺少安装途径、安装失败或需要重启时，应用仍可正常打开，可在本机手柄设置中检查状态。`rd-gamepad-win.exe --probe` 可单独读取 JSON 的 `available` 字段。该驱动项目已归档，手动安装请使用原项目发布件。[Microsoft WinGet 清单](https://github.com/microsoft/winget-pkgs/blob/master/manifests/v/ViGEm/ViGEmBus/1.22.0/ViGEm.ViGEmBus.installer.yaml) · [ViGEmBus 官方发布](https://github.com/nefarius/ViGEmBus/releases/tag/v1.22.0)
 - USB 导出可安装 usbipd-win。默认安装位置为 Program Files 下的 usbipd-win。运行 `rd-platform.exe --usbip-state` 可读取总线 ID、描述、已分享/在线/已附加状态。管理员按具体设备选择是否绑定。导入到 Windows 需要支持该版本协议的签名 Windows VHCI 客户端，usbip-win2 提供相关驱动。安装前核验目标系统版本、架构与官方签名。导出与导入的命令适配器在 crates/usbip。 [usbipd-win](https://github.com/dorssel/usbipd-win) · [usbip-win2](https://github.com/vadimgrn/usbip-win2)
 - 可选的虚拟显示器驱动安装见仓库的 drivers/vdd/README.md。安装包将驱动安装和设备绑定留给管理员逐项处理。
 

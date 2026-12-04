@@ -45,6 +45,64 @@ class _Devices extends DeskController {
 }
 
 void main() {
+  testWidgets('hot-plug inventory and host-reported mapping remain separate', (
+    t,
+  ) async {
+    final d = _Devices()
+      ..sid = 's'
+      ..ready = true
+      ..sessionRole = 'viewer'
+      ..scopes = {'input'}
+      ..sessionExtensions = {'avinput'};
+    await t.pumpWidget(MaterialApp(home: Scaffold(body: GamepadControls(d))));
+    await t.pumpAndSettle();
+    const pad = {
+      'id': 'a',
+      'name': 'DualSense Wireless Controller',
+      'slot': 0,
+      'family': 'playstation',
+    };
+    void report(List<Obj> devices, List<bool>? mapped) {
+      d.gamepadStatus = {
+        'sid': 's',
+        'devices': devices,
+        'mapped': mapped,
+        'connected': [true, false, false, false],
+        'auto_attach': true,
+      };
+      d.changed();
+    }
+
+    report([pad], null);
+    await t.pump();
+    expect(find.text('DualSense Wireless Controller'), findsOneWidget);
+    expect(find.text('PlayStation · 槽位 1'), findsOneWidget);
+    expect(find.textContaining('挂载状态未报告'), findsOneWidget);
+    report([pad], [true, false, false, false]);
+    await t.pump();
+    expect(find.textContaining('已发现 1 个 · 已挂载 1 个'), findsOneWidget);
+    report(
+      [
+        {
+          'id': 'b',
+          'name': 'Pro Controller',
+          'slot': 1,
+          'family': 'switch',
+          'usable': false,
+        },
+      ],
+      [false, false, false, false],
+    );
+    await t.pump();
+    expect(find.text('DualSense Wireless Controller'), findsNothing);
+    expect(find.text('Nintendo Switch · 槽位 2'), findsOneWidget);
+    expect(find.text('暂不支持转发'), findsOneWidget);
+    report([], [false, false, false, false]);
+    await t.pump();
+    expect(find.textContaining('已发现 0 个 · 已挂载 0 个'), findsOneWidget);
+    expect(d.calls.where((c) => c.$1 == 'gamepad.set'), isEmpty);
+    await t.pumpWidget(const SizedBox());
+  });
   testWidgets(
     'Host explicitly chooses an output before enabling microphone and can withdraw',
     (t) async {

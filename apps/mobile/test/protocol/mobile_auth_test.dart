@@ -49,6 +49,63 @@ Future<MobileClient> fixture(
 }
 
 void main() {
+  const instance = {
+    'version': 'v1',
+    'registration_mode': 'open',
+    'stun_urls': <String>[],
+    'relay_regions': <Json>[],
+  };
+
+  test(
+    'instance accepts legacy and additive metadata at the HTTP boundary',
+    () async {
+      final current = {
+        ...instance,
+        'max_invite_ttl_seconds': 300,
+        'future_feature': {'enabled': true},
+        'relay_regions': [
+          {'id': 'r1', 'region': 'west', 'healthy': true, 'future_load': 0.7},
+        ],
+      };
+      final responses = [instance, current].iterator;
+      final c = await fixture((_, _) {
+        responses.moveNext();
+        return (200, responses.current);
+      });
+      expect(await c.instance(), instance);
+      expect(await c.instance(), current);
+    },
+  );
+
+  test(
+    'instance still validates known fields, required properties and referenced types',
+    () async {
+      final invalid = [
+        {...instance}..remove('registration_mode'),
+        {...instance, 'registration_email_verification': 1},
+        {...instance, 'max_invite_ttl_seconds': '300'},
+        {...instance, 'max_invite_ttl_seconds': 301},
+        {
+          ...instance,
+          'relay_regions': [
+            {'id': 'r1', 'region': 'west', 'healthy': 1},
+          ],
+        },
+      ];
+      final c = await fixture(
+        (_, _) => (200, {...invalid.removeAt(0), 'future': true}),
+      );
+      while (invalid.isNotEmpty) {
+        await expectLater(c.instance(), throwsFormatException);
+      }
+    },
+  );
+
+  test('other success responses still reject unknown fields', () async {
+    final c = await fixture((_, _) => (200, {...session, 'future': true}));
+    await expectLater(c.login(email, password), throwsFormatException);
+  });
+
   test(
     'strict legacy login retries unknown new fields only on INVALID_MESSAGE',
     () async {

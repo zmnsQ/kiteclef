@@ -54,7 +54,10 @@ void main() {
         expect(d.signedIn, isFalse);
         expect(d.authenticated, isTrue);
         expect(find.byKey(const Key('account-dialog')), findsNothing);
+        await tapKey(t, 'sidebar-local-device');
         expect(find.text('访客在线 · 每次访问都需你允许'), findsOneWidget);
+        await t.tap(find.widgetWithText(TextButton, '完成'));
+        await t.pumpAndSettle();
         expect(guest.calls.single.$1, 'guest.start');
         expect(guest.calls.single.$2.keys, unorderedEquals(['name', 'server']));
         await tapKey(t, 'guest-connect');
@@ -193,6 +196,7 @@ void main() {
         d.dispose();
         await t.pump();
       });
+      await tapKey(t, 'sidebar-local-device');
       expect(find.text('协助服务未连接'), findsOneWidget);
       await tapKey(t, 'guest-settings');
       await t.enterText(
@@ -206,6 +210,8 @@ void main() {
         nodes.last.calls.first.$2['server'],
         'https://new.example.test/v1',
       );
+      await t.tap(find.widgetWithText(TextButton, '完成'));
+      await t.pumpAndSettle();
       await tapKey(t, 'account-login');
       await t.enterText(find.byKey(const Key('email')), 'local@example.test');
       await t.enterText(find.byKey(const Key('password')), 'incorrect');
@@ -218,7 +224,10 @@ void main() {
       await tapKey(t, 'account-cancel');
       expect(d.signedIn, isFalse);
       expect(d.allowIncoming, isTrue);
+      await tapKey(t, 'sidebar-local-device');
       expect(find.text('访客在线 · 每次访问都需你允许'), findsOneWidget);
+      await t.tap(find.widgetWithText(TextButton, '完成'));
+      await t.pumpAndSettle();
     },
   );
 }

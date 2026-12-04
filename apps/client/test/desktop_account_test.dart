@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:remote_desktop/main.dart';
@@ -10,7 +12,8 @@ import 'package:remote_desktop/ui/trusted_devices.dart';
 import 'widget_test.dart' show FakeNode;
 
 class AuthNode extends FakeNode {
-  AuthNode({this.restore = 'account'});
+  AuthNode({this.restore = 'account', this.hold});
+  final Completer<Obj>? hold;
   final String restore;
   bool closed = false;
   bool trusted = true;
@@ -36,6 +39,16 @@ class AuthNode extends FakeNode {
     calls.add((method, params));
     switch (method) {
       case 'auth.restore':
+        if (hold != null || restore == 'expired' || restore == 'offline') {
+          stream.add(
+            const NodeEvent('auth.restoring', {'email': 'owner@example.test'}),
+          );
+        }
+        if (hold != null) return hold!.future;
+        if (restore == 'offline' || restore == 'unavailable') {
+          throw const RpcFailure('UNAVAILABLE', 'offline');
+        }
+        if (restore == 'expired') return {'restored': false};
         if (restore == 'legacy') {
           throw const RpcFailure('UNAVAILABLE', 'unknown method or role');
         }
@@ -106,6 +119,67 @@ void main() {
     await t.pump();
     expect(node.calls.where((c) => c.$1 == 'logout'), isEmpty);
   });
+  testWidgets('slow restore and an offline retry keep the account workspace', (
+    t,
+  ) async {
+    final gate = Completer<Obj>();
+    final probe = AuthNode(hold: gate), second = AuthNode();
+    final d = controller([probe, second]);
+    await t.pumpWidget(DeskApp(controller: d, restoreOnStart: true));
+    await t.pump();
+    expect(d.accountRecovery, AccountRecovery.checking);
+    expect(find.byKey(const Key('account-login')), findsNothing);
+    expect(find.byKey(const Key('guest-connect')), findsNothing);
+    await t.tap(find.byKey(const Key('account-recovery')));
+    await t.pump();
+    expect(find.byKey(const Key('login')), findsNothing);
+    gate.completeError(const RpcFailure('UNAVAILABLE', 'network unavailable'));
+    await t.pump();
+    await t.pump();
+    expect(d.accountRecovery, AccountRecovery.offline);
+    expect(d.accountStatus, contains('账号离线'));
+    expect(d.signedIn, isFalse);
+    expect(d.isGuest, isFalse);
+    expect(find.byKey(const Key('account-login')), findsNothing);
+    expect(probe.calls.map((c) => c.$1), ['auth.restore']);
+    await t.runAsync(() => Future<void>.delayed(Duration.zero));
+    await t.pump();
+    expect(d.busy, isFalse);
+    await t.pump(const Duration(seconds: 2));
+    await t.pump();
+    expect(d.signedIn, isTrue);
+    expect(d.accountRecovery, AccountRecovery.idle);
+    expect(second.calls.first.$1, 'auth.restore');
+    await t.pumpWidget(const SizedBox.shrink());
+    d.dispose();
+  });
+
+  test('confirmed invalid saved login switches to guest with a re-login explanation', () async {
+    final probe = AuthNode(restore: 'expired'), guest = FakeNode();
+    final d = controller([probe, guest]);
+    await d.restoreOrStartGuest();
+    expect(d.accountRecovery, AccountRecovery.expired);
+    expect(d.accountStatus, contains('已过期'));
+    expect(d.isGuest, isTrue);
+    expect(guest.calls.single.$1, 'guest.start');
+    d.dispose();
+  });
+
+  test(
+    'unavailable node without a cache hint claims neither account nor guest',
+    () async {
+      final probe = AuthNode(restore: 'unavailable');
+      final d = controller([probe]);
+      await d.restoreOrStartGuest();
+      expect(d.accountRecovery, AccountRecovery.offline);
+      expect(d.accountStatus, startsWith('服务暂时不可用'));
+      expect(d.signedIn, isFalse);
+      expect(d.isGuest, isFalse);
+      expect(probe.calls.map((e) => e.$1), ['auth.restore']);
+      d.dispose();
+    },
+  );
+
   for (final kind in ['empty', 'legacy']) {
     test('restore $kind falls back to a reachable guest', () async {
       final probe = AuthNode(restore: kind), guest = FakeNode();
@@ -128,6 +202,8 @@ void main() {
     first.stream.add(const NodeEvent('signal.closed', {}));
     await t.runAsync(() => Future<void>.delayed(Duration.zero));
     await t.pump();
+    expect(d.accountRecovery, AccountRecovery.offline);
+    expect(d.accountStatus, contains('账号离线'));
     await t.pump(const Duration(seconds: 2));
     await t.pump();
     expect(d.signedIn, isTrue);
@@ -214,7 +290,8 @@ void main() {
       await t.pumpAndSettle();
       expect(node.calls.last.$1, 'logout');
       expect(node.calls.last.$2, {'forget_device': forget});
-      expect(d.isGuest, isTrue);
+      expect(d.authenticated, isFalse);
+      expect(d.recoveringAccount, isFalse);
       d.dispose();
     });
   }

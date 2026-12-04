@@ -18,6 +18,12 @@ void main() {
     expect(old.route, 'P2P');
     expect(old.network, '7.9 ms');
     expect(old.encode, '—');
+    expect(old.capture, '—');
+    final capture = SessionMetrics.from({
+      'hud': {'capture_delivery_ms': 3.5, 'encode_ms': 2.9},
+    }, {});
+    expect(capture.capture, '3.5 ms');
+    expect(capture.encode, '2.9 ms');
     expect(old.decode, '—');
     final invalid = SessionMetrics.from({
       'decode_ms': -2,

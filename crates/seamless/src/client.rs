@@ -228,6 +228,13 @@ impl<B: WindowFactory> WindowManager<B> {
             .filter(|e| e.lease == lease)
             .ok_or(BackendError::NotFound)
     }
+    #[cfg(target_os = "macos")]
+    pub fn presented_surfaces(&self) -> impl Iterator<Item = (&B::Surface, &FrameHeader)> {
+        self.windows
+            .values()
+            .filter(|w| !w.close_requested)
+            .filter_map(|w| Some((&w.surface, w.presented.as_ref()?)))
+    }
     pub fn factory(&self) -> &B {
         &self.backend
     }

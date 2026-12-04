@@ -314,6 +314,22 @@ async fn slow_startup_restore_yields_to_guest_and_preserves_the_account() -> Res
     input
         .write_all(req(1, "auth.restore", p.clone()).as_bytes())
         .await?;
+    // The cached identity is display-only. It must be observable even while
+    // the network is blocked, and carries no credentials or online grants.
+    let hint = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(line) = output.next_line().await? {
+            if let Some(i) = line.find('{') {
+                if let Ok(event) = serde_json::from_str::<Value>(&line[i..]) {
+                    return Ok::<_, anyhow::Error>(event);
+                }
+            }
+        }
+        anyhow::bail!("no local restore hint")
+    })
+    .await??;
+    assert_eq!(hint["method"], "auth.restoring");
+    assert_eq!(hint["params"], json!({"email":"owner@example.test"}));
+
     tokio::time::timeout(Duration::from_secs(6), async {
         while mock.state(json!({})).await?["refresh_waiting"] != true {
             tokio::time::sleep(Duration::from_millis(20)).await;

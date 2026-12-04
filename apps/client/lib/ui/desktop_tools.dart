@@ -5,6 +5,7 @@ import '../state/desk_controller.dart';
 import 'design.dart';
 import 'login.dart';
 import 'devices.dart' show showPair, platformIcon;
+import 'device_access.dart';
 import 'session_tool.dart';
 import 'terminal.dart';
 import 'seamless.dart';
@@ -25,6 +26,10 @@ Future<void> openDesktopTool(
         .where((x) => x['device_id'] == peer && x['presence'] == 'online')
         .firstOrNull;
     final canRequest = !d.isSessionHost && device != null;
+    if (tool == 'seamless' && canRequest) {
+      await showPair(context, d, device, forTool: tool);
+      return;
+    }
     final nav = Navigator.of(context, rootNavigator: true);
     final again = await showDialog<bool>(
       context: context,
@@ -57,9 +62,13 @@ Future<void> openDesktopTool(
     return;
   }
   if (!d.sessionExtensions.contains(extensionFor(tool))) {
-    message(context, '对方节点未提供$name');
+    message(context, '对方节点未提供$name', kind: NoticeKind.warning);
     return;
   }
+  await showSessionTool(context, d, name, (_) => desktopToolBody(d, sid, tool));
+}
+
+Widget desktopToolBody(DeskController d, String sid, String tool) {
   Future<Obj> rpc(String m, [Obj args = const {}]) async {
     if (d.sid != sid ||
         !d.ready ||
@@ -70,35 +79,38 @@ Future<void> openDesktopTool(
     return d.active(m, args);
   }
 
-  await showSessionTool(context, d, name, (_) {
-    if (!d.scopes.contains(tool)) return const Center(child: Text('本次权限已关闭'));
-    if (tool == 'terminal') {
-      if (d.isSessionHost) {
-        return Center(
-          child: Text(
-            '${d.terminalStatus['mode'] == 'demo' ? '回显演示' : '远程终端'} · ${d.terminalStatus['attached'] ?? 0} 个标签已连接',
-          ),
-        );
-      }
-      return TerminalConsole(
-        key: ValueKey(sid),
-        sid: sid,
-        rpc: rpc,
-        events: d.toolEvents.stream,
+  if (!d.scopes.contains(tool)) return const Center(child: Text('本次权限已关闭'));
+  if (tool == 'terminal') {
+    if (d.isSessionHost) {
+      return Center(
+        child: Text(
+          '${d.terminalStatus['mode'] == 'demo' ? '回显演示' : '远程终端'} · ${d.terminalStatus['attached'] ?? 0} 个标签已连接',
+        ),
       );
     }
-    return SeamlessWorkspace(
+    return TerminalConsole(
       key: ValueKey(sid),
       sid: sid,
-      host: d.isSessionHost,
-      mayControl: d.scopes.contains('input') && d.inputDegradedReason == null,
-      events: d.toolEvents.stream,
       rpc: rpc,
-      requestPermission: (kind) async {
-        await d.config.permissions(request: kind);
-      },
+      events: d.toolEvents.stream,
     );
-  });
+  }
+  return SeamlessWorkspace(
+    key: ValueKey(sid),
+    sid: sid,
+    host: d.isSessionHost,
+    mayRemember: d.isSessionHost && d.sessionCapability == 'seamless',
+    editBackgroundAccess:
+        d.isSessionHost && d.sessionCapability == 'seamless' && d.peer != null
+        ? (ctx) => showDeviceAccess(ctx, d, d.peer!, d.visitorName)
+        : null,
+    mayControl: d.scopes.contains('input') && d.inputDegradedReason == null,
+    events: d.toolEvents.stream,
+    rpc: rpc,
+    requestPermission: (kind) async {
+      await d.config.permissions(request: kind);
+    },
+  );
 }
 
 class ToolDevices extends StatelessWidget {
@@ -137,7 +149,9 @@ class ToolDevices extends StatelessWidget {
               ),
             ),
           ),
-        if (!d.signedIn)
+        if (d.recoveringAccount)
+          ProductCard(Text(d.accountStatus))
+        else if (!d.signedIn)
           ProductCard(
             ListTile(
               contentPadding: EdgeInsets.zero,

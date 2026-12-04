@@ -59,6 +59,7 @@ void main() {
       final media = (await NativeMedia.open())!;
       expect(media.environment['RD_NATIVE_MEDIA_PIPE'], pipe);
       final d = _Viewer(media)
+        ..scopes = {'view'}
         ..stats = {
           'hud': {'path': 'relay', 'encode_ms': 3.5, 'network_ms': 24.0},
         };
@@ -81,6 +82,12 @@ void main() {
         expect(find.text(field, findRichText: true), findsOneWidget);
       }
       expect(find.text('正在接收画面'), findsNothing);
+      await tester.tap(find.byKey(const Key('hud-toggle')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('session-display')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('原生纹理 · 1920 × 1080'), findsOneWidget);
+      expect(find.text('主机未提供可切换的串流档位。'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
       await media.dispose();
       await media.dispose();

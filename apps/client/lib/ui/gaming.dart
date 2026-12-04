@@ -186,7 +186,7 @@ class _GamingPageState extends State<GamingPage> {
       false;
   Future<void> newLayout({bool rename = false, bool copy = false}) async {
     if (!rename && library.layouts.length >= 16) {
-      message(context, '最多保存 16 个方案');
+      message(context, '最多保存 16 个方案', kind: NoticeKind.warning);
       return;
     }
     final value = await showDialog<String>(
@@ -226,7 +226,7 @@ class _GamingPageState extends State<GamingPage> {
 
   Future<void> keyDialog([GamingKey? existing]) async {
     if (existing == null && layout.keys.length >= 32) {
-      message(context, '每个方案最多 32 个键');
+      message(context, '每个方案最多 32 个键', kind: NoticeKind.warning);
       return;
     }
     final next = await showDialog<GamingKey>(
@@ -266,9 +266,9 @@ class _GamingPageState extends State<GamingPage> {
           name: name,
         ).saveTo(target.path);
       }
-      if (mounted) message(context, '已导出键位方案');
+      if (mounted) message(context, '已导出键位方案', kind: NoticeKind.success);
     } catch (e) {
-      if (mounted) message(context, '导出失败 · $e');
+      if (mounted) message(context, '导出失败 · $e', kind: NoticeKind.error);
     }
   }
 

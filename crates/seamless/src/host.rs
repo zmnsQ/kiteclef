@@ -41,6 +41,7 @@ struct Entry {
 pub struct Host<B: WindowBackend> {
     backend: B,
     grants: Grants,
+    background_apps: BTreeSet<String>,
     windows: BTreeMap<String, Entry>,
     sequence: u64,
     revision: u64,
@@ -55,6 +56,7 @@ impl<B: WindowBackend> Host<B> {
         Self {
             backend,
             grants,
+            background_apps: BTreeSet::new(),
             windows: BTreeMap::new(),
             sequence: 0,
             revision: 0,
@@ -63,6 +65,12 @@ impl<B: WindowBackend> Host<B> {
             last_reply: None,
             closed: false,
         }
+    }
+
+    /// Local account policy for target-specific accessibility actions. Capturing a
+    /// window or controlling its geometry alone never grants this permission.
+    pub fn set_background_apps(&mut self, apps: BTreeSet<String>) {
+        self.background_apps = apps;
     }
 
     fn live(&self) -> Result<(), ControlError> {
@@ -420,6 +428,35 @@ impl<B: WindowBackend> Host<B> {
                 },
                 Operation::Move { x: *x, y: *y },
             ),
+            Command::Background {
+                frame,
+                viewport,
+                x,
+                y,
+                action,
+            } => {
+                if !self.grants.capture {
+                    return Err(ControlError::PermissionDenied);
+                }
+                if let crate::protocol::BackgroundAction::SetText { text } = action {
+                    if text.len() > 4096 || text.contains('\0') {
+                        return Err(ControlError::BadRequest);
+                    }
+                }
+                let point = self.project_current(frame, *viewport, *x, *y)?;
+                let window = self
+                    .bound(&Binding {
+                        window_id: frame.window_id.clone(),
+                        lease: frame.lease,
+                    })?
+                    .native
+                    .clone();
+                if !self.background_apps.contains(&window.bundle_or_exe) {
+                    return Err(ControlError::PermissionDenied);
+                }
+                self.backend.background(&window, frame, point, action)?;
+                Ok(Success::Applied {})
+            }
             Command::MapInput {
                 frame,
                 viewport,

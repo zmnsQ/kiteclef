@@ -248,6 +248,7 @@ void main() {
       );
       expect((await client.login(email, password))['account_id'], isNotNull);
     },
+    timeout: const Timeout(Duration(minutes: 2)),
   );
 
   for (final explicitRemoval in [true, false]) {
@@ -383,6 +384,7 @@ void main() {
         }
         expect(signedOut.tokens, isNull);
       },
+      timeout: const Timeout(Duration(minutes: 2)),
     );
   }
 

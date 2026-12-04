@@ -16,9 +16,20 @@ static RDClientBounds boundsFromRect(NSRect r) {
 @interface RDClientCanvas : NSView { CGImageRef _frameImage; }
 - (void)replaceImage:(CGImageRef)next;
 - (NSRect)imageRect;
+@property NSMutableArray<NSArray<NSNumber *> *> *clicks;
 @end
 @implementation RDClientCanvas
 - (BOOL)isOpaque { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
+- (void)mouseDown:(NSEvent *)event {
+    NSRect image = self.imageRect;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (NSIsEmptyRect(image) || !NSPointInRect(p,image)) return;
+    if (!_clicks) _clicks = [NSMutableArray array];
+    if (_clicks.count >= 16) return;
+    CGFloat height = NSHeight(self.bounds);
+    [_clicks addObject:@[@(p.x), @(height-p.y), @(NSMinX(image)), @(height-NSMaxY(image)), @(NSWidth(image)), @(NSHeight(image))]];
+}
 - (void)replaceImage:(CGImageRef)next {
     if (_frameImage) CGImageRelease(_frameImage);
     _frameImage=next;
@@ -218,4 +229,13 @@ void rd_client_mac_set_local_bounds(void *raw,RDClientBounds b){
 uint64_t rd_client_mac_number(void *raw) {
     RDClientSurface *surface = (__bridge RDClientSurface *)raw;
     return (uint64_t)surface.window.windowNumber;
+}
+
+bool rd_client_mac_take_click(void *raw,double *values) {
+    RDClientCanvas *canvas=((__bridge RDClientSurface *)raw).canvas;
+    NSArray<NSNumber *> *click=canvas.clicks.firstObject;
+    if (!click) return false;
+    for (NSUInteger i=0;i<6;i++) values[i]=click[i].doubleValue;
+    [canvas.clicks removeObjectAtIndex:0];
+    return true;
 }

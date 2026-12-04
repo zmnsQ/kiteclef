@@ -46,6 +46,12 @@ pub struct ChangeEvent {
     pub params: Changes,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BackgroundAction {
+    Press,
+    SetText { text: String },
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum Command {
@@ -79,6 +85,14 @@ pub enum Command {
     Minimize(Binding),
     #[serde(rename = "seamless.window.close")]
     Close(Binding),
+    #[serde(rename = "seamless.window.background")]
+    Background {
+        frame: FrameHeader,
+        viewport: Viewport,
+        x: f64,
+        y: f64,
+        action: BackgroundAction,
+    },
     #[serde(rename = "seamless.window.map_input")]
     MapInput {
         frame: FrameHeader,

@@ -231,7 +231,7 @@ final class NativeMediaPlugin {
       case "stats":
         var stats = endpoint.texture.stats().merging(endpoint.sound.stats()) { old, _ in old }
         stats["window_visible"] = NSApp.windows.contains {
-          $0 is MainFlutterWindow && $0.occlusionState.contains(.visible)
+          ($0 is MainFlutterWindow || $0 is RemoteCanvasWindow) && $0.occlusionState.contains(.visible)
         }
         stats["app_active"] = NSApp.isActive
         reply(stats)

@@ -275,6 +275,8 @@ class MobileClient {
           data.length == 1 &&
           data.containsKey('account_id')) {
         validateShape('Uuid', data['account_id']);
+      } else if (operation == 'instance' && shape == 'Instance') {
+        validateInstanceResponse(data);
       } else if (shape.isNotEmpty) {
         validateShape(shape, data);
       }

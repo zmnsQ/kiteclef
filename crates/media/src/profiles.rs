@@ -1,6 +1,6 @@
 //! Wire-compatible desktop profiles shared with the standalone Windows capture helper.
 
-pub const MAX_BITRATE: u32 = 120_000_000;
+pub const MAX_BITRATE: u32 = 150_000_000;
 pub const MODES: [(u32, u32); 7] = [
     (320, 180),
     (1920, 1080),

@@ -13,6 +13,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::task::JoinSet;
 
 pub(super) struct Options {
+    pub capability: Option<Capability>,
     pub sid: Uuid,
     pub peer: Uuid,
     pub public: String,
@@ -35,6 +36,17 @@ pub(super) struct Peer {
     backlog: VecDeque<Value>,
     guard: GenerationGuard,
     relay_request: Option<crate::relay::Request>,
+}
+fn check_data_only_sdp(sdp: &str) -> Result<()> {
+    let mut media = sdp.lines().filter(|line| line.starts_with("m="));
+    ensure!(
+        media
+            .next()
+            .is_some_and(|m| m.starts_with("m=application "))
+            && media.next().is_none(),
+        "FORBIDDEN: dedicated tool requires SCTP-only SDP"
+    );
+    Ok(())
 }
 pub(super) fn invite_ttl(instance: &Value) -> i64 {
     // Older installations only accept a minute. Leave room for small clock
@@ -61,33 +73,6 @@ pub(super) fn until(p: &Value, max: i64) -> Result<i64> {
         return Err(anyhow!("authorization expired").context(Failure::Expired));
     }
     Ok(sec)
-}
-
-#[cfg(test)]
-mod invitation_expiry_tests {
-    use super::{expiry, invite_ttl, until};
-    use serde_json::json;
-
-    #[test]
-    fn invitation_uses_advertised_window_with_clock_margin() {
-        for legacy in [
-            json!(null),
-            json!({}),
-            json!({"max_invite_ttl_seconds": -1}),
-        ] {
-            assert_eq!(invite_ttl(&legacy), 50);
-        }
-        assert_eq!(invite_ttl(&json!({"max_invite_ttl_seconds": 300})), 290);
-    }
-
-    #[test]
-    fn permission_review_invitation_allows_five_minutes_but_rejects_longer() {
-        let accepted = json!({"expires_at": expiry(240).unwrap()});
-        assert!(until(&accepted, 5 * 60).is_ok());
-
-        let too_long = json!({"expires_at": expiry(5 * 60 + 1).unwrap()});
-        assert!(until(&too_long, 5 * 60).is_err());
-    }
 }
 
 pub(super) async fn probe(p: &Value, host: bool, source: &str, guest: bool) -> Result<Value> {
@@ -251,15 +236,21 @@ impl Peer {
         invite: Option<Value>,
         commands: mpsc::Receiver<Request>,
     ) -> Result<()> {
-        let _lifetime = EngineLifetime(self.opts.sid);
-        self.engine(
-            "probe",
-            json!({"modes":["builtin.rtc","bridge.gamestream"]}),
-        );
-        self.engine(
+        let _lifetime = self
+            .opts
+            .capability
+            .is_none()
+            .then(|| EngineLifetime(self.opts.sid));
+        if self.opts.capability.is_none() {
+            self.engine(
+                "probe",
+                json!({"modes":["builtin.rtc","bridge.gamestream"]}),
+            );
+            self.engine(
             "capabilities",
             json!({"engines":probe(&Value::Null,self.opts.host,&self.opts.source,self.opts.login.guest).await?["engines"]}),
         );
+        }
         let started = Instant::now();
         let mut connected = None;
         let mut phase = Failure::Transport;
@@ -317,7 +308,12 @@ impl Peer {
         } else {
             rd_media::native_hevc()
         };
-        let supported = desktop::legacy_formats_for(hevc);
+        let tool = self.opts.capability;
+        let supported = if tool.is_some() {
+            vec![]
+        } else {
+            desktop::legacy_formats_for(hevc)
+        };
         let inv = if let Some(f) = invite {
             self.guard.accept(&f)?;
             until(&f["payload"], 5 * 60)?;
@@ -331,6 +327,10 @@ impl Peer {
             "CAPABILITY_UNAVAILABLE: unsupported engine"
         );
         let signed_formats = b["formats"].as_array().context("missing formats")?;
+        ensure!(
+            signed_formats.is_empty() == tool.is_some(),
+            "signed session format mismatch"
+        );
         let baseline: Vec<_> = supported
             .into_iter()
             .filter(|f| signed_formats.contains(f))
@@ -359,10 +359,10 @@ impl Peer {
         );
         let grants: Vec<String> = serde_json::from_value(b["granted"].clone())?;
         ensure!(
-            grants.iter().any(|s| s == "view") && grants.iter().all(|s| scopes.contains(s)),
+            Capability::from_scopes(&grants)? == tool && grants.iter().all(|s| scopes.contains(s)),
             "invalid grants"
         );
-        if baseline.is_empty() {
+        if tool.is_none() && baseline.is_empty() {
             return Err(
                 anyhow!("no shared video format in signed invitation").context(Failure::Format)
             );
@@ -392,8 +392,8 @@ impl Peer {
             None
         };
         *phase = Failure::Capture;
-        let mut preferred_name = String::from("hd");
-        let mut capture = if self.opts.host && self.opts.source == "screen" {
+        let mut preferred_name = None;
+        let mut capture = if tool.is_none() && self.opts.host && self.opts.source == "screen" {
             let config = if self.opts.login.guest {
                 None
             } else {
@@ -408,10 +408,9 @@ impl Peer {
             let preferred = config
                 .as_ref()
                 .and_then(|c| c.preferences.extra.get("desktop_settings"))
-                .and_then(|p| p["quality"].as_str())
-                .unwrap_or("hd");
-            preferred_name = preferred.to_owned();
-            Some(initial_capture(&baseline, preferred).await?)
+                .and_then(|p| p["quality"].as_str());
+            preferred_name = preferred.map(str::to_owned);
+            Some(initial_capture(&baseline, preferred.unwrap_or("hd")).await?)
         } else {
             None
         };
@@ -449,29 +448,79 @@ impl Peer {
             RtcEngine::with_video_levels(cfg, credentials, &codecs, self.opts.login.guest, levels)
                 .await?,
         );
+        if let Some(tool) = tool {
+            pc.restrict_to_tool(crate::features::channels(tool.extension()));
+        }
         let mut video = None;
         let mut audio = None;
         let (remote, answer_hash, local_sdp) = if let Some(offer) = offer {
-            video = Some(Track::attach_codec(&pc, Kind::Video, host_hevc).await?);
+            if tool.is_none() {
+                video = Some(Track::attach_codec(&pc, Kind::Video, host_hevc).await?);
+            }
             if has_audio {
                 audio = Some(Track::attach(&pc, Kind::Audio).await?)
             }
             let s = check_sdp(&offer)?;
+            if tool.is_some() {
+                check_data_only_sdp(s)?;
+            }
             let local = pc.trickle_sdp(Some(s)).await?.replacen(
                 "\r\nm=",
                 &format!("\r\na=x-rd-source:{}\r\nm=", self.opts.source),
                 1,
             );
             let local = if matches!(levels, VideoLevels::High) {
-                crate::profiles::announce(&local)
+                let catalog = crate::profiles::announce(&local);
+                if cfg!(target_os = "macos")
+                    && self.opts.source == "screen"
+                    && crate::profiles::offered_native(s)
+                {
+                    let codec = if host_hevc { "hevc" } else { "h264" };
+                    // Old helpers treat unrecognised commands as capture requests.
+                    let capable = desktop::query(&["--displays"]).await.ok().is_some_and(|d| {
+                        d["displays"]
+                            .as_array()
+                            .is_some_and(|ds| ds.iter().any(|d| d["capture_sizes"].is_array()))
+                    });
+                    let probed = if capable {
+                        let viewer_modes = crate::profiles::requested_viewer_modes(s)?;
+                        desktop::query(&[
+                            "--native-formats",
+                            "--codec",
+                            codec,
+                            "--viewer-modes",
+                            viewer_modes,
+                        ])
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Value::Null
+                    };
+                    crate::profiles::answer_native(&catalog, codec, &probed)
+                } else {
+                    catalog
+                }
             } else {
                 local
             };
             let answer=self.send("rtc.answer",json!({"offer_hash":frame_hash(&offer)?,"sdp":local,"fingerprint_sha256":sdp_fingerprint_sha256(&local)?})).await?;
             (offer, frame_hash(&answer)?, local)
         } else {
-            pc.receive_media(has_audio).await?;
-            let local = crate::profiles::announce(&pc.trickle_sdp(None).await?);
+            if tool.is_none() {
+                pc.receive_media(has_audio).await?;
+            }
+            let local = pc.trickle_sdp(None).await?;
+            let local = if tool.is_none() {
+                crate::profiles::offer_native(&crate::profiles::announce(&local))
+            } else {
+                local
+            };
+            let local = if tool.is_none() && cfg!(any(windows, target_os = "macos")) {
+                let displays = desktop::query(&["--displays"]).await.unwrap_or_default();
+                crate::profiles::viewer_modes(&local, &displays)
+            } else {
+                local
+            };
             #[cfg(feature = "interop-tests")]
             let local = if fault("fingerprint") {
                 local
@@ -507,6 +556,9 @@ impl Peer {
                 self.expect("unreachable").await?;
             }
             let answer_sdp = check_sdp(&answer)?;
+            if tool.is_some() {
+                check_data_only_sdp(answer_sdp)?;
+            }
             self.opts.remote_source = answer_sdp
                 .lines()
                 .find_map(|s| s.strip_prefix("a=x-rd-source:"))
@@ -531,7 +583,18 @@ impl Peer {
             && [false, true].into_iter().any(|hevc| {
                 sdp_supports_high_video(rem, hevc) && sdp_supports_high_video(&local_sdp, hevc)
             });
-        let available = crate::profiles::catalog(&baseline, &desktop::formats_for(hevc), extended);
+        let mut available =
+            crate::profiles::catalog(&baseline, &desktop::formats_for(hevc), extended);
+        let verified_mirror_formats = if extended {
+            let (offer, answer) = if self.opts.host {
+                (rem, local_sdp.as_str())
+            } else {
+                (local_sdp.as_str(), rem)
+            };
+            crate::profiles::append_native(offer, answer, &mut available)?
+        } else {
+            Vec::new()
+        };
         let (mid, uf) = ice_fields(rem)?;
         loop {
             let f = if let Some(f) = self.backlog.pop_front() {
@@ -566,7 +629,12 @@ impl Peer {
             "dtls.verified",
             json!({"sid":self.opts.sid,"signed":proof.signed_fingerprint,"sdp":proof.sdp_fingerprint,"der":proof.certificate_fingerprint}),
         );
-        for label in [CTRL, MOTION, FILE] {
+        let labels: &[&str] = if tool.is_some() {
+            &[CTRL]
+        } else {
+            &[CTRL, MOTION, FILE]
+        };
+        for label in labels {
             pc.wait_channel_open(label).await?;
         }
         let mut office = Office::new(
@@ -575,10 +643,13 @@ impl Peer {
             self.opts.root.clone(),
             grants,
         );
-        let live_permissions = true;
+        let live_permissions = tool.is_none();
         #[cfg(feature = "interop-tests")]
         let live_permissions = live_permissions && !fault("legacy-permissions");
         let mut extensions = rd_session::extensions::advertised(&office.scopes);
+        if let Some(tool) = tool {
+            extensions.retain(|name| *name == tool.extension());
+        }
         if self.opts.login.guest {
             extensions.retain(|label| *label == "media.telemetry");
         }
@@ -587,9 +658,10 @@ impl Peer {
         }
         let local_ready = json!({
             "answer_hash": answer_hash,
-            "profile_requests": self.opts.host && self.opts.source == "screen",
+            "profile_requests": tool.is_none() && self.opts.host && self.opts.source == "screen",
             "live_permissions": live_permissions,
             "input_degradation": live_permissions,
+            "gamepad_hotplug": self.opts.persistent_peer && tool.is_none() && office.allowed("input"),
             "extensions": extensions,
         });
         office
@@ -608,20 +680,79 @@ impl Peer {
             .login
             .pairings
             .remember_verified(self.opts.peer, &self.opts.public)?;
+        if let Some(tool) = tool {
+            ensure!(
+                office.extensions == [tool.extension()],
+                "CAPABILITY_UNAVAILABLE: peer did not confirm tool extension"
+            );
+            let device = self.opts.login.control.get_device(self.opts.peer).await?;
+            ensure!(
+                !device.revoked
+                    && device.public_key == self.opts.public
+                    && device.key_version == self.opts.version
+                    && device.account_id == self.opts.login.account,
+                "peer revoked or rotated"
+            );
+            pc.confirm_ready_channels(self.opts.host, &office.extensions)
+                .await?;
+            let path = pc.path().await?;
+            ensure!(
+                !self.opts.relay || path["badge"] == "RELAY",
+                "relay-only policy failed"
+            );
+            event(
+                "session.ready",
+                json!({"sid":self.opts.sid,"generation":1,"role":if self.opts.host {"host"} else {"viewer"},"capability":tool,"peer_id":self.opts.peer,"scopes":office.scopes,"extensions":office.extensions,"path":path}),
+            );
+            return Ok((pc, office, None, None, deadline));
+        }
+        office.feature_grants.pad_reports =
+            local_ready["gamepad_hotplug"] == true && ready["payload"]["gamepad_hotplug"] == true;
         office.remote_profiles = ready["payload"]["profile_requests"] == true;
         office.live_permissions = live_permissions && ready["payload"]["live_permissions"] == true;
 
         office.formats = available;
         office.display.extended = extended;
-        office.display.windows_host = self.opts.host
-            && cfg!(windows)
-            && self.opts.source == "screen"
-            && !self.opts.login.guest;
+        office.display.verified_mirror_formats = verified_mirror_formats;
+        if self.opts.host && self.opts.source == "screen" {
+            let modern = !office.display.verified_mirror_formats.is_empty();
+            office.display.max_bitrate = Some(if modern {
+                desktop::MAX_BITRATE
+            } else {
+                120_000_000
+            });
+            if !self.opts.login.guest {
+                office.display.platform = if cfg!(windows) {
+                    Some("windows")
+                } else if cfg!(target_os = "macos") && modern {
+                    match desktop::helper() {
+                        Ok(path)
+                            if crate::virtual_display::mac_list(&path, None)
+                                .await
+                                .is_ok_and(|p| p["configurable"] == true) =>
+                        {
+                            Some("macos")
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+            }
+        }
         if extended {
             if let Some(current) = capture.as_mut() {
-                if let Ok(profile) =
-                    crate::profiles::preset(&preferred_name, &current.profile.codec)
-                {
+                let codec = &current.profile.codec;
+                let preferred = if let Some(name) = &preferred_name {
+                    crate::profiles::preset(name, codec).ok()
+                } else if crate::profiles::has_native_answer(&local_sdp) {
+                    Self::current_display(current)
+                        .await
+                        .and_then(|d| crate::profiles::automatic(&office.formats, &d, codec, 60))
+                } else {
+                    None
+                };
+                if let Some(profile) = preferred {
                     if profile != current.profile && office.formats.contains(&profile.format()) {
                         let mut requested = desktop::CaptureSettings {
                             display: current.display.clone(),
@@ -737,10 +868,19 @@ impl Peer {
                 json!({"sid":self.opts.sid,"generation":1,"settings":{"display_id":office.capture.display,"profile":office.capture.profile}}),
             );
         }
-        event(
-            "session.ready",
-            json!({"sid":self.opts.sid,"role":if self.opts.host{"host"}else{"viewer"},"scopes":office.effective_scopes(),"permissions":office.permission_snapshot(),"extensions":office.extensions,"path":path,"remote_profiles":office.remote_profiles,"extended_profiles":office.display.extended,"profile_formats":office.display.profiles,"remote_virtual_display":office.display.windows_host,"virtual_display_authorized":office.display.authorized,"input_target":office.injection.as_ref().and_then(|i|i.input_target.as_ref()),"source":if self.opts.host{&self.opts.source}else{&self.opts.remote_source},"capture":if self.opts.host&&self.opts.source=="screen"{json!({"display_id":office.capture.display,"profile":office.capture.profile})}else{Value::Null}}),
-        );
+        let mut ready = office.display_snapshot();
+        let fields = json!({"role":if self.opts.host{"host"}else{"viewer"},"scopes":office.effective_scopes(),
+            "permissions":office.permission_snapshot(),"extensions":office.extensions,"path":path,
+            "input_target":office.injection.as_ref().and_then(|i|i.input_target.as_ref()),
+            "source":if self.opts.host{&self.opts.source}else{&self.opts.remote_source},
+            "capture":if self.opts.host&&self.opts.source=="screen"{json!({"display_id":office.capture.display,"profile":office.capture.profile})}else{Value::Null}});
+        if let Value::Object(fields) = fields {
+            ready
+                .as_object_mut()
+                .expect("display snapshot object")
+                .extend(fields);
+        }
+        event("session.ready", ready);
         Ok((pc, office, video, audio, deadline))
     }
     async fn candidates(&self, pc: &RtcEngine, sdp: &str) -> Result<Value> {
@@ -751,18 +891,27 @@ impl Peer {
         }
         self.send("ice.end", json!({"mid":mid,"ufrag":uf})).await
     }
+    async fn current_display(capture: &desktop::CaptureSettings) -> Option<Value> {
+        desktop::query(&["--displays"]).await.ok().and_then(|d| {
+            d["displays"]
+                .as_array()?
+                .iter()
+                .find(|d| d["display_id"].as_str() == capture.display.as_deref())
+                .cloned()
+        })
+    }
     async fn refresh_profiles(office: &mut Office, screen: bool) {
         let display = if screen {
-            desktop::query(&["--displays"]).await.ok().and_then(|d| {
-                d["displays"]
-                    .as_array()?
-                    .iter()
-                    .find(|d| d["display_id"].as_str() == office.capture.display.as_deref())
-                    .cloned()
-            })
+            Self::current_display(&office.capture).await
         } else {
             None
         };
+        office.display.native_display_size = display.as_ref().and_then(|d| {
+            Some(
+                json!({"width":d["width"].as_u64()?,"height":d["height"].as_u64()?,
+                        "scale":d["scale"].as_f64().filter(|v| *v>0.0),"capture_sizes":d["capture_sizes"]}),
+            )
+        });
         office.display.profiles = if screen && display.is_none() {
             Vec::new()
         } else if screen {
@@ -794,6 +943,35 @@ impl Peer {
         }
         if method == "display.select" {
             ensure!(p.get("display_id").is_some(), "missing display_id");
+            if next.display != office.capture.display {
+                let screen = Self::current_display(&next)
+                    .await
+                    .context("CAPABILITY_UNAVAILABLE: display disconnected")?;
+                let was_native = office
+                    .display
+                    .native_display_size
+                    .as_ref()
+                    .is_some_and(|d| {
+                        d["width"] == next.profile.width && d["height"] == next.profile.height
+                    });
+                let fitting = crate::profiles::profiles(&office.formats, Some(&screen));
+                let fits = fitting.iter().any(|p| {
+                    p["width"] == next.profile.width
+                        && p["height"] == next.profile.height
+                        && p["fps"] == next.profile.fps
+                });
+                if was_native || !fits {
+                    next.profile = crate::profiles::automatic(
+                        &office.formats,
+                        &screen,
+                        &next.profile.codec,
+                        next.profile.fps,
+                    )
+                    .context(
+                        "CAPABILITY_UNAVAILABLE: no negotiated raster fits the selected display",
+                    )?;
+                }
+            }
         } else {
             let mut fields = p.clone();
             if let Some(o) = fields.as_object_mut() {
@@ -801,12 +979,30 @@ impl Peer {
             }
             next.profile = crate::profiles::request(&fields, &next.profile.codec)?;
         }
-        next.fit().await?;
+        if method == "display.select" && office.display.manual_bitrate {
+            next.profile.bitrate = office.capture.profile.bitrate;
+        }
         let fmt = next.profile.format();
         ensure!(
             office.formats.contains(&fmt),
             "CAPABILITY_UNAVAILABLE: format outside signed invitation"
         );
+        ensure!(
+            next.profile.bitrate <= office.display.max_bitrate.unwrap_or(120_000_000),
+            "CAPABILITY_UNAVAILABLE: bitrate exceeds session capability"
+        );
+        if matches!(method, "media.profile.set" | "mirror.select")
+            && !office.display.verified_mirror_formats.is_empty()
+        {
+            let d = Self::current_display(&next)
+                .await
+                .context("selected display unavailable")?;
+            ensure!(
+                desktop::display_has_size(&d, next.profile.width, next.profile.height),
+                "CAPABILITY_UNAVAILABLE: create an authorized mirror for this resolution first"
+            );
+        }
+        next.fit().await?;
         let previous = office.capture.profile.format();
         if fmt != previous {
             office.confirm_format(pc, fmt).await?;
@@ -828,6 +1024,9 @@ impl Peer {
         let changed_display = office.capture.display != next.display;
         office.capture = next;
         office.display.restore = None;
+        if method == "media.profile.set" {
+            office.display.manual_bitrate = p.get("bitrate").is_some();
+        }
         if method != "adaptive.bitrate" {
             office.bitrate.reset(office.capture.profile.bitrate);
         }
@@ -835,7 +1034,8 @@ impl Peer {
             Self::refresh_profiles(office, true).await;
             office.publish_display(pc).await?;
         }
-        let result = json!({"display_id":office.capture.display,"profile":office.capture.profile});
+        let result = json!({"display_id":office.capture.display,"profile":office.capture.profile,
+            "bitrate_mode":if office.display.manual_bitrate{"manual"}else{"auto"}});
         event(
             "capture.changed",
             json!({"sid":self.opts.sid,"generation":1,"settings":result}),
@@ -857,10 +1057,11 @@ impl Peer {
         lease.release().await?;
         let mut result = json!({"display_id":id,"state":"removed","selected":false});
         if let Some(previous) = previous {
+            office.display.manual_bitrate = office.display.previous_manual;
             let mut settings = json!(previous.profile);
             settings["display_id"] = json!(previous.display);
             if let Err(err) = self
-                .configure_capture(office, pc, switch, "media.profile.set", &settings)
+                .configure_capture(office, pc, switch, "display.restore", &settings)
                 .await
             {
                 result["selection_error"] = json!(err.to_string());
@@ -881,12 +1082,16 @@ impl Peer {
         remote: bool,
     ) -> Result<Value> {
         use crate::virtual_display::{self, Mode};
-        if self.opts.host && !remote && method == "virtual_display.list" && !cfg!(windows) {
+        if self.opts.host
+            && !remote
+            && method == "virtual_display.list"
+            && office.display.platform.is_none()
+        {
             return crate::platform_inventory(method).await;
         }
         ensure!(
-            self.opts.host && office.display.windows_host,
-            "CAPABILITY_UNAVAILABLE: authenticated Windows screen Host required"
+            self.opts.host && office.display.platform.is_some(),
+            "CAPABILITY_UNAVAILABLE: authenticated screen Host with a working display provider required"
         );
         if method == "virtual_display.allow" {
             ensure!(!remote, "FORBIDDEN: local Host only");
@@ -911,7 +1116,16 @@ impl Peer {
             return Ok(office.display_snapshot());
         }
         if method == "virtual_display.list" {
-            let mut list = desktop::query(&["--virtual-list"]).await?;
+            let mut list = if office.display.platform == Some("macos") {
+                let requested = if p.get("width").is_some() {
+                    Some(Mode::read(p)?)
+                } else {
+                    None
+                };
+                virtual_display::mac_list(&desktop::helper()?, requested).await?
+            } else {
+                desktop::query(&["--virtual-list"]).await?
+            };
             list["leased_display_id"] = json!(office.display.lease.as_ref().map(|l| &l.id));
             return Ok(list);
         }
@@ -935,6 +1149,10 @@ impl Peer {
         if method == "virtual_display.remove" {
             if let Some(lease) = office.display.lease.as_ref() {
                 ensure!(
+                    !remote || lease.viewer_created,
+                    "FORBIDDEN: local Host owns this display"
+                );
+                ensure!(
                     p.get("display_id")
                         .map_or(!remote, |id| id.as_str() == Some(&lease.id)),
                     "FORBIDDEN: expected this session's leased display ID"
@@ -945,25 +1163,77 @@ impl Peer {
                 !remote && p.get("display_id").is_none(),
                 "FORBIDDEN: no matching temporary display in this session"
             );
+            ensure!(
+                office.display.platform == Some("windows"),
+                "CAPABILITY_UNAVAILABLE: no leased Mac mirror"
+            );
             return virtual_display::persistent(false, mode).await;
         }
         ensure!(
             method == "virtual_display.create",
             "unsupported VDD operation"
         );
-        ensure!(
-            office.display.lease.is_none(),
-            "CONFLICT: session already holds a temporary display"
-        );
         let temporary = boolean("auto_remove_on_disconnect", true)?;
         let select = boolean("select", false)?;
+        let mac = office.display.platform == Some("macos");
+        if mac {
+            ensure!(boolean("mirror",false)? && temporary && select,
+                "CAPABILITY_UNAVAILABLE: Mac mirrors require an explicitly selected temporary display");
+            ensure!(
+                office.allowed("input") && (!remote || office.display.authorized),
+                "FORBIDDEN: local mirror approval and input required"
+            );
+        } else {
+            ensure!(
+                !boolean("mirror", false)?,
+                "CAPABILITY_UNAVAILABLE: this host does not offer Mac mirrors"
+            );
+        }
         ensure!(
             temporary || !remote,
             "FORBIDDEN: persistent create requires local Host"
         );
-        let profile = select
-            .then(|| crate::profiles::for_monitor(&office.formats, mode))
-            .transpose()?;
+        let profile = if mac {
+            let mut fields = json!({"width":mode.width,"height":mode.height,"fps":mode.fps});
+            if let Some(rate) = p.get("bitrate") {
+                fields["bitrate"] = rate.clone();
+            }
+            let exact = crate::profiles::request(&fields, &office.capture.profile.codec)?;
+            ensure!(
+                office
+                    .display
+                    .verified_mirror_formats
+                    .contains(&exact.format())
+                    && exact.bitrate <= office.display.max_bitrate.unwrap_or(120_000_000),
+                "CAPABILITY_UNAVAILABLE: requested mirror encoding was not negotiated"
+            );
+            let supported = virtual_display::mac_list(&desktop::helper()?, Some(mode)).await?;
+            ensure!(
+                supported["configurable"] == true
+                    && supported["supported_modes"]
+                        .as_array()
+                        .is_some_and(|modes| modes.iter().any(|m| m["width"] == mode.width
+                            && m["height"] == mode.height
+                            && m["fps"] == mode.fps)),
+                "CAPABILITY_UNAVAILABLE: system mirror does not support this mode"
+            );
+            Some(json!(exact))
+        } else {
+            select
+                .then(|| crate::profiles::for_monitor(&office.formats, mode))
+                .transpose()?
+        };
+        if let Some(lease) = office.display.lease.as_ref() {
+            ensure!(
+                mac && (!remote || lease.viewer_created),
+                "CONFLICT: session already holds a temporary display"
+            );
+            let restored = self.release_display(office, pc, switch).await?;
+            ensure!(
+                restored["selection_error"].is_null(),
+                "CAPABILITY_UNAVAILABLE: physical display recovery pending"
+            );
+        }
         if !temporary {
             // Persistence is an explicit local action independent of the media switch.
             let mut result = virtual_display::persistent(true, mode).await?;
@@ -985,14 +1255,34 @@ impl Peer {
             return Ok(result);
         }
         let previous = office.capture.clone();
-        let (mut lease, mut result) =
-            virtual_display::Lease::create(&desktop::helper()?, mode).await?;
+        let (mut lease, mut result) = if mac {
+            virtual_display::Lease::create_mirror(
+                &desktop::helper()?,
+                mode,
+                previous.display.as_deref().unwrap_or(""),
+            )
+            .await?
+        } else {
+            virtual_display::Lease::create(&desktop::helper()?, mode).await?
+        };
         lease.previous = Some(previous);
         lease.viewer_created = remote;
+        office.display.previous_manual = office.display.manual_bitrate;
         if let Some(mut settings) = profile {
             settings["display_id"] = json!(lease.id);
+            if mac && p.get("bitrate").is_none() {
+                settings
+                    .as_object_mut()
+                    .expect("profile object")
+                    .remove("bitrate");
+            }
+            let select_method = if mac {
+                "media.profile.set"
+            } else {
+                "mirror.select"
+            };
             match self
-                .configure_capture(office, pc, switch, "media.profile.set", &settings)
+                .configure_capture(office, pc, switch, select_method, &settings)
                 .await
             {
                 Ok(confirmed) => result["profile"] = confirmed["profile"].clone(),
@@ -1019,6 +1309,26 @@ impl Peer {
         mut commands: mpsc::Receiver<Request>,
         started: Instant,
     ) -> Result<()> {
+        if self.opts.capability.is_some() {
+            let features = crate::features::Features::launch(
+                pc.clone(),
+                &self.opts,
+                &office.extensions,
+                &office.feature_grants,
+            );
+            // Data-only sessions have no desktop command/control dispatcher or capture tasks.
+            loop {
+                tokio::select! {
+                    f = self.read() => bail!("unexpected tool session signal {}", f?["type"]),
+                    request = commands.recv() => {
+                        let Some(request) = request else { return Ok(()) };
+                        if request.method == "stats" {
+                            let _ = request.reply.send(Ok(json!({"sid":self.opts.sid,"generation":1,"path":pc.path().await?})));
+                        } else {features.dispatch(request);}
+                    }
+                }
+            }
+        }
         let (tx, mut media) = mpsc::channel(32);
         let mut tasks = JoinSet::new();
         let (switch, changes) = mpsc::channel(1);
@@ -1211,12 +1521,12 @@ impl Peer {
                     if office.can_switch() && office.display.restore.as_ref().is_some_and(|(_,at)| at.elapsed()>=Duration::from_secs(5)) {
                         // Retry only the original selected monitor if it reconnects after topology rollback.
                         let (settings,_) = office.display.restore.take().expect("checked pending restore");
-                        if self.configure_capture(&mut office,&pc,&switch,"media.profile.set",&settings).await.is_err() {
+                        if self.configure_capture(&mut office,&pc,&switch,"display.restore",&settings).await.is_err() {
                             office.display.restore=Some((settings,Instant::now()));
                         }
                     }
                     if self.opts.host && self.opts.source == "screen" && office.can_switch() {
-                        if let Some(rate) = office.bitrate.sample(&stats["path"], &office.capture.profile, now) {
+                        if let Some(rate) = (!office.display.manual_bitrate).then(||office.bitrate.sample(&stats["path"], &office.capture.profile, now)).flatten() {
                             let mut adjusted = office.capture.profile.clone();
                             adjusted.bitrate = rate;
                             if let Err(e) = self.configure_capture(&mut office, &pc, &switch, "adaptive.bitrate", &json!(adjusted)).await {
@@ -1280,21 +1590,22 @@ impl Peer {
                         "CAPABILITY_UNAVAILABLE: unnegotiated profile"
                     );
                     last_profile_change = Some(Instant::now());
-                    self.configure_capture(
-                        &mut office,
-                        &pc,
-                        &switch,
-                        "media.profile.set",
-                        &serde_json::to_value(&profile)?,
-                    )
-                    .await?;
+                    self.configure_capture(&mut office, &pc, &switch, "media.profile.set", &body)
+                        .await?;
                     Ok::<_, anyhow::Error>(profile)
                 }
                 .await;
                 let mut reply = json!({"preset":body["preset"],"applied":result.is_ok()});
                 let method = if office.display.extended {
                     match result {
-                        Ok(profile) => reply["profile"] = json!(profile),
+                        Ok(profile) => {
+                            reply["profile"] = json!(profile);
+                            reply["bitrate_mode"] = json!(if office.display.manual_bitrate {
+                                "manual"
+                            } else {
+                                "auto"
+                            });
+                        }
                         Err(e) => reply["reason"] = json!(e.to_string()),
                     }
                     "display.profile.result"
@@ -1343,4 +1654,31 @@ fn ice_fields(s: &str) -> Result<(&str, &str)> {
 #[cfg(feature = "interop-tests")]
 fn fault(case: &str) -> bool {
     std::env::var("RD_INTEROP_FAULT").ok().as_deref() == Some(case)
+}
+
+#[cfg(test)]
+mod invitation_expiry_tests {
+    use super::{expiry, invite_ttl, until};
+    use serde_json::json;
+
+    #[test]
+    fn invitation_uses_advertised_window_with_clock_margin() {
+        for legacy in [
+            json!(null),
+            json!({}),
+            json!({"max_invite_ttl_seconds": -1}),
+        ] {
+            assert_eq!(invite_ttl(&legacy), 50);
+        }
+        assert_eq!(invite_ttl(&json!({"max_invite_ttl_seconds": 300})), 290);
+    }
+
+    #[test]
+    fn permission_review_invitation_allows_five_minutes_but_rejects_longer() {
+        let accepted = json!({"expires_at": expiry(240).unwrap()});
+        assert!(until(&accepted, 5 * 60).is_ok());
+
+        let too_long = json!({"expires_at": expiry(5 * 60 + 1).unwrap()});
+        assert!(until(&too_long, 5 * 60).is_err());
+    }
 }

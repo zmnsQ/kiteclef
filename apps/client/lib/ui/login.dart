@@ -20,8 +20,15 @@ bool _visiting(DeskController d) =>
 /// Successful sign-in returns to the same workspace and tab.
 Future<bool> showAccountLogin(BuildContext context, DeskController d) {
   if (d.signedIn) return Future.value(true);
+  if (d.recoveringAccount) {
+    if (d.accountRecovery == AccountRecovery.offline) {
+      unawaited(d.restoreOrStartGuest());
+    }
+    message(context, d.accountStatus);
+    return Future.value(false);
+  }
   if (_visiting(d)) {
-    message(context, '请先结束本次访问，再切换账号。');
+    message(context, '请先结束本次访问，再切换账号。', kind: NoticeKind.warning);
     return Future.value(false);
   }
   final pending = _accountDialogs[d];
@@ -44,7 +51,7 @@ Future<void> showConnectionSettings(
   VoidCallback? onServiceChanged,
 }) async {
   if (_visiting(d)) {
-    message(context, '请先结束本次访问，再更改连接设置。');
+    message(context, '请先结束本次访问，再更改连接设置。', kind: NoticeKind.warning);
     return;
   }
   final before = (
@@ -77,7 +84,12 @@ Future<void> showConnectionSettings(
       !d.signedIn &&
       d.config.bidirectional &&
       (after != before || d.guestError != null)) {
-    await d.startGuest(force: true);
+    if (after != before && d.recoveringAccount) {
+      await d.disconnectIdentity();
+      await d.restoreOrStartGuest();
+    } else {
+      await d.startGuest(force: true);
+    }
   }
 }
 
@@ -125,7 +137,7 @@ class _LoginState extends State<LoginPage> {
     if (busy || registration || form.currentState?.validate() != true) return;
     final d = widget.d;
     if (_visiting(d)) {
-      message(context, '请先结束本次访问，再切换账号。');
+      message(context, '请先结束本次访问，再切换账号。', kind: NoticeKind.warning);
       return;
     }
     final route = ModalRoute.of(context);
@@ -670,7 +682,7 @@ class _ServerState extends State<_ServerDialog> {
   );
   void save() {
     if (!widget.allowed()) {
-      message(context, '请先结束本次访问，再保存连接设置。');
+      message(context, '请先结束本次访问，再保存连接设置。', kind: NoticeKind.warning);
       return;
     }
     if (!form.currentState!.validate()) return;

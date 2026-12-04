@@ -84,7 +84,7 @@ pub fn run() -> Result<()> {
         let error = client.as_ref().err().map(ToString::to_string);
         println!(
             "{}",
-            json!({"driver":"ViGEmBus","available":client.is_ok(),"error":error})
+            json!({"driver":"ViGEmBus","available":client.is_ok(),"install_supported":true,"error":error})
         );
         return Ok(());
     }

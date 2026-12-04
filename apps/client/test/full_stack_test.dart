@@ -288,14 +288,17 @@ void main() {
           usbViewer = await UsbFixture.start('1-9', 9);
       addTearDown(usbHost.close);
       addTearDown(usbViewer.close);
-      Future<Peer> node(String name) async {
+      Future<Peer> node(String name, {bool unavailableInput = false}) async {
         final p = Peer(
           await NodeRpcClient.start(
             NodeConfig(
               bidirectional: true,
               executable: '$binaries/debug/rd-host$suffix',
               ca: '${temp.path}/ca.der',
+              inputBackend: unavailableInput ? 'os' : 'echo',
               environment: {
+                if (unavailableInput)
+                  'RD_SCREEN_HELPER': '${temp.path}/missing-input-helper',
                 'RD_IDENTITY_DIR': '${temp.path}/$name/identity',
                 'RD_AVINPUT_FIXTURE': '1',
                 'RD_TEST_USBIP_DAEMON': name == 'studio'
@@ -323,6 +326,32 @@ void main() {
       final hi = await login(host, 'Flutter Host');
       expect(hi['mode'], 'bidirectional');
       expect((await host.call('incoming.get'))['enabled'], true);
+
+      // The host may lack OS accessibility permission even when same-account
+      // access is enabled. Its input lease must fail closed while video starts.
+      final limitedHost = await node('limited-input', unavailableInput: true);
+      final limitedId = await login(limitedHost, 'Read-only workstation');
+      final limited = await host.call('connect', {
+        'peer_id': limitedId['device_id'],
+        'scopes': ['view', 'audio', 'input'],
+      });
+      bool limitedSession(Obj event) => event['sid'] == limited['sid'];
+      final automatic = await limitedHost.event(
+        'session.invited',
+        limitedSession,
+      );
+      expect(automatic['approval_policy'], 'auto');
+      for (final end in [host, limitedHost]) {
+        await end.event('session.ready', limitedSession);
+        final lost = await end.event('session.input_degraded', limitedSession);
+        expect(lost['reason'], 'host_input_permission');
+      }
+      await host.event('media.preview', limitedSession);
+      await host.call('disconnect', {'sid': limited['sid'], 'generation': 1});
+      for (final end in [host, limitedHost]) {
+        await end.event('session.closed', limitedSession);
+      }
+      await limitedHost.close();
 
       // A guest has no account credentials. The signed-in caller still needs
       // both the assistance grant and a local click on the incoming prompt.
@@ -890,7 +919,14 @@ void main() {
       final ids = (directory['devices'] as List).map(
         (item) => item['device_id'],
       );
-      expect(ids, unorderedEquals([vi['device_id'], hi['device_id']]));
+      expect(
+        ids,
+        unorderedEquals([
+          vi['device_id'],
+          hi['device_id'],
+          limitedId['device_id'],
+        ]),
+      );
       expect((await host.call('incoming.get'))['enabled'], false);
       await tester.pumpWidget(const SizedBox.shrink());
       await d.logout();

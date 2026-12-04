@@ -166,6 +166,7 @@ class _HostDisplaysState extends State<HostDisplays> {
           result['state'] == 'reload_requested'
               ? '配置已提交，可刷新查看驱动枚举结果'
               : '虚拟显示配置已更新',
+          kind: NoticeKind.success,
         );
         await _load();
       }
@@ -186,7 +187,14 @@ class _HostDisplaysState extends State<HostDisplays> {
       );
   Iterable<Obj> get formats sync* {
     final native = probe?['formats'];
-    if (native is List) yield* native.whereType<Obj>();
+    if (native is List) {
+      final current =
+          d.capture['display_id'] ??
+          outputs.where((o) => o['primary'] == true).firstOrNull?['display_id'];
+      yield* native.whereType<Obj>().where(
+        (o) => o['display_id'] == null || o['display_id'] == current,
+      );
+    }
     final adapters = probe?['adapters'];
     if (adapters is List) {
       final screen = outputs
@@ -425,6 +433,8 @@ class _HostDisplaysState extends State<HostDisplays> {
     final configurable = v['configurable'] == true && d.signedIn;
     final displays = (v['displays'] as List? ?? []).whereType<Obj>().toList();
     final windows = v['provider'] == 'MIT Virtual Display Driver';
+    final macMirror =
+        d.remoteVirtualDisplay && d.virtualDisplayPlatform == 'macos';
     final advertised = displayModes(v['supported_modes']);
     final modes = v.containsKey('supported_modes')
         ? advertised
@@ -443,7 +453,11 @@ class _HostDisplaysState extends State<HostDisplays> {
     );
     return [
       Text(
-        windows ? 'Windows · MIT Virtual Display Driver' : '系统显示设备',
+        windows
+            ? 'Windows · MIT Virtual Display Driver'
+            : macMirror
+            ? 'macOS · 本场虚拟镜像'
+            : '系统显示设备',
         style: const TextStyle(fontWeight: FontWeight.w700),
       ),
       const SizedBox(height: 8),
@@ -455,7 +469,10 @@ class _HostDisplaysState extends State<HostDisplays> {
         const Text('上次的显示配置正在等待恢复，请先刷新状态。', style: TextStyle(color: amber)),
       if (windows && v['installed'] != true)
         const Text('在本机使用管理员账户安装官方已签名的 Virtual Display Driver，然后刷新检测。'),
-      if (windows && live && d.signedIn && d.remoteVirtualDisplay)
+      if ((windows || macMirror) &&
+          live &&
+          d.signedIn &&
+          d.remoteVirtualDisplay)
         SwitchListTile(
           key: const Key('allow-remote-vdd'),
           contentPadding: EdgeInsets.zero,
@@ -471,7 +488,12 @@ class _HostDisplaysState extends State<HostDisplays> {
                   await d.active('virtual_display.allow', {'enabled': enabled});
                 }),
         ),
-      if (!windows)
+      if (macMirror)
+        const Text(
+          '允许后，对方可以为本场连接创建虚拟镜像并切换桌面布局。断开后恢复。',
+          style: TextStyle(color: muted),
+        ),
+      if (!windows && !macMirror)
         const Text(
           'macOS 可选择系统已识别的虚拟显示器或外接显示适配器。外接设备类型以系统报告为准。',
           style: TextStyle(color: muted),
@@ -505,10 +527,12 @@ class _HostDisplaysState extends State<HostDisplays> {
           label: const Text('复制官方安装指南链接'),
           onPressed: () async {
             await Clipboard.setData(ClipboardData(text: v['guide'] as String));
-            if (mounted) message(context, '已复制安装指南链接');
+            if (mounted) {
+              message(context, '已复制安装指南链接', kind: NoticeKind.success);
+            }
           },
         ),
-      if (configurable) ...[
+      if (configurable && !macMirror) ...[
         if (v['supported_modes'] is List && d.remoteVirtualDisplay)
           SwitchListTile(
             contentPadding: EdgeInsets.zero,

@@ -2,15 +2,21 @@
 use super::*;
 use crate::office::Office;
 use crate::virtual_display::Lease;
+use rd_media::desktop;
 use rd_rtc::RtcEngine;
 use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct DisplayControl {
     pub extended: bool,
-    pub windows_host: bool,
+    pub platform: Option<&'static str>,
+    pub verified_mirror_formats: Vec<Value>,
+    pub max_bitrate: Option<u32>,
+    pub manual_bitrate: bool,
+    pub previous_manual: bool,
     pub authorized: bool,
     pub profiles: Vec<Value>,
+    pub native_display_size: Option<Value>,
     pub lease: Option<Lease>,
     pub restore: Option<(Value, Instant)>,
     pending: Option<(Uuid, Instant, oneshot::Sender<Result<Value>>)>,
@@ -18,7 +24,12 @@ pub(super) struct DisplayControl {
 }
 impl DisplayControl {
     pub fn snapshot(&self) -> Value {
-        json!({"extended_profiles":self.extended,"profile_formats":self.profiles,"remote_virtual_display":self.windows_host,"virtual_display_authorized":self.authorized})
+        json!({"extended_profiles":self.extended,"profile_formats":self.profiles,
+               "native_display_size":self.native_display_size,"remote_virtual_display":self.platform.is_some(),
+               "virtual_display_platform":self.platform,"virtual_display_authorized":self.authorized,
+               "mirror_profiles":if self.platform==Some("macos"){crate::profiles::profiles(&self.verified_mirror_formats,None)}else{Vec::new()},
+               "max_bitrate":self.max_bitrate.unwrap_or(120_000_000),"bitrate_modes":if self.max_bitrate.is_some(){json!(["auto","manual"])}else{json!([])},
+               "bitrate_mode":if self.manual_bitrate{"manual"}else{"auto"}})
     }
     pub fn expire(&mut self) {
         if self.pending.as_ref().is_some_and(|(_, at, reply)| {
@@ -68,9 +79,36 @@ impl Office {
             );
         }
         self.display.profiles = profiles.clone();
-        self.display.windows_host = p["remote_virtual_display"] == true;
+        self.display.native_display_size = p.get("native_display_size").and_then(|d| {
+            let w=d["width"].as_u64().filter(|v|(1..=16384).contains(v))?;
+            let h=d["height"].as_u64().filter(|v|(1..=16384).contains(v))?;
+            let sizes=d["capture_sizes"].as_array().into_iter().flatten().take(96).filter_map(|s| {
+                let sw=s["width"].as_u64().filter(|v| *v>0 && *v<=w)?;
+                let sh=s["height"].as_u64().filter(|v| *v>0 && *v<=h)?;
+                Some(json!({"width":sw,"height":sh}))
+            }).collect::<Vec<_>>();
+            Some(json!({"width":w,"height":h,"scale":d["scale"].as_f64().filter(|v|*v>0.0 && *v<=16.0),"capture_sizes":sizes}))
+        });
+        self.display.platform = match (
+            p["remote_virtual_display"] == true,
+            p["virtual_display_platform"].as_str(),
+        ) {
+            (true, Some("macos")) => Some("macos"),
+            (true, None | Some("windows")) => Some("windows"),
+            _ => None,
+        };
+        self.display.max_bitrate = p["max_bitrate"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| {
+                (100_000..=desktop::MAX_BITRATE).contains(n)
+                    && p["bitrate_modes"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|m| m == "manual"))
+            });
+        self.display.manual_bitrate = p["bitrate_mode"] == "manual";
         self.display.authorized =
-            self.display.windows_host && p["virtual_display_authorized"] == true;
+            self.display.platform.is_some() && p["virtual_display_authorized"] == true;
         Ok(())
     }
     pub(super) async fn submit_display(&mut self, pc: &RtcEngine, req: Request) {
@@ -80,8 +118,8 @@ impl Office {
                 !self.host
                     && req.params["target"] == "host"
                     && self.display.extended
-                    && self.display.windows_host,
-                "CAPABILITY_UNAVAILABLE: remote Windows display control unavailable"
+                    && self.display.platform.is_some(),
+                "CAPABILITY_UNAVAILABLE: remote display control unavailable"
             );
             ensure!(self.allowed("view"), "FORBIDDEN: missing view grant");
             if req.method != "virtual_display.list" {
@@ -130,7 +168,7 @@ impl Office {
                 let id = id(f, "id")?;
                 let m = val(p, "method")?;
                 let listed = m == "virtual_display.list";
-                if self.display.windows_host
+                if self.display.platform.is_some()
                     && self.allowed("view")
                     && (listed
                         || (self.display.authorized
@@ -172,6 +210,26 @@ mod tests {
     use super::*;
     use rd_rtc::CTRL;
 
+    #[test]
+    fn older_peer_does_not_claim_manual_bitrate_or_mac_mirroring() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut viewer = Office::new(
+            Uuid::new_v4(),
+            false,
+            dir.path().into(),
+            vec!["view".into()],
+        );
+        viewer.display.extended = true;
+        viewer
+            .accept_display(&json!({"profile_formats":[],"remote_virtual_display":true}))
+            .unwrap();
+        let caps = viewer.display.snapshot();
+        assert_eq!(caps["virtual_display_platform"], "windows");
+        assert_eq!(caps["bitrate_modes"], json!([]));
+        assert_eq!(caps["max_bitrate"], 120_000_000);
+        assert_eq!(caps["mirror_profiles"], json!([]));
+    }
+
     async fn deliver(receiver: &mut Office, peer: &RtcEngine) -> Result<()> {
         let raw = peer.recv_text(CTRL, Duration::from_secs(5)).await?;
         receiver.control(peer, &raw, CTRL).await
@@ -196,7 +254,7 @@ mod tests {
             peer.display.extended = true;
         }
         host.display.profiles = vec![json!(format)];
-        host.display.windows_host = true;
+        host.display.platform = Some("windows");
         viewer.remote_profiles = true;
         host.publish_display(&a).await?;
         deliver(&mut viewer, &b).await?;

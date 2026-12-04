@@ -26,7 +26,10 @@ size_t rd_pads_list(void **out, size_t capacity) {
         size_t count = 0;
         for (GCController *controller in GCController.controllers) {
             if (count == capacity) break;
-            if (!controller.extendedGamepad) continue;
+            if ([controller.vendorName hasPrefix:@"Kiteclef Virtual Gamepad"]) continue;
+            if (@available(macOS 10.15, *)) {
+                if ([controller.productCategory hasPrefix:@"Kiteclef Virtual Gamepad"]) continue;
+            }
             RDPhysicalPad *pad = [RDPhysicalPad new];
             pad.controller = controller;
             pad.engines = [NSMutableDictionary new];
@@ -37,8 +40,8 @@ size_t rd_pads_list(void **out, size_t capacity) {
     }
 }
 
-void rd_pad_describe(void *raw, char *identifier, size_t id_capacity,
-                     char *name, size_t name_capacity) {
+bool rd_pad_describe(void *raw, char *identifier, size_t id_capacity,
+                     char *name, size_t name_capacity, char *category, size_t category_capacity) {
     @autoreleasepool {
         static char identity_key;
         GCController *controller = ((__bridge RDPhysicalPad *)raw).controller;
@@ -49,7 +52,12 @@ void rd_pad_describe(void *raw, char *identifier, size_t id_capacity,
                 objc_setAssociatedObject(controller, &identity_key, identity, OBJC_ASSOCIATION_COPY_NONATOMIC);
             }
             strlcpy(identifier, identity.UTF8String, id_capacity);
-            strlcpy(name, (controller.vendorName ?: @"Game controller").UTF8String, name_capacity);
+            NSString *product = nil;
+            if (@available(macOS 10.15, *)) product = controller.productCategory;
+            NSString *display = controller.vendorName.length ? controller.vendorName : product;
+            strlcpy(name, (display ?: @"Game controller").UTF8String, name_capacity);
+            strlcpy(category, (product ?: @"").UTF8String, category_capacity);
+            return controller.extendedGamepad != nil;
         }
     }
 }
@@ -163,5 +171,62 @@ void rd_pad_release(void *raw) {
         }
         stop_players(pad);
         for (CHHapticEngine *engine in pad.engines.allValues) [engine stopWithCompletionHandler:nil];
+    }
+}
+
+// Some generic USB/Bluetooth joysticks publish a HID product name but no
+// GameController mapping. Inspect registry properties only, without opening
+// the input device or requesting input monitoring.
+#import <IOKit/IOKitLib.h>
+#import <IOKit/hid/IOHIDLib.h>
+#import <IOKit/hid/IOHIDKeys.h>
+#import <IOKit/hid/IOHIDUsageTables.h>
+typedef struct { uint64_t registryID; uint16_t vendor; char name[256]; } RDUnmappedPad;
+
+size_t rd_unmapped_pads(RDUnmappedPad *out, size_t capacity) {
+    @autoreleasepool {
+        size_t n = 0;
+        NSArray *usages = @[@(kHIDUsage_GD_GamePad), @(kHIDUsage_GD_Joystick)];
+        for (NSNumber *usage in usages) {
+            NSMutableDictionary *query = CFBridgingRelease(IOServiceMatching("IOHIDDevice"));
+            if (!query) continue;
+            query[@kIOPropertyMatchKey] = @{@kIOHIDPrimaryUsagePageKey:@(kHIDPage_GenericDesktop),
+                                              @kIOHIDPrimaryUsageKey:usage};
+            io_iterator_t it = 0;
+            if (IOServiceGetMatchingServices(kIOMainPortDefault, (__bridge_retained CFDictionaryRef)query,&it) != KERN_SUCCESS) continue;
+            io_service_t service;
+            while (n < capacity && (service=IOIteratorNext(it))) {
+                uint64_t registryID = 0;
+                IORegistryEntryGetRegistryEntryID(service,&registryID);
+                IOHIDDeviceRef device = IOHIDDeviceCreate(NULL,service);
+                IOObjectRelease(service);
+                if (!device) continue;
+                NSString *name = (__bridge NSString *)IOHIDDeviceGetProperty(device,CFSTR(kIOHIDProductKey));
+                NSNumber *vendor = (__bridge NSNumber *)IOHIDDeviceGetProperty(device,CFSTR(kIOHIDVendorIDKey));
+                BOOL skip = !registryID || [name hasPrefix:@"Kiteclef Virtual Gamepad"] ||
+                    [(__bridge NSNumber *)IOHIDDeviceGetProperty(device,CFSTR("GCSyntheticDevice")) boolValue];
+                if (!skip) {
+                    if (@available(macOS 11.0,*)) {
+                        static NSCache<NSNumber *,NSNumber *> *supported;
+                        static dispatch_once_t once;
+                        dispatch_once(&once, ^{ supported=[NSCache new]; supported.countLimit=128; });
+                        NSNumber *key=@(registryID), *known=[supported objectForKey:key];
+                        if (!known) {
+                            known=@([GCController supportsHIDDevice:device]);
+                            [supported setObject:known forKey:key];
+                        }
+                        skip=known.boolValue;
+                    }
+                }
+                if (!skip) {
+                    out[n].registryID=registryID;
+                    out[n].vendor=vendor.unsignedShortValue;
+                    strlcpy(out[n++].name,(name ?: @"HID game controller").UTF8String,256);
+                }
+                CFRelease(device);
+            }
+            IOObjectRelease(it);
+        }
+        return n;
     }
 }

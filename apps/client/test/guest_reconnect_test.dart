@@ -97,7 +97,13 @@ void main() {
       expect(node.pending, hasLength(2));
       await t.tap(find.byKey(const Key('sidebar-local-device')));
       await t.pumpAndSettle();
-      expect(find.text('协助服务正在重连…'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('协助服务正在重连…'),
+        ),
+        findsOneWidget,
+      );
       expect(
         t.widget<TextButton>(find.byKey(const Key('home-copy-code'))).onPressed,
         isNull,
@@ -106,7 +112,15 @@ void main() {
       await t.pumpAndSettle();
       expect(d.signalingOnline, isTrue);
       expect(shared.code, isNull);
-      expect(find.text('访客在线 · 每次访问都需你允许'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('访客在线 · 每次访问都需你允许'),
+        ),
+        findsOneWidget,
+      );
+      await t.tap(find.widgetWithText(TextButton, '完成'));
+      await t.pumpAndSettle();
       await t.tap(find.byKey(const Key('open-assist')));
       await t.pumpAndSettle();
       expect(t.widget<FilledButton>(generate).onPressed, isNotNull);

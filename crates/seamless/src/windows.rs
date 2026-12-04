@@ -196,6 +196,28 @@ fn window_info(
 }
 
 impl WinBackend {
+    pub fn list_account_windows(&mut self) -> Result<Vec<NativeWindow>> {
+        let mut all = self.list()?;
+        all.retain(|w| unsafe {
+            let Some((hwnd, _)) = self.listed.get(&w.id) else {
+                return false;
+            };
+            let hwnd = *hwnd;
+            let mut affinity = 0;
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(hwnd, &mut class);
+            let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+            GetWindow(hwnd, GW_OWNER).is_err()
+                && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_DISABLED.0 == 0
+                && !(GetWindowDisplayAffinity(hwnd, &mut affinity).is_ok() && affinity != 0)
+                && !matches!(
+                    class.as_str(),
+                    "#32770" | "Credential Dialog Xaml Host" | "Credential Dialog Host"
+                )
+        });
+        Ok(all)
+    }
+
     fn resolve(&self, id: u64) -> Result<HWND> {
         let logon = identity::interactive()?;
         let &(hwnd, ref known) = self.listed.get(&id).ok_or(BackendError::NotFound)?;

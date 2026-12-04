@@ -1,4 +1,3 @@
-// The OS string alone cannot distinguish an Intel Mac from an Apple Silicon Mac.
 export function recommendation({
   platform,
   architecture,
@@ -29,16 +28,8 @@ export function recommendation({
     if (bitness === "32") return { cards: ["ios"], label: "可用网页版" };
     return { cards: ["windows-x64", "windows-arm64"], label: "请核对架构" };
   }
-  if (/Mac/i.test(os + " " + ua)) {
-    if (arch === "x86") return { cards: ["ios"], label: "可用网页版" };
-    return {
-      cards: ["macos"],
-      label:
-        arch === "arm" || /arm64|aarch64/i.test(os)
-          ? "适合此设备"
-          : "请核对芯片",
-    };
-  }
+  if (/Mac/i.test(os + " " + ua))
+    return { cards: ["macos"], label: "适合此设备" };
   if (/Linux|CrOS/i.test(os + " " + ua))
     return { cards: ["ios"], label: "可用网页版" };
   return { cards: [], label: "" };

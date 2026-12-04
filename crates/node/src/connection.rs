@@ -1,6 +1,7 @@
 //! A fresh socket always requires a signed, one-time device ticket.
 use super::*;
 use rd_session::control::ControlError;
+use std::collections::VecDeque;
 use tokio::time::{sleep, timeout, Instant};
 
 pub(super) struct Connection {
@@ -62,6 +63,42 @@ async fn due(at: Option<Instant>) {
     }
 }
 
+/// Server errors carry a request_id but no sid. Match against requests from
+/// this one socket so unrelated and late replies cannot close a different peer.
+#[derive(Default)]
+struct RequestRoutes(VecDeque<(Uuid, Uuid)>);
+impl RequestRoutes {
+    const LIMIT: usize = 1024;
+    fn sent(&mut self, frame: &Value) {
+        if let (Ok(request), Ok(sid)) = (id(frame, "id"), id(frame, "sid")) {
+            if self.0.len() == Self::LIMIT {
+                self.0.pop_front();
+            }
+            self.0.push_back((request, sid));
+        }
+    }
+    fn complete(&mut self, frame: &Value, local: Uuid) -> Option<Uuid> {
+        if !matches!(
+            frame["type"].as_str(),
+            Some("error" | "ack" | "relay.ticket")
+        ) || frame["from"] != "server"
+            || id(frame, "to").ok() != Some(local)
+        {
+            return None;
+        }
+        let request = id(&frame["payload"], "request_id").ok()?;
+        let at = self.0.iter().position(|(r, _)| *r == request)?;
+        let (_, sid) = self.0[at];
+        if frame.get("sid").is_some()
+            && (id(frame, "sid").ok() != Some(sid) || frame["generation"] != 1)
+        {
+            return None;
+        }
+        self.0.remove(at);
+        Some(sid)
+    }
+}
+
 impl Connection {
     pub(super) async fn open(&self) -> Result<SignalClient> {
         let ch = self.control.create_challenge(self.id, "socket").await?;
@@ -82,7 +119,12 @@ impl Connection {
                 },
             )
             .await?;
-        Ok(SignalClient::connect_with_ca(&self.url, &ticket.ticket, self.ca.as_deref()).await?)
+        Ok(SignalClient::connect_with_session_revocations(
+            &self.url,
+            &ticket.ticket,
+            self.ca.as_deref(),
+        )
+        .await?)
     }
 
     pub(super) async fn run(
@@ -97,11 +139,19 @@ impl Connection {
         let mut heartbeat = Uuid::nil();
         let mut tick = tokio::time::interval(Duration::from_secs(15));
         loop {
+            let mut routes = RequestRoutes::default();
             let result: Result<()> = async {
                 loop {
                     tokio::select! {
                         received = ws.recv_frame() => {
                             let frame = received?;
+                            let sid=routes.complete(&frame,self.id);
+                            if frame["type"]=="error" {
+                                if let Some(sid)=sid {
+                                    tx.send(Incoming::SignalError(self.epoch,sid,frame)).await?;
+                                }
+                                continue;
+                            }
                             if frame["type"] == "ack" && frame["payload"]["request_id"] == heartbeat.to_string() {
                                 last_ack = Instant::now();
                                 event("heartbeat", json!({"device_id":self.id}));
@@ -119,7 +169,7 @@ impl Connection {
                         }
                         _ = due(renewal.at) => renewal.refresh(&self.control).await?,
                         frame = out.recv() => match frame {
-                            Some(frame) => ws.send_frame(&frame).await?,
+                            Some(frame) => { routes.sent(&frame); ws.send_frame(&frame).await?; }
                             None => return Ok(()),
                         },
                         _ = tick.tick() => {
@@ -175,5 +225,40 @@ impl Connection {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn server_errors_are_scoped_to_the_request_on_this_socket() {
+        let (local, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (ra, rb) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut routes = RequestRoutes::default();
+        routes.sent(&json!({"id":ra,"sid":a}));
+        routes.sent(&json!({"id":rb,"sid":b}));
+        let err = json!({"type":"error","from":"server","to":local,"payload":{"request_id":rb}});
+        let mut invalid = err.clone();
+        invalid["sid"] = json!(a);
+        assert_eq!(routes.complete(&invalid, local), None);
+        assert_eq!(routes.complete(&err, Uuid::new_v4()), None);
+        assert_eq!(routes.complete(&err, local), Some(b));
+        assert_eq!(routes.complete(&err, local), None);
+        let ack = json!({"type":"ack","from":"server","to":local,"payload":{"request_id":ra}});
+        assert_eq!(routes.complete(&ack, local), Some(a));
+        assert!(routes.0.is_empty());
+    }
+    #[test]
+    fn correlation_cache_is_bounded_for_unanswered_frames() {
+        let mut routes = RequestRoutes::default();
+        let sid = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        routes.sent(&json!({"id":first,"sid":sid}));
+        for _ in 0..RequestRoutes::LIMIT {
+            routes.sent(&json!({"id":Uuid::new_v4(),"sid":sid}));
+        }
+        assert_eq!(routes.0.len(), RequestRoutes::LIMIT);
+        assert!(routes.0.iter().all(|(r, _)| *r != first));
     }
 }
