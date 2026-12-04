@@ -1,0 +1,91 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Session } from "../public/assets/session.js";
+import { canonical, raw64, sign } from "../public/assets/identity.js";
+
+const format = (width) => ({width, height: 720, fps: 30, codec: "h264", chroma: "420", depth: 8, hdr: false});
+function fixture(t) {
+  const confirmed = [], active = [], ended = [], signals = [];
+  const s = Object.create(Session.prototype);
+  const video = {
+    play: async () => {}, requestVideoFrameCallback(fn) { this.present = fn; return 7; },
+    cancelVideoFrameCallback() {},
+  };
+  Object.assign(s, {
+    video, stream: {getTracks: () => []}, events: {
+      stage() {}, stats() {}, permissions() {}, active: (...args) => active.push(args),
+      end: (...args) => ended.push(args),
+    },
+    sid: crypto.randomUUID(), selectIds: new Set(), secured: true, peerReady: true,
+    grants: ["view", "input"], canInput: true, livePermissions: true,
+    rx: 0, seen: new Set(), expires: Date.now() + 60000, inviteHash: "abc",
+    invitedFormats: new Set([canonical(format(1280)), canonical(format(1920))]),
+    wire(type, payload) { confirmed.push([type, payload]); },
+    send: async (_, payload) => { signals.push(payload.reason); },
+  });
+  t.after(() => s.end());
+  function select(seq, width, id = crypto.randomUUID()) {
+    s.data(JSON.stringify({v: 1, generation: 1, sid: s.sid, type: "media.select", seq, id, payload: {format: format(width)}}));
+    return id;
+  }
+  return {s, select, confirmed, active, ended, signals};
+}
+
+test("selection and reselection confirm each new signed format; only presentation unlocks input", (t) => {
+  const {s, select, confirmed, active, signals} = fixture(t);
+  const first = select(1, 1920);
+  const timer = s.statsTimer, stream = s.video.srcObject;
+  s.input("input.key", {});
+  select(1, 1920, first);
+  const second = select(2, 1280);
+  s.video.present(1, {presentedFrames: 0, width: 0, height: 0});
+  assert.equal(active.length, 0);
+  s.video.present(2, {presentedFrames: 1, width: 1280, height: 720});
+  const third = select(3, 1920);
+  assert.deepEqual(confirmed, [first, second, third].map(select_id => ["media.confirm", {select_id}]));
+  assert.equal(s.statsTimer, timer);
+  assert.equal(s.video.srcObject, stream);
+  assert.equal(active.length, 1);
+  assert.throws(() => select(4, 1920, third), /重复/);
+  assert.throws(() => select(5, 4096), {reason: "unsupported"});
+  s.end();
+  assert.deepEqual(signals, ["user"]);
+});
+
+test("zero decoded frames retain deadline; fallback only accepts nonzero real video counters", async (t) => {
+  const {s, select, active, ended, signals} = fixture(t);
+  delete s.video.requestVideoFrameCallback;
+  Object.assign(s.video, {readyState: 4, paused: false, videoWidth: 1280, videoHeight: 720});
+  const report = new Map([["v", {id: "v", type: "inbound-rtp", kind: "video", framesDecoded: 0}]]);
+  s.pc = {getStats: async () => report, close() {}};
+  s.deadline = setTimeout(() => s.end("transport", "等待远端首帧超时"), 10);
+  select(1, 1280);
+  await s.stats();
+  assert.equal(active.length, 0);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.deepEqual(signals, ["transport"]);
+  assert.deepEqual(ended, [["等待远端首帧超时", "transport"]]);
+  report.get("v").framesDecoded = 1;
+  await s.stats();
+  assert.equal(active.length, 0);
+  const fresh = fixture(t);
+  Object.assign(fresh.s.video, s.video, {muted: true});
+  delete fresh.s.video.requestVideoFrameCallback;
+  fresh.s.pc = s.pc;
+  fresh.select(1, 1280);
+  await fresh.s.stats();
+  assert.equal(fresh.active.length, 1);
+});
+
+test("signed peer closures retain the protocol reason and never echo a close", async (t) => {
+  const keys = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  const pub = raw64(await crypto.subtle.exportKey("raw", keys.publicKey));
+  for (const reason of ["user", "transport", "revoked", "expired", "identity", "unsupported"]) {
+    const {s, ended, signals} = fixture(t);
+    s.device = {key_version: 1, public_key: pub};
+    const frame = {type: "session.close", v: 1, id: crypto.randomUUID(), key_version: 1, payload: {reason}};
+    await s.handle({...frame, sig: await sign(keys, "signal", frame)});
+    assert.equal(ended[0][1], reason);
+    assert.equal(signals.length, 0);
+  }
+});

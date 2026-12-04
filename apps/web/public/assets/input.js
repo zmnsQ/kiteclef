@@ -193,7 +193,8 @@ export function bindInput(
     { passive: false },
   );
   video.onpointerdown = (e) => {
-    if (!getSession()?.active) return;
+    const peer = getSession();
+    if (!peer || peer.ended || (!peer.active && !video.srcObject)) return;
     // Safari can require a user gesture to begin playback even for view-only sessions.
     video.play().catch(() => {});
     if (!session()) return;

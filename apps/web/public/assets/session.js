@@ -28,8 +28,22 @@ const formats = [
 );
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const insist = (ok, message) => {
-  if (!ok) throw Error(message);
+const closeMessages = {
+  user: "对方已断开连接",
+  expired: "会话授权已到期",
+  revoked: "会话授权已撤销",
+  transport: "对端媒体连接中断",
+  identity: "对端身份校验失败",
+  unsupported: "对端无法提供协商的远控画面",
+};
+const rejectMessages = {
+  declined: "对方已拒绝邀请",
+  expired: "邀请已过期",
+  untrusted: "对端未信任此设备",
+  unsupported: "对端不支持请求的媒体格式",
+};
+const insist = (ok, message, reason = "transport") => {
+  if (!ok) throw Object.assign(Error(message), { reason });
 };
 export function fingerprint(sdp) {
   const lines = sdp.trim().split(/\r?\n/);
@@ -50,7 +64,7 @@ export function fingerprint(sdp) {
           /^sha-256 ([a-f0-9]{2}:){31}[a-f0-9]{2}$/i.test(fp) &&
           fp.toLowerCase() === all[0].toLowerCase(),
       ),
-    "媒体证书指纹无效",
+    "媒体证书指纹无效", "identity",
   );
   const active = sections.filter((s) => s.split(" ")[1] !== "0");
   const mids = new Set();
@@ -63,11 +77,11 @@ export function fingerprint(sdp) {
         /^(?:UDP\/TLS\/RTP\/SAVPF|TCP\/TLS\/RTP\/SAVPF|UDP\/DTLS\/SCTP|TCP\/DTLS\/SCTP|DTLS\/SCTP)$/.test(
           s.split(" ")[2],
         ),
-      "媒体传输绑定无效",
+      "媒体传输绑定无效", "identity",
     );
     mids.add(mid);
   }
-  insist(mids.size, "媒体会话为空");
+  insist(mids.size, "媒体会话为空", "identity");
   return all[0].slice(8).replaceAll(":", "").toLowerCase();
 }
 const ice = (sdp) => ({
@@ -87,6 +101,7 @@ export class Session {
       motionX: 0,
       motionY: 0,
       seen: new Set(),
+      selectIds: new Set(),
       localIce: [],
       remoteIce: [],
       channels: new Map(),
@@ -118,7 +133,10 @@ export class Session {
         "协助授权无效",
       );
     insist(this.scopes.includes("view"), "未获画面权限");
-    this.deadline = setTimeout(() => this.end("等待对端超时"), 65000);
+    this.deadline = setTimeout(() => {
+      if (!this.acceptHash && Date.now() >= this.expires) this.end("expired", "邀请已过期");
+      else this.end("transport", this.selectIds.size ? "等待远端首帧超时" : "等待对端超时");
+    }, 65000);
     const expires_at = new Date(Date.now() + 55000)
       .toISOString()
       .replace(/\.\d{3}Z$/, "Z");
@@ -133,6 +151,7 @@ export class Session {
         ...(grant ? { grant_id: grant.grant_id } : {}),
       },
       async (f) => {
+        this.invitedFormats = new Set(f.payload.formats.map(canonical));
         this.inviteHash = await frameHash(f);
       },
     );
@@ -168,10 +187,10 @@ export class Session {
       f.generation !== 1
     )
       return;
-    if (++this.queued > 128) return this.end("信令队列超出限制");
+    if (++this.queued > 128) return this.end("transport", "信令队列超出限制");
     this.inbound = this.inbound
       .then(() => this.handle(f))
-      .catch((e) => this.end(e.message))
+      .catch((e) => this.fail(e))
       .finally(() => this.queued--);
   }
   async handle(f) {
@@ -182,22 +201,29 @@ export class Session {
         uuid.test(f.id) &&
         f.key_version === this.device.key_version &&
         (await verify(this.device.public_key, "signal", unsigned, sig)),
-      "对端签名无效",
+      "对端签名无效", "identity",
     );
     if (this.ended) return;
     insist(
-      Date.now() < this.expires && this.seen.size < 1024,
-      "会话信令已过期",
+      Date.now() < this.expires,
+      "会话信令已过期", "expired",
     );
+    insist(this.seen.size < 1024, "信令数量超出限制");
     this.seen.add(f.id);
     const p = f.payload;
-    if (f.type === "session.close") return this.end("对方已断开", false);
+    if (f.type === "session.close") {
+      insist(Object.hasOwn(closeMessages, p.reason), "未知的会话关闭原因");
+      return this.end(p.reason, closeMessages[p.reason], false);
+    }
     if (f.type === "session.reject" || f.type === "session.accept") {
       insist(
         !this.acceptHash && p.invite_hash === this.inviteHash,
-        "邀请摘要不匹配",
+        "邀请摘要不匹配", "identity",
       );
-      if (f.type === "session.reject") return this.end("对方已拒绝邀请", false);
+      if (f.type === "session.reject") {
+        insist(Object.hasOwn(rejectMessages, p.reason), "未知的邀请拒绝原因");
+        return this.end(p.reason, rejectMessages[p.reason], false);
+      }
       const expires = Date.parse(p.expires_at);
       insist(
         expires > Date.now() &&
@@ -210,7 +236,7 @@ export class Session {
       );
       this.expires = expires;
       this.expiryTimer = setTimeout(
-        () => this.end("授权已到期"),
+        () => this.end("expired", "授权已到期"),
         expires - Date.now(),
       );
       this.grants = p.granted;
@@ -226,7 +252,7 @@ export class Session {
           !this.answerHash &&
           p.offer_hash === this.offerHash &&
           fingerprint(p.sdp) === p.fingerprint_sha256,
-        "应答或媒体证书无效",
+        "应答或媒体证书无效", "identity",
       );
       this.remoteFP = p.fingerprint_sha256;
       this.remoteTransport = ice(p.sdp);
@@ -247,7 +273,7 @@ export class Session {
     insist(
       p.mid === this.remoteTransport.mid &&
         p.ufrag === this.remoteTransport.ufrag,
-      "ICE 凭据不匹配",
+      "ICE 凭据不匹配", "identity",
     );
     await this.pc.addIceCandidate(
       p.candidate
@@ -283,7 +309,7 @@ export class Session {
       bundlePolicy: "max-bundle",
     }));
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed") this.end("媒体连接失败");
+      if (pc.connectionState === "failed") this.transportLost("媒体连接失败");
     };
     pc.ontrack = (e) => {
       if (
@@ -305,14 +331,14 @@ export class Session {
         label === "rd.motion.v1" ? { ordered: false, maxRetransmits: 0 } : {},
       );
       this.channels.set(label, ch);
-      ch.onopen = () => this.secure().catch((e) => this.end(e.message));
-      ch.onclose = () => this.end("媒体通道已断开");
+      ch.onopen = () => this.secure().catch((e) => this.fail(e));
+      ch.onclose = () => this.transportLost("媒体通道已断开");
       if (label === "rd.ctrl.v1")
         ch.onmessage = (e) => {
           try {
             this.data(e.data);
           } catch (err) {
-            this.end(err.message);
+            this.fail(err);
           }
         };
     }
@@ -347,7 +373,7 @@ export class Session {
     this.send(c ? "ice.candidate" : "ice.end", {
       ...this.localTransport,
       ...(c ? { candidate: c.candidate } : {}),
-    }).catch((e) => this.end(e.message));
+    }).catch((e) => this.fail(e));
   }
   async secure() {
     if (
@@ -373,7 +399,7 @@ export class Session {
     }
     insist(
       der && (await hashBytes(der)) === this.remoteFP,
-      "未能验证实际媒体证书",
+      "未能验证实际媒体证书", "identity",
     );
     if (this.ended) return;
     this.secured = true;
@@ -388,7 +414,7 @@ export class Session {
   acceptReady(p) {
     insist(
       !this.peerReady && p.answer_hash === this.answerHash,
-      "会话确认摘要无效",
+      "会话确认摘要无效", "identity",
     );
     this.peerReady = true;
     this.livePermissions = p.live_permissions === true;
@@ -396,7 +422,7 @@ export class Session {
       Array.isArray(p.extensions) && p.extensions.includes("media.telemetry");
   }
   data(raw) {
-    if (this.ended || typeof raw !== "string" || raw.length > 65536) return;
+    if (this.ended || this.transportTimer || typeof raw !== "string" || raw.length > 65536) return;
     const f = JSON.parse(raw),
       p = f.payload;
     if (f.v !== 1 || f.sid !== this.sid) return;
@@ -417,6 +443,7 @@ export class Session {
       f.generation !== 1 ||
       !uuid.test(f.id) ||
       !Number.isSafeInteger(f.seq) ||
+      f.seq > 2147483647 ||
       f.seq <= this.rx
     )
       return;
@@ -432,20 +459,16 @@ export class Session {
     insist(this.secured && this.peerReady, "媒体会话尚未确认");
     if (f.type === "media.select") {
       insist(
-        !this.active &&
-          formats.some((v) => canonical(v) === canonical(p.format)),
-        "对端选择了未协商的格式",
+        p && Object.keys(p).length === 1 && this.invitedFormats.has(canonical(p.format)),
+        "对端选择了未协商的格式", "unsupported",
       );
+      insist(!this.selectIds.has(f.id), "重复的媒体选择标识");
+      this.selectIds.add(f.id);
       this.wire("media.confirm", { select_id: f.id });
-      this.active = true;
-      clearTimeout(this.deadline);
-      this.video.srcObject = this.stream;
-      this.video.play().catch(() => this.events.stage("轻点画面开始播放"));
-      this.events.active(this.grants, this.canInput);
-      this.statsTimer = setInterval(() => this.stats(), 1000);
+      if (this.selectIds.size === 1) this.waitForVideo();
     } else if (f.type === "session.permissions") {
       insist(
-        this.active &&
+        this.selectIds.size > 0 &&
           this.livePermissions &&
           typeof p.input === "boolean" &&
           p.clipboard === false &&
@@ -456,13 +479,39 @@ export class Session {
       if (this.canInput !== p.input) {
         this.epoch++;
         this.canInput = p.input;
-        this.events.permissions(p.input);
+        if (this.active) this.events.permissions(p.input);
         // The host consumes the first motion packet after revocation as a new
         // baseline. Use the existing generation totals across permission changes.
         if (p.input) this.move(0, 0);
       }
       this.wire("session.permissions.ack", { file_epoch: 0 });
     }
+  }
+  waitForVideo() {
+    this.events.stage("媒体通道已连接，正在等待远端首帧");
+    const video = this.video;
+    video.srcObject = this.stream;
+    if (video.requestVideoFrameCallback) {
+      const presented = (_, frame) => {
+        if (this.ended || video.srcObject !== this.stream) return;
+        if (frame.presentedFrames > 0 && frame.width > 0 && frame.height > 0) {
+          this.firstFrame();
+        } else {
+          this.frameCallback = video.requestVideoFrameCallback(presented);
+        }
+      };
+      this.frameCallback = video.requestVideoFrameCallback(presented);
+    }
+    video.play().catch(() => {
+      if (!this.ended && !this.active) this.events.stage("轻点画面开始播放");
+    });
+    this.statsTimer = setInterval(() => this.stats(), 1000);
+  }
+  firstFrame() {
+    if (this.ended || this.transportTimer || this.active || this.video.srcObject !== this.stream) return;
+    this.active = true;
+    clearTimeout(this.deadline);
+    this.events.active(this.grants, this.canInput);
   }
   wire(type, payload, label = "rd.ctrl.v1") {
     const ch = this.channels.get(label),
@@ -529,6 +578,12 @@ export class Session {
         t && performance.now() - t.at <= 3500 ? t.values : null,
       );
       this.sample = stats.sample;
+      // Older browsers may only expose decoder counters and the media element.
+      if (!this.video?.requestVideoFrameCallback && this.video?.readyState >= 2 &&
+          !this.video.paused && this.video.videoWidth > 0 && this.video.videoHeight > 0 &&
+          (this.sample?.framesDecoded > 0 || this.video.getVideoPlaybackQuality?.().totalVideoFrames > 0)) {
+        this.firstFrame();
+      }
       this.events.stats(stats);
     } catch {
       if (!this.ended) this.events.stats({});
@@ -536,19 +591,37 @@ export class Session {
       this.reading = false;
     }
   }
-  end(reason = "已断开连接", notify = true) {
+  transportLost(message) {
+    if (this.ended || this.transportTimer) return;
+    this.active = false;
+    // A signed close can arrive on the signaling socket just after SCTP closes.
+    this.transportTimer = setTimeout(() => this.end("transport", message), 500);
+  }
+  fail(error) {
+    this.end(error.reason ?? "transport", error.message);
+  }
+  end(reason = "user", message = "已断开连接", notify = true) {
     if (this.ended) return;
     this.ended = true;
     this.active = false;
-    if (notify && this.inviteHash)
-      this.send("session.close", { reason: "user" }).catch(() => {});
+    if (notify && this.inviteHash) {
+      // Give the signed reason a chance to reach the peer before closing SCTP.
+      const timer = setTimeout(() => this.pc?.close(), 1000);
+      this.send("session.close", { reason }).catch(() => {}).finally(() => {
+        clearTimeout(timer);
+        this.pc?.close();
+      });
+    } else {
+      this.pc?.close();
+    }
+    clearTimeout(this.transportTimer);
+    if (this.frameCallback != null) this.video.cancelVideoFrameCallback(this.frameCallback);
     clearInterval(this.statsTimer);
     clearTimeout(this.deadline);
     clearTimeout(this.expiryTimer);
-    this.pc?.close();
     for (const track of this.stream.getTracks()) track.stop();
     this.video.srcObject = null;
     this.video.muted = true;
-    this.events.end(reason);
+    this.events.end(message, reason);
   }
 }

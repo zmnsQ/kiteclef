@@ -208,7 +208,7 @@ async function connect(device, grant) {
     try {
       await s.start(grant);
     } catch (e) {
-      s.end(e.message);
+      s.fail(e);
     }
   } finally {
     connecting = false;
@@ -278,7 +278,7 @@ let challenge,
   restoring,
   socketOpening,
   signingOut = false;
-function logout(text = "") {
+function logout(text = "", reason = "user") {
   clearTimeout(renewalTimer);
   clearChallenge();
   $("trustedDevices").replaceChildren();
@@ -289,7 +289,7 @@ function logout(text = "") {
   signals = null;
   const owner = api;
   api = null;
-  current?.end(text || "已退出账号");
+  current?.end(reason, text || "已退出账号");
   old?.stop();
   owner?.stop();
   setAuthMode(false);
@@ -479,7 +479,7 @@ loginForm.onsubmit = guarded(async () => {
       account: owner.tokens.account_id,
     });
   } catch (e) {
-    if (owner === api) logout(e.message);
+    if (owner === api) logout(e.message, "revoked");
   } finally {
     loading = false;
     renderRegistration();
@@ -678,7 +678,7 @@ async function openSignals(owner) {
   sock.onclose = (event) => {
     if (signals !== sock || owner !== api) return;
     signals = null;
-    current?.end("信令已断开");
+    current?.end("transport", "信令已断开");
     note("信令已断开，回到此页或点击连接可重新接入。");
     // A second tab with the same browser identity legitimately takes over.
     if (event.code !== 1001 && !document.hidden) scheduleResume(5000);
@@ -748,7 +748,7 @@ async function resumeAccount() {
       logout();
       void resumeAccount();
     } else if (e.status === 401 && owner.tokens)
-      logout("登录已过期，请重新登录。");
+      logout("登录已过期，请重新登录。", "expired");
     else if (owner.tokens) {
       note("暂时无法连接，将自动重试。");
       scheduleResume(10000);
@@ -825,7 +825,7 @@ window.addEventListener("pagehide", () => {
   const old = signals;
   signals = null;
   old?.stop();
-  current?.end("页面已离开");
+  current?.end("user", "页面已离开");
 });
 window.addEventListener("pageshow", resumeAccount);
 window.addEventListener("online", resumeAccount);

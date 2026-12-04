@@ -233,6 +233,7 @@ test("regrant sends a motion baseline for the new epoch and never transmits whil
   Object.assign(peer, {
     secured: true,
     peerReady: true,
+    selectIds: new Set([crypto.randomUUID()]),
     grants: ["view", "input"],
     rx: 0,
     events: {

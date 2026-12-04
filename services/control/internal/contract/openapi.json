@@ -875,7 +875,7 @@
             "in": "query",
             "name": "platform",
             "required": false,
-            "description": "macos selects the macOS-specific latest_release when configured. All other values and omission use the default release.",
+            "description": "macos and android select the corresponding latest_release when configured. Unscoped legacy Dart mobile requests also select Android. Other requests use the default release.",
             "schema": {
               "type": "string",
               "maxLength": 64

@@ -108,7 +108,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
             "CHROME_BIN", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         )
         browser = pw.chromium.launch(
-            executable_path=chrome, args=["--ignore-certificate-errors"]
+            executable_path=chrome, args=["--ignore-certificate-errors", "--allow-loopback-in-peer-connection", "--disable-features=WebRtcHideLocalIpsWithMdns"]
         )
     stack.callback(browser.close)
     ctx = browser.new_context(
@@ -142,6 +142,18 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
           };
         }""")
     check_home(browser, page, url, ROOT / "apps/web/docs" if home_screenshots else None)
+
+    if engine == "chromium":
+        # Permit host ICE candidates for the two browser endpoints on loopback.
+        probes = browser.new_context(permissions=["camera", "microphone"], ignore_https_errors=True)
+        probe = probes.new_page()
+        try:
+            probe.goto(url + "/app/")
+            video_probe = (ROOT / "apps/web/tests/video_frames.js").read_text()
+            for zero, fallback in ((True, False), (False, False), (False, True)):
+                print("Real WebRTC:", probe.evaluate(video_probe, {"zeroFrames": zero, "fallback": fallback}), flush=True)
+        finally:
+            probes.close()
 
     def wait_js(expression, timeout=10000):
         deadline = time.monotonic() + timeout / 1000
@@ -347,7 +359,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
     count = sum(event in ("input.absolute", "input.motion") for event, _ in host.history)
     page.locator("#video").tap()
     page.locator("#disconnect").click()
-    host.event("session.closed")
+    assert host.event("session.closed")["reason"] == "user"
     assert sum(event in ("input.absolute", "input.motion") for event, _ in host.history) == count
     assert not page.locator("#remote").is_visible()
     assert not page.locator("#remote").evaluate("r => r.classList.contains('immersive')")

@@ -4,20 +4,20 @@ from urllib.parse import urlparse
 
 RELEASE = "https://github.com/zmnsQ/kiteclef/releases"
 TAG = "v0.2.3"
-MAC_TAG = "v0.2.4"
+HOTFIX_TAG = "v0.2.5"
 ASSETS = {
     f"{RELEASE}/download/{TAG}/{name}" for name in (
         "Kiteclef-0.2.3-windows-x64-setup.exe",
         "Kiteclef-0.2.3-windows-x64-portable.zip",
         "Kiteclef-0.2.3-windows-arm64-setup.exe",
         "Kiteclef-0.2.3-windows-arm64-portable.zip",
-        "Kiteclef-0.2.3-android-arm64-v8a-release.apk",
-        "Kiteclef-0.2.3-android-universal-release.apk",
         "SHA256SUMS.txt",
     )
 } | {
-    f"{RELEASE}/download/{MAC_TAG}/Kiteclef-0.2.4-macos-universal.dmg",
-    f"{RELEASE}/download/{MAC_TAG}/SHA256SUMS.txt",
+    f"{RELEASE}/download/{HOTFIX_TAG}/Kiteclef-0.2.5-macos-universal.dmg",
+    f"{RELEASE}/download/{HOTFIX_TAG}/Kiteclef-0.2.5-android-arm64-v8a-release.apk",
+    f"{RELEASE}/download/{HOTFIX_TAG}/Kiteclef-0.2.5-android-universal-release.apk",
+    f"{RELEASE}/download/{HOTFIX_TAG}/SHA256SUMS.txt",
 }
 
 
@@ -34,8 +34,8 @@ def check_home(browser, mobile, origin, output=None):
         assert RELEASE in hrefs and f"{RELEASE}/tag/{TAG}" in hrefs
         for platform in ("macos", "windows-x64", "windows-arm64", "android"):
             badge = desktop.locator(f"#download-{platform} h3 small")
-            assert badge.inner_text() == (MAC_TAG if platform == "macos" else TAG)
-        assert hrefs.count(f"{RELEASE}/download/{MAC_TAG}/SHA256SUMS.txt") == 1
+            assert badge.inner_text() == (HOTFIX_TAG if platform in ("macos", "android") else TAG)
+        assert hrefs.count(f"{RELEASE}/download/{HOTFIX_TAG}/SHA256SUMS.txt") == 1
         assert hrefs.count(f"{RELEASE}/download/{TAG}/SHA256SUMS.txt") == 1
         assert desktop.locator("#site-nav").is_visible()
         assert desktop.evaluate("document.documentElement.scrollWidth===innerWidth")
@@ -49,7 +49,8 @@ def check_home(browser, mobile, origin, output=None):
         assert desktop.locator("#login").is_visible()
         assert not desktop.locator("#install").is_visible()
         desktop.locator(".site-link").click()
-        assert desktop.locator("#downloads").is_visible()
+        desktop.wait_for_url(origin + "/#downloads")
+        desktop.locator("#downloads").wait_for(state="visible")
     finally:
         desktop.close()
 
