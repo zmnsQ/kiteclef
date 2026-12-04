@@ -89,3 +89,33 @@ test("signed peer closures retain the protocol reason and never echo a close", a
     assert.equal(signals.length, 0);
   }
 });
+
+test("only the target going offline before signed acceptance ends an invitation", async t => {
+  const {Signals} = await import("../public/assets/api.js");
+  for (const phase of ["waiting", "verifying acceptance", "accepted", "playing"]) {
+    const {s, ended, signals} = fixture(t);
+    s.device = {device_id: crypto.randomUUID()};
+    s.inbound = Promise.resolve();
+    if (phase === "verifying acceptance") s.inbound = s.inbound.then(() => { s.acceptHash = "signed"; });
+    if (phase === "accepted" || phase === "playing") s.acceptHash = "signed";
+    s.active = phase === "playing";
+    const socket = new Signals({identity: {id: crypto.randomUUID()}});
+    socket.onpresence = p => s.presence(p);
+    const notify = (device_id, state) => socket.receive(JSON.stringify({
+      v: 1, from: "server", to: socket.api.identity.id, type: "presence", payload: {device_id, state},
+    }));
+    notify(crypto.randomUUID(), "offline");
+    notify(s.device.device_id, "online");
+    await s.inbound;
+    assert.equal(ended.length, 0);
+    notify(s.device.device_id, "offline");
+    await s.inbound;
+    if (phase === "waiting") {
+      assert.deepEqual(ended, [["对端已离线", "transport"]]);
+      assert.deepEqual(signals, ["transport"]);
+    } else {
+      assert.equal(ended.length, 0);
+      assert.equal(s.active, phase === "playing");
+    }
+  }
+});

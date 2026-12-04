@@ -293,7 +293,7 @@ export class Signals {
       }
       const p = this.pending.get(f.payload?.request_id);
       if (!p) {
-        if (f.type === "presence") this.onpresence?.();
+        if (f.type === "presence") this.onpresence?.(f.payload);
         return;
       }
       if (f.type === "error") p.reject(Error(f.payload.code));

@@ -672,7 +672,9 @@ async function openSignals(owner) {
   if (signals?.ws?.readyState === WebSocket.OPEN) return;
   const sock = (signals = new Signals(owner));
   sock.onpeer = (f) => current?.receive(f);
-  sock.onpresence = () => {
+  sock.onpresence = (presence) => {
+    if (signals !== sock || owner !== api) return;
+    current?.presence(presence);
     if (!$("home").hidden) refresh().catch((e) => note(e.message));
   };
   sock.onclose = (event) => {

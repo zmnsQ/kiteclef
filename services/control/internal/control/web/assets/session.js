@@ -193,6 +193,14 @@ export class Session {
       .catch((e) => this.fail(e))
       .finally(() => this.queued--);
   }
+  presence(event) {
+    if (this.ended || this.acceptHash || event?.device_id !== this.device.device_id ||
+        event.state !== "offline") return;
+    // Keep the socket order when a signed acceptance is still being verified.
+    this.inbound = this.inbound.then(() => {
+      if (!this.ended && !this.acceptHash) this.end("transport", "对端已离线");
+    });
+  }
   async handle(f) {
     if (this.ended || this.seen.has(f.id)) return;
     const { sig, ...unsigned } = f;
