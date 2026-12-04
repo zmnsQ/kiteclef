@@ -288,6 +288,8 @@ class _HomeState extends State<MobileHome> {
   Future<void> _work({required RtcSession room}) async {
     if (!mounted || inWorkbench) return;
     inWorkbench = true;
+    var retry = false;
+    final assisted = room.invite['payload']?['grant_id'] != null;
     final vault = account.scoped('layout'), api = account.api!;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -321,6 +323,8 @@ class _HomeState extends State<MobileHome> {
               session: WorkbenchSession(
                 sessionKey: '${room.sid}:${room.generation}',
                 ready: live,
+                waitingForVideo:
+                    live && room.screenExpected && !room.firstVideoFrame,
                 status: room.status,
                 width: m['width'],
                 height: m['height'],
@@ -367,13 +371,40 @@ class _HomeState extends State<MobileHome> {
               loadLocalLayout: () => NativeBridge.readSecret(vault),
               saveLocalLayout: (v) => NativeBridge.writeSecret(vault, v),
               onExit: () => Navigator.of(ctx).pop(),
+              retryLabel: assisted ? '重新输入协助码' : '重新连接',
+              onRetry: room.firstVideoTimedOut
+                  ? () {
+                      retry = true;
+                      Navigator.of(ctx).pop();
+                    }
+                  : null,
             );
           },
         ),
       ),
     );
     inWorkbench = false;
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {
+      if (retry && assisted) tab = 1;
+    });
+    if (retry &&
+        !assisted &&
+        identical(account.api, api) &&
+        identical(account.session, room)) {
+      try {
+        final device = await api.getDevice(room.peer);
+        if (mounted &&
+            identical(account.api, api) &&
+            identical(account.session, room)) {
+          await account.invite(device);
+        }
+      } catch (error) {
+        if (mounted && identical(account.api, api)) {
+          account.setNotice(friendly(error));
+        }
+      }
+    }
   }
 
   Future<void> _logout() async {

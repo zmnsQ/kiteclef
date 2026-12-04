@@ -42,6 +42,7 @@ class _Socket implements SignalConnection {
   final sent = <Json>[];
   bool relayAvailable = true;
   final tickets = <int>[];
+  final closeReasons = <String>[];
   @override
   Future<Json> requestRelay(
     String sid, {
@@ -91,7 +92,11 @@ class _Socket implements SignalConnection {
     String peerId, {
     int generation = 1,
     String reason = 'user',
-  }) async => {};
+  }) async {
+    closeReasons.add(reason);
+    return {};
+  }
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
@@ -121,6 +126,8 @@ class _Room extends RtcSession {
   Json? ice;
   String? verifiedFingerprint;
   int seq = 0;
+  @override
+  Duration firstFrameTimeout = const Duration(seconds: 25);
   @override
   Future<void> loadBrowser() async {}
   @override
@@ -239,6 +246,71 @@ void main() {
     addTearDown(() => r.finish('done', notifyPeer: false));
     return r;
   }
+
+  test(
+    'media ready keeps control live, waits for a decoded or presented frame',
+    () async {
+      for (final presented in [false, true]) {
+        final r = room(false);
+        await r.connect(live: true);
+        expect(r.ready, isTrue);
+        expect(r.status, '等待对端首帧');
+        final timer = r.deadline;
+        r.incoming('media.select', {
+          'format': invitation['payload']['formats'][0],
+        });
+        r.event('stats', {
+          'generation': r.generation,
+          'videoDecoded': false,
+          'fps': 60,
+          'network_ms': 3,
+        });
+        r.event('videoPresented', {'generation': r.generation + 1});
+        await until(
+          () => r.writes.where((f) => f['type'] == 'media.confirm').length == 2,
+        );
+        expect(r.firstVideoFrame, isFalse);
+        expect(r.deadline, same(timer));
+        if (presented) {
+          r.event('videoPresented', {'generation': r.generation});
+        } else {
+          r.event('stats', {'generation': r.generation, 'videoDecoded': true});
+        }
+        await until(() => r.firstVideoFrame);
+        expect(r.status, '已连接');
+        expect(r.deadline.isActive, isFalse);
+        r.incoming('media.select', {
+          'format': invitation['payload']['formats'][0],
+        });
+        await until(
+          () => r.writes.where((f) => f['type'] == 'media.confirm').length == 3,
+        );
+        expect(r.status, '已连接');
+        expect(r.deadline.isActive, isFalse);
+      }
+    },
+  );
+  test(
+    'no decoded video ends the viewer with a retry and signed transport reason',
+    () async {
+      final r = room(false)
+        ..firstFrameTimeout = const Duration(milliseconds: 400);
+      await r.connect(live: true);
+      r.event('stats', {
+        'generation': 1,
+        'fps': 60,
+        'width': 1920,
+        'height': 1080,
+        'videoDecoded': false,
+      });
+      await until(() => r.ended);
+      expect(r.firstVideoTimedOut, isTrue);
+      expect(r.firstVideoFrame, isFalse);
+      expect(r.ready, isFalse);
+      expect(r.status, contains('重新连接'));
+      expect(r.signalSocket.closeReasons, ['transport']);
+    },
+  );
 
   test('offline presence only releases the matching unaccepted room', () async {
     for (final isHost in [false, true]) {

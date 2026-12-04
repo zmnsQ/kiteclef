@@ -13,6 +13,40 @@ void main() {
   }
 
   testWidgets(
+    'shows first-frame wait over live browser and offers retry after timeout',
+    (tester) async {
+      const video = ColoredBox(color: Colors.black);
+      await launch(
+        tester,
+        const StreamWorkbench(
+          deviceName: '工作站',
+          video: video,
+          session: WorkbenchSession(
+            ready: true,
+            waitingForVideo: true,
+            status: '等待对端首帧',
+          ),
+        ),
+      );
+      expect(find.text('等待对端首帧'), findsOneWidget);
+      bool retry = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: StreamWorkbench(
+            deviceName: '工作站',
+            video: video,
+            session: const WorkbenchSession(status: '未收到可解码的画面，请重新连接'),
+            onRetry: () => retry = true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新连接'));
+      expect(retry, isTrue);
+    },
+  );
+
+  testWidgets(
     'view-only sessions hide remote input, editor and unnegotiated settings',
     (t) async {
       final events = <String>[];

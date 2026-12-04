@@ -696,15 +696,15 @@ class Account extends ChangeNotifier {
   );
 
   Future<void> inviteFiles(Json peer) =>
-      _invite(peer, const ['view', ...fileScopes]);
+      _invite(peer, const ['view', ...fileScopes], screenExpected: false);
   Future<void> inviteClipboard(Json peer) =>
-      _invite(peer, const ['view', ...clipboardScopes]);
+      _invite(peer, const ['view', ...clipboardScopes], screenExpected: false);
 
   Future<void> inviteTerminal(Json peer) async {
     // v1 requires view for the RTC handshake. Keyboard, clipboard and file
     // access are separate permissions and are unnecessary for a terminal.
     try {
-      await _invite(peer, const ['view', 'terminal']);
+      await _invite(peer, const ['view', 'terminal'], screenExpected: false);
     } on ProtocolException catch (error) {
       if (error.code == 'INVALID_MESSAGE' ||
           error.code == 'CAPABILITY_UNAVAILABLE') {
@@ -721,6 +721,7 @@ class Account extends ChangeNotifier {
     Json peer,
     List<String> scopes, {
     String? grantId,
+    bool screenExpected = true,
   }) async {
     if (_inviting || session?.ended == false) throw StateError('请先结束当前会话');
     final s = socket;
@@ -740,6 +741,7 @@ class Account extends ChangeNotifier {
       await _open(
         f,
         host: false,
+        screenExpected: screenExpected,
         peerName: peer['display_name'],
         peerPlatform: peer['platform'],
       );
@@ -753,6 +755,7 @@ class Account extends ChangeNotifier {
   Future<void> _open(
     Json f, {
     required bool host,
+    bool screenExpected = true,
     required String peerName,
     required String? peerPlatform,
     List<String>? accepted,
@@ -762,6 +765,7 @@ class Account extends ChangeNotifier {
       socket: socket!,
       invite: f,
       host: host,
+      screenExpected: screenExpected,
       peerName: peerName,
       peerPlatform: peerPlatform,
     );

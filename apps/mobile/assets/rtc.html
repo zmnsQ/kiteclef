@@ -113,6 +113,7 @@ function sampleStats(report, prior) {
   const fps=video && measured(video.framesPerSecond) && (video.framesPerSecond>0 || video.framesDecoded>0) ?
     video.framesPerSecond : frames!==null && video.framesDecoded>0 ? frames*1000/delta : null;
   return {video, values:{
+    videoDecoded:Number.isSafeInteger(video?.framesDecoded) && video.framesDecoded>0,
     videoSent: !sender || sender.framesEncoded===0 || sender.bytesSent===0 ? false :
       Number.isSafeInteger(sender.framesEncoded) && measured(sender.bytesSent) ? true : null,
     path:pathBadge(report.get(pair?.localCandidateId), report.get(pair?.remoteCandidateId)),
@@ -207,6 +208,13 @@ const commands = {
    if(!roleHost && oInput && remotePad && !channels.has('rd.gamepad.v1')) attach(pc.createDataChannel('rd.gamepad.v1'));
    if(screenTrack) screenTrack.enabled=true;
    const allowedTracks=media.getTracks().filter(t=>!window.mobileAudio||mobileAudio.playable(pc,t));
+   if(!roleHost && typeof video.requestVideoFrameCallback==='function'){
+     const conn=pc, generation=iceGeneration;
+     video.requestVideoFrameCallback((_,frame)=>{
+       if(verified && pc===conn && generation===iceGeneration && frame.presentedFrames>0)
+         post('videoPresented',{generation});
+     });
+   }
    if(allowedTracks.length) {video.srcObject=new MediaStream(allowedTracks); video.play().catch(()=>post('playbackBlocked'));}
    timer=setInterval(()=>stats().catch(()=>{}),1000);return {microphone:window.mobileAudio?.available(pc)===true};
  },

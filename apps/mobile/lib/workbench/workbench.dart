@@ -18,6 +18,7 @@ typedef WorkbenchDispatch =
 class WorkbenchSession {
   const WorkbenchSession({
     this.ready = false,
+    this.waitingForVideo = false,
     this.textureId,
     this.width,
     this.height,
@@ -38,7 +39,7 @@ class WorkbenchSession {
     this.targetFps,
     this.displayId,
   });
-  final bool ready, microphone, mute, privacy;
+  final bool ready, waitingForVideo, microphone, mute, privacy;
   final int? textureId, targetFps;
   final num? width, height;
   final String status, sessionKey;
@@ -76,6 +77,8 @@ class StreamWorkbench extends StatefulWidget {
     this.saveLocalLayout,
     this.video,
     this.onExit,
+    this.onRetry,
+    this.retryLabel = '重新连接',
   });
   final String deviceName;
   final bool practice;
@@ -87,7 +90,8 @@ class StreamWorkbench extends StatefulWidget {
   final Future<String?> Function()? loadLocalLayout;
   final Future<void> Function(String)? saveLocalLayout;
   final Widget? video;
-  final VoidCallback? onExit;
+  final VoidCallback? onExit, onRetry;
+  final String retryLabel;
   @override
   State<StreamWorkbench> createState() => _WorkbenchState();
 }
@@ -596,6 +600,32 @@ class _WorkbenchState extends State<StreamWorkbench>
               rect: rect,
               child: IgnorePointer(child: frame),
             ),
+            if ((s.waitingForVideo || widget.onRetry != null) &&
+                !widget.practice)
+              Center(
+                child: _glass(
+                  Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 10,
+                        ),
+                        child: Text(
+                          s.status,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                      ),
+                      if (widget.onRetry != null)
+                        TextButton(
+                          onPressed: widget.onRetry,
+                          child: Text(widget.retryLabel),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
             if (inputEnabled && touch.mode == TouchMode.pointer)
               Positioned(
                 left: rect.left + touch.cursor.dx * rect.width,

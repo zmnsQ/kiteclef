@@ -143,6 +143,7 @@ class RtcSession extends ChangeNotifier {
     required this.host,
     required this.peerName,
     this.peerPlatform,
+    this.screenExpected = true,
   }) {
     deadline = Timer(const Duration(seconds: 65), () => fail('会话建立超时'));
   }
@@ -152,6 +153,7 @@ class RtcSession extends ChangeNotifier {
   final bool host;
   final String peerName;
   final String? peerPlatform;
+  final bool screenExpected;
   int generation = 1;
   bool _peerCanRestart = false;
   String? _acceptHash;
@@ -335,6 +337,18 @@ class RtcSession extends ChangeNotifier {
   AppLifecycleListener? _captureLifecycle;
   bool ready = false, ended = false, quality = false;
   bool _hostAcceptSent = false;
+  bool firstVideoFrame = false, firstVideoTimedOut = false;
+  @protected
+  Duration get firstFrameTimeout => const Duration(seconds: 25);
+
+  void _firstVideo() {
+    if (ended || !ready || host || firstVideoFrame) return;
+    firstVideoFrame = true;
+    deadline.cancel();
+    status = '已连接';
+    notifyListeners();
+  }
+
   bool get waitingForApproval =>
       !ended && !ready && (host ? !_hostAcceptSent : _permissions == null);
   Future<void> peerOffline(String deviceId) async {
@@ -777,10 +791,10 @@ class RtcSession extends ChangeNotifier {
             !_verified) {
           if (!host) await _retryIce();
         } else {
-          await finish('媒体连接已中断');
+          await finish('媒体连接已中断', wireReason: 'transport');
         }
       case 'disconnected':
-        await finish('连接已中断');
+        await finish('连接已中断', wireReason: 'transport');
       case 'projectionReply':
         if (_canProject && m['text'] is String) _projection.reply(m['text']);
       case 'terminal':
@@ -826,8 +840,11 @@ class RtcSession extends ChangeNotifier {
       case 'playbackBlocked':
         status = '系统暂停了媒体播放';
         notifyListeners();
+      case 'videoPresented':
+        if (m['generation'] == generation) _firstVideo();
       case 'stats':
         if (!ready || m['generation'] != generation) return;
+        if (m['videoDecoded'] == true) _firstVideo();
         if (_offerProjection && _screenDrawn && m['videoSent'] is bool) {
           _projection.sample(sent: m['videoSent']);
         }
@@ -1068,7 +1085,18 @@ class RtcSession extends ChangeNotifier {
       _projection.activate(negotiated: _projectionNegotiated);
     }
     if (host) unawaited(_drawScreen());
-    status = host ? '正在共享屏幕 · 对端仅可观看' : '已连接';
+    if (host) {
+      status = '正在共享屏幕 · 对端仅可观看';
+    } else if (screenExpected) {
+      status = '等待对端首帧';
+      deadline = Timer(firstFrameTimeout, () {
+        if (firstVideoFrame || ended) return;
+        firstVideoTimedOut = true;
+        unawaited(finish('未收到可解码的画面，请重新连接', wireReason: 'transport'));
+      });
+    } else {
+      status = '工具通道已连接';
+    }
     notifyListeners();
     await _openTerminalChannel();
   }

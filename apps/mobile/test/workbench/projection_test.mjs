@@ -40,6 +40,8 @@ test('known zero, unknown stats and actual RTP output stay distinguishable',()=>
     const report=new Map([['out',{type:'outbound-rtp',kind:'video',framesEncoded:encoded,bytesSent:bytes}]]);
     assert.equal(b.stats(report).videoSent,sent);
   }
+  assert.equal(b.stats(new Map([['in',{type:'inbound-rtp',kind:'video',framesDecoded:0,framesPerSecond:60}]])).videoDecoded,false);
+  assert.equal(b.stats(new Map([['in',{type:'inbound-rtp',kind:'video',framesDecoded:1}]])).videoDecoded,true);
   assert.equal(b.answer('m=video 9 UDP/TLS/RTP/SAVPF 97\r\na=rtpmap:97 H264/90000\r\n'),true);
   assert.equal(b.answer('m=video 9 UDP/TLS/RTP/SAVPF 97\r\na=rtpmap:97 VP8/90000\r\n'),false);
 });
