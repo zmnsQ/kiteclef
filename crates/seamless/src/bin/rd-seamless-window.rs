@@ -34,15 +34,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         if let Some(m) = manager.as_mut() as Option<&mut WindowManager<NativeWindows>> {
             for intent in m.poll(start.elapsed())? {
-                if pending.len() < 32 {
-                    pending.push(Command::from(intent));
+                let command = Command::from(intent);
+                // WindowManager emits Close only once per lease. Keep it even
+                // during bursts of geometry changes or scroll input.
+                if pending.len() < 32 || matches!(command, Command::Close(_)) {
+                    pending.push(command);
                 }
             }
             #[cfg(target_os = "macos")]
             for (surface, header) in m.presented_surfaces() {
-                while let Some((x, y, viewport)) = surface.take_content_click() {
+                while let Some((x, y, viewport, scroll)) = surface.take_content_event() {
                     if clicks.len() < 32 {
-                        clicks.push(json!({"frame":header,"viewport":viewport,"x":x,"y":y}));
+                        let mut point = json!({"frame":header,"viewport":viewport,"x":x,"y":y});
+                        if scroll != [0., 0.] {
+                            point["scroll"] = json!(scroll);
+                        }
+                        clicks.push(point);
                     }
                 }
             }

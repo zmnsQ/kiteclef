@@ -773,6 +773,7 @@ def main():
             "screen-window",
             "mirror-window",
             "renderer-drop",
+            "capture-cleanup",
         ],
         default="all",
     )
@@ -877,6 +878,10 @@ def main():
                 from session_permissions import check_permissions
                 result = check_permissions(stack, peer_env, login, w, Node, start_session, secure)
                 print(json.dumps(dict(case=case, **result)), flush=True)
+                continue
+            if case == "capture-cleanup":
+                from capture_cleanup import exercise as exercise_cleanup
+                print(json.dumps(dict(case=case, **exercise_cleanup(stack, peer_env, login, w))), flush=True)
                 continue
             if case == "renderer-drop":
                 print(json.dumps(dict(case=case, **renderer_disconnect(peer_env,login,w))),flush=True)

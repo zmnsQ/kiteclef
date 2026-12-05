@@ -26,7 +26,7 @@ Future<void> openDesktopTool(
         .where((x) => x['device_id'] == peer && x['presence'] == 'online')
         .firstOrNull;
     final canRequest = !d.isSessionHost && device != null;
-    if (tool == 'seamless' && canRequest) {
+    if ((tool == 'seamless' || tool == 'terminal') && canRequest) {
       await showPair(context, d, device, forTool: tool);
       return;
     }
@@ -170,7 +170,7 @@ class ToolDevices extends StatelessWidget {
             child: ProductCard(
               ListTile(
                 contentPadding: EdgeInsets.zero,
-                leading: Icon(platformIcon(e['platform'])),
+                leading: platformIcon(e['platform']),
                 title: Text(toolTitle(e['display_name'], '远端设备')),
                 trailing: OutlinedButton(
                   onPressed: d.sid == null

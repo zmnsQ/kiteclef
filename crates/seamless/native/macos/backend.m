@@ -169,7 +169,8 @@ static RdMacResult list(NSDictionary *selection) {
     int index = -1;
     for (NSDictionary *row in cg) {
         ++index;
-        if (!isWindow(row))
+        NSNumber *window = selection[@"window_id"];
+        if ((window && window.unsignedIntValue != windowID(row)) || !isWindow(row))
             continue;
         pid_t pid = owner(row);
         NSRunningApplication *app =
@@ -262,11 +263,15 @@ static void targetsAt(id node, CGPoint point, NSString *kind, int depth, int *vi
     CGRect bounds;
     BOOL geometric = axRect(node, &bounds);
     if (geometric && !CGRectContainsPoint(bounds, point)) return;
+    if ([kind isEqual:@"scroll"] && geometric && [role isEqual:(__bridge NSString *)kAXScrollAreaRole]) {
+        if (![matches containsObject:node]) [matches addObject:node];
+        // Nested scroll areas under the pointer are ambiguous.
+    }
     BOOL text = [kind isEqual:@"set_text"];
     BOOL candidate = text ? ([role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"]) :
                             ([role isEqual:@"AXCheckBox"] || [role isEqual:@"AXRadioButton"] ||
                              ([role isEqual:@"AXButton"] && ![@[@"AXCloseButton",@"AXMinimizeButton",@"AXZoomButton",@"AXFullScreenButton"] containsObject:subrole ?: @""]));
-    if (candidate && geometric) {
+    if (![kind isEqual:@"scroll"] && candidate && geometric) {
         if ([axGet(node,kAXEnabledAttribute) boolValue] && ![matches containsObject:node]) [matches addObject:node];
         return;
     }
@@ -284,7 +289,8 @@ static RdMacResult backgroundAction(CGWindowID wid, pid_t pid, CGPoint point, NS
                                  [frame[@"w"] doubleValue],[frame[@"h"] doubleValue]);
     NSString *kind=action[@"kind"], *text=action[@"text"];
     BOOL replace=[kind isEqual:@"set_text"];
-    if ((!replace && ![kind isEqual:@"press"]) ||
+    BOOL scroll=[kind isEqual:@"scroll"];
+    if ((!replace && !scroll && ![kind isEqual:@"press"]) ||
         (replace && (![text isKindOfClass:NSString.class] || [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>4096))) return status(3);
     id app=axApp(pid);
     AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app,.5);
@@ -300,7 +306,7 @@ static RdMacResult backgroundAction(CGWindowID wid, pid_t pid, CGPoint point, NS
             (pass && ![selected isEqual:win])) return status(3);
         NSMutableArray *matches=[NSMutableArray array]; int visited=0;BOOL incomplete=NO;
         targetsAt(win,point,kind,0,&visited,&incomplete,matches);
-        if (!incomplete && !matches.count && !replace) {
+        if (!incomplete && !matches.count && !replace && !scroll) {
             visited=0;
             targetsAt(win,point,@"set_text",0,&visited,&incomplete,matches);
             selectingText=YES;
@@ -309,6 +315,21 @@ static RdMacResult backgroundAction(CGWindowID wid, pid_t pid, CGPoint point, NS
         selected=win;target=matches[0];
     }
     AXUIElementRef el=(__bridge AXUIElementRef)target;
+    if (scroll) {
+        double dx=[action[@"dx"] doubleValue], dy=[action[@"dy"] doubleValue];
+        BOOL horizontal=fabs(dx)>fabs(dy);
+        double delta=horizontal?dx:dy;
+        if (!isfinite(delta) || fabs(delta)>12 || delta==0) return status(3);
+        id bar=axGet(target, horizontal?kAXHorizontalScrollBarAttribute:kAXVerticalScrollBarAttribute);
+        if (!bar || ![axGet(bar,kAXRoleAttribute) isEqual:(__bridge NSString *)kAXScrollBarRole]) return status(3);
+        NSNumber *value=axGet(bar,kAXValueAttribute);
+        Boolean writable=false;
+        AXUIElementRef scrollbar=(__bridge AXUIElementRef)bar;
+        if (![value isKindOfClass:NSNumber.class] ||
+            AXUIElementIsAttributeSettable(scrollbar,kAXValueAttribute,&writable)!=kAXErrorSuccess || !writable) return status(3);
+        double next=fmax(0, fmin(1, value.doubleValue + delta * .035));
+        return axStatus(AXUIElementSetAttributeValue(scrollbar,kAXValueAttribute,(__bridge CFNumberRef)@(next)));
+    }
     if (replace || selectingText) {
         Boolean writable=false;
         if (AXUIElementIsAttributeSettable(el,kAXValueAttribute,&writable)!=kAXErrorSuccess || !writable) return status(3);
@@ -428,8 +449,55 @@ static BOOL waitFor(dispatch_semaphore_t done) {
     }
     return YES;
 }
+// A lease owns the stream that WindowServer attributes to this process. Keeping
+// the stream explicit lets detach stop it while the resident host stays online.
 API_AVAILABLE(macos(14.0))
-static RdMacResult capture(CGWindowID wid, pid_t expectedPid) {
+@interface RDWindowCapture : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic,strong) SCStream *stream;
+@property(nonatomic,strong) dispatch_semaphore_t first;
+@property(nonatomic,strong) id sample;
+@property(nonatomic,strong) NSError *error;
+@property(nonatomic) BOOL stopped;
+@end
+@implementation RDWindowCapture
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferGetImageBuffer(sample)) return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    NSNumber *state = attachments.firstObject[SCStreamFrameInfoStatus];
+    if (!state || state.integerValue != SCFrameStatusComplete) return;
+    @synchronized(self) {
+        if (_stopped) return;
+        BOOL first = !_sample;
+        _sample = (__bridge id)sample;
+        if (first) dispatch_semaphore_signal(_first);
+    }
+}
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    @synchronized(self) {
+        _error = error;
+        _sample = nil;
+        dispatch_semaphore_signal(_first);
+    }
+}
+- (BOOL)stop {
+    @synchronized(self) { _stopped = YES; _sample = nil; }
+    SCStream *stream = self.stream;
+    self.stream = nil;
+    if (!stream) return YES;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *failure;
+    [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+        failure = err;
+        dispatch_semaphore_signal(done);
+    }];
+    BOOL replied = waitFor(done);
+    [stream removeStreamOutput:self type:SCStreamOutputTypeScreen error:NULL];
+    return replied && (!failure || failure.code == SCStreamErrorAttemptToStopStreamState);
+}
+@end
+
+API_AVAILABLE(macos(14.0))
+static RdMacResult startCapture(CGWindowID wid, pid_t expectedPid, void **handle) {
     BOOL screenAllowed = CGPreflightScreenCaptureAccess();
     BOOL ownOnly = expectedPid == getpid() && !screenAllowed;
     if (!ownOnly && !screenAllowed)
@@ -494,53 +562,85 @@ static RdMacResult capture(CGWindowID wid, pid_t expectedPid) {
     c.showsCursor = NO;
     c.ignoreShadowsSingleWindow = YES;
     c.preservesAspectRatio = YES;
-    __block NSData *pixels;
-    __block uint32_t w = 0, h = 0;
-    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
-    [SCScreenshotManager
-        captureSampleBufferWithFilter:filter
-                        configuration:c
-                    completionHandler:^(CMSampleBufferRef sb, NSError *err) {
-                        failure = err;
-                        CVPixelBufferRef buf = sb ? CMSampleBufferGetImageBuffer(sb) : NULL;
-                        if (buf &&
-                            CVPixelBufferGetPixelFormatType(buf) == kCVPixelFormatType_32BGRA &&
-                            CVPixelBufferLockBaseAddress(buf, kCVPixelBufferLock_ReadOnly) ==
-                                kCVReturnSuccess) {
-                            size_t cols = CVPixelBufferGetWidth(buf),
-                                   rows = CVPixelBufferGetHeight(buf),
-                                   pitch = CVPixelBufferGetBytesPerRow(buf);
-                            const uint8_t *src = CVPixelBufferGetBaseAddress(buf);
-                            if (src && cols > 0 && rows > 0 && cols <= 16384 && rows <= 16384 &&
-                                pitch >= 4 * cols && cols * rows <= 64 * 1024 * 1024) {
-                                size_t tight = 4 * cols;
-                                NSMutableData *copy = [NSMutableData dataWithLength:tight * rows];
-                                for (size_t y = 0; y < rows; ++y)
-                                    memcpy((uint8_t *)copy.mutableBytes + y * tight,
-                                           src + y * pitch, tight);
-                                pixels = copy;
-                                w = (uint32_t)cols;
-                                h = (uint32_t)rows;
-                            }
-                            CVPixelBufferUnlockBaseAddress(buf, kCVPixelBufferLock_ReadOnly);
-                        }
-                        dispatch_semaphore_signal(ready);
-                    }];
-    if (!waitFor(ready))
-        return failed(@"ScreenCaptureKit screenshot timed out");
-    if (!pixels) {
-        if (failure.code == SCStreamErrorUserDeclined ||
-            failure.code == SCStreamErrorMissingEntitlements)
-            return status(2);
-        if (failure.code == SCStreamErrorNoCaptureSource)
-            return status(1);
-        return failed(failure.localizedDescription ?: @"No BGRA single-window image received");
+    c.queueDepth = 3;
+    c.minimumFrameInterval = CMTimeMake(1, 30);
+    RDWindowCapture *owner = [RDWindowCapture new];
+    owner.first = dispatch_semaphore_create(0);
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:c delegate:owner];
+    owner.stream = stream;
+    NSError *outputError = nil;
+    if (![stream addStreamOutput:owner type:SCStreamOutputTypeScreen
+            sampleHandlerQueue:dispatch_queue_create("kiteclef.window.capture", DISPATCH_QUEUE_SERIAL)
+            error:&outputError]) {
+        owner.stream = nil;
+        return failed(outputError.localizedDescription ?: @"Cannot open window capture");
     }
-    RdMacResult r = dataResult(pixels, 0);
-    r.width = w;
-    r.height = h;
-    r.stride = w * 4;
-    return r;
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    [stream startCaptureWithCompletionHandler:^(NSError *err) {
+        failure = err;
+        // A delayed start must not outlive a timed-out open.
+        @synchronized(owner) {
+            if (!err && owner.stopped) [stream stopCaptureWithCompletionHandler:^(NSError *unused){ (void)unused; }];
+        }
+        dispatch_semaphore_signal(started);
+    }];
+    if (!waitFor(started) || failure || !waitFor(owner.first)) {
+        [owner stop];
+        return failed(failure.localizedDescription ?: @"Window stream did not start");
+    }
+    *handle = (__bridge_retained void *)owner;
+    return status(0);
+}
+
+RdMacResult rd_mac_capture_frame(uint32_t wid, int32_t pid, void **handle) {
+    @autoreleasepool {
+        if (!handle) return status(3);
+        if (@available(macOS 14.0, *)) {
+            if (*handle == NULL) {
+                RdMacResult open = startCapture(wid, pid, handle);
+                if (open.status) return open;
+            }
+            if (pid != getpid() && !CGPreflightScreenCaptureAccess()) return status(2);
+            NSDictionary *row = findWindow(cgRows(), wid);
+            if (!row || owner(row) != pid) return status(1);
+            RDWindowCapture *capture = (__bridge RDWindowCapture *)*handle;
+            __attribute__((objc_precise_lifetime)) id sample;
+            @synchronized(capture) {
+                if (capture.error) return failed(capture.error.localizedDescription);
+                sample = capture.sample;
+            }
+            if (!sample) return failed(@"No window image received");
+            CVPixelBufferRef buf = CMSampleBufferGetImageBuffer((__bridge CMSampleBufferRef)sample);
+            if (!buf || CVPixelBufferGetPixelFormatType(buf) != kCVPixelFormatType_32BGRA ||
+                CVPixelBufferLockBaseAddress(buf,kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+                return failed(@"Invalid window image");
+            size_t cols = CVPixelBufferGetWidth(buf), rows = CVPixelBufferGetHeight(buf);
+            size_t pitch = CVPixelBufferGetBytesPerRow(buf), tight = 4 * cols;
+            const uint8_t *src = CVPixelBufferGetBaseAddress(buf);
+            RdMacResult r = status(4);
+            if (src && cols && rows && cols <= 16384 && rows <= 16384 &&
+                pitch >= tight && cols * rows <= 64 * 1024 * 1024) {
+                r.bytes = malloc(tight * rows);
+                if (r.bytes) {
+                    for (size_t y=0; y<rows; y++) memcpy((uint8_t *)r.bytes+y*tight,src+y*pitch,tight);
+                    r.status=0; r.width=(uint32_t)cols; r.height=(uint32_t)rows;
+                    r.stride=(uint32_t)tight; r.length=tight*rows;
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buf,kCVPixelBufferLock_ReadOnly);
+            return r;
+        }
+        return status(3);
+    }
+}
+int32_t rd_mac_capture_stop(void *handle) {
+    @autoreleasepool {
+        if (@available(macOS 14.0, *)) {
+            RDWindowCapture *owner = CFBridgingRelease(handle);
+            return !owner || [owner stop] ? 0 : 4;
+        }
+        return 3;
+    }
 }
 static RdMacResult launch(NSString *bundle) {
     if (!bundle.length)
@@ -580,9 +680,10 @@ RdMacResult rd_mac_window(int32_t op, uint32_t wid, int32_t pid, int64_t a, int6
             return list(selection);
         }
         if (op == 6) {
-            if (@available(macOS 14.0, *))
-                return capture(wid, pid);
-            return status(3);
+            void *handle = NULL;
+            RdMacResult result = rd_mac_capture_frame(wid, pid, &handle);
+            if (handle) rd_mac_capture_stop(handle);
+            return result;
         }
         if (op == 7)
             return launch(bundle ? [NSString stringWithUTF8String:bundle] : nil);

@@ -163,8 +163,8 @@ class _RemoteCardState extends State<_RemoteCard> {
                                   borderRadius: BorderRadius.circular(7),
                                   border: Border.all(color: hairline),
                                 ),
-                                child: Icon(
-                                  platformIcon(os),
+                                child: platformIcon(
+                                  os,
                                   color: online ? primary : faint,
                                   size: 15,
                                 ),

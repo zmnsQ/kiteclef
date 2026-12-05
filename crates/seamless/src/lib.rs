@@ -129,6 +129,13 @@ pub trait WindowBackend {
     ) -> Result<(), BackendError> {
         Err(BackendError::Unsupported)
     }
+    /// An exact live match allows capture to skip refreshing unrelated windows.
+    /// False falls back to the full inventory, including changed or revoked leases.
+    fn capture_window_unchanged(&mut self, _window: &NativeWindow) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+    /// Stop the native capture owned by this attachment, without closing its source window.
+    fn release_capture(&mut self, _id: u64) {}
     fn capture(&mut self, id: u64) -> Result<Frame, BackendError>;
     fn launch(&mut self, app: &AppTarget) -> Result<(), BackendError>;
 }

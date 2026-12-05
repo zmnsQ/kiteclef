@@ -95,6 +95,7 @@ def run(control, host_binary, files_only=False):
         for node in nodes:
             node.event("session.closed", lambda p: p["sid"] == session)
         print("Account-only files, mutual DTLS, no screen or input, two distinct default roots verified.")
+        account_tools.exercise_terminal(host, viewer, ids)
         if not files_only:
             account_tools.exercise(host, viewer, ids)
 

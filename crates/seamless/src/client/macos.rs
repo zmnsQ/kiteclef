@@ -208,8 +208,8 @@ impl NativeWindow {
             },
         )
     }
-    pub fn take_content_click(&self) -> Option<(f64, f64, crate::Viewport)> {
-        let mut v = [0.; 6];
+    pub fn take_content_event(&self) -> Option<(f64, f64, crate::Viewport, [f64; 2])> {
+        let mut v = [0.; 8];
         unsafe { rd_client_mac_take_click(self.0.as_ptr(), v.as_mut_ptr()) }.then_some((
             v[0],
             v[1],
@@ -219,6 +219,7 @@ impl NativeWindow {
                 w: v[4],
                 h: v[5],
             },
+            [v[6], v[7]],
         ))
     }
     /// RGB at the center of the window's rendered client area, for display diagnostics.

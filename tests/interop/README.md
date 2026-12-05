@@ -32,6 +32,8 @@ RD_SCREEN_HELPER=/tmp/rd-screen-helper scripts/e2e_m3.sh --case screen-window
 
 此用例需要 Screen Recording 权限和可用的 VideoToolbox H.264 硬件编码器。助手只捕获同一测试程序创建的动画 NSWindow，通过窗口 ID、进程 ID、可执行文件及标题确认归属，通过 ScreenCaptureKit 与 VideoToolbox 输出真实访问单元，经已批准的 SRTP 视频轨发送，Viewer 软件解码并呈现到屏外缓冲。该用例只授予 view，不启动音频。正常的 `--source screen` 入口采集主显示器而不是测试窗口。
 
+在已登录的 macOS 桌面上，给 `RD_SCREEN_HELPER` 指定待测应用内的 `rd-screen-helper`，再运行 `scripts/e2e_m3.sh --case capture-cleanup`。可用 `RD_TEST_NODE_DIR` 指定同一应用的 `Contents/Helpers` 目录。用例针对一个临时测试窗口建立三次会话，逐次解码画面，在正常断开、模拟系统停止通知和主控进程退出后，检查被控端报告断开时采集进程已经退出。此用例不操作系统菜单。
+
 ## 2026-12-01 Apple Silicon 本机观测
 
 实测表由同一次 `--require-turn --schema-check` 运行的第二个已批准会话生成。首帧从 Viewer 开始协商计至首个实际解码帧，包含审批与网络建立时间。FPS 从首个解码帧到最后一个独立帧计算，视频码率为接收轨上的 RTP 视频负载，RTT 来自实际提名候选对。两个进程的采样时刻与统计推送频率不同。

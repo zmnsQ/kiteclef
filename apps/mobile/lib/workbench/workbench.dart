@@ -640,7 +640,7 @@ class _WorkbenchState extends State<StreamWorkbench>
                 bottom: 10,
                 child: Text(
                   lastAction.isEmpty
-                      ? (padShown ? '试试摇杆与按键' : '单指点按 · 双指缩放')
+                      ? (padShown ? '试试摇杆与按键' : '单指点按 · 双指滚动或缩放 · 双指轻点右键')
                       : '$lastAction · $practiceCount',
                   style: const TextStyle(
                     fontSize: 11,

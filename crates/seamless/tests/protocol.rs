@@ -15,6 +15,8 @@ struct Desktop {
     actions: Vec<(u64, Operation)>,
     launches: usize,
     kill_on_capture: bool,
+    capture_stops: Vec<u64>,
+    inventory_denied: bool,
     fail_control: bool,
     presses: Vec<u64>,
 }
@@ -22,6 +24,9 @@ struct Desktop {
 struct TestBackend(Rc<RefCell<Desktop>>);
 impl WindowBackend for TestBackend {
     fn list(&mut self) -> Result<Vec<NativeWindow>, BackendError> {
+        if self.0.borrow().inventory_denied {
+            return Err(BackendError::PermissionDenied);
+        }
         Ok(self.0.borrow().windows.clone())
     }
     fn control(&mut self, id: u64, op: &Operation) -> Result<(), BackendError> {
@@ -59,6 +64,9 @@ impl WindowBackend for TestBackend {
     ) -> Result<(), BackendError> {
         self.0.borrow_mut().presses.push(window.id);
         Ok(())
+    }
+    fn release_capture(&mut self, id: u64) {
+        self.0.borrow_mut().capture_stops.push(id);
     }
     fn capture(&mut self, _: u64) -> Result<Frame, BackendError> {
         let mut d = self.0.borrow_mut();
@@ -432,4 +440,37 @@ fn background_control_needs_exact_application_grant_and_current_frame() {
         ControlError::PermissionDenied
     );
     assert_eq!(backend.0.borrow().presses.len(), 1);
+}
+
+#[test]
+fn teardown_releases_only_current_leases_even_after_inventory_permission_is_lost() {
+    let (backend, mut host) = setup();
+    let Success::Snapshot(snapshot) = ok(&mut host, 1, Command::List {}) else {
+        panic!()
+    };
+    let mut leases = Vec::new();
+    for (index, w) in snapshot.windows.iter().enumerate() {
+        let Success::Attached { binding, .. } = ok(
+            &mut host,
+            2 + index as u64,
+            Command::Attach {
+                window_id: w.window_id.clone(),
+            },
+        ) else {
+            panic!()
+        };
+        host.capture(&binding).unwrap();
+        leases.push(binding);
+    }
+    backend.0.borrow_mut().inventory_denied = true;
+    let mut stale = leases[0].clone();
+    stale.lease += 10;
+    assert!(host.detach(&stale).is_err());
+    assert!(backend.0.borrow().capture_stops.is_empty());
+    ok(&mut host, 4, Command::Detach(leases[0].clone()));
+    assert_eq!(backend.0.borrow().capture_stops.len(), 1);
+    drop(host);
+    let mut released = backend.0.borrow().capture_stops.clone();
+    released.sort_unstable();
+    assert_eq!(released, vec![49, 88]);
 }

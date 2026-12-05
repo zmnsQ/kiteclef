@@ -165,6 +165,7 @@ fn sck_captures_the_occluded_window_at_native_scale() {
     let mut backend = MacBackend::default();
     assert_eq!(f.cmd("cover"), "ok");
     f.settled_bounds(&mut backend);
+    assert_eq!(f.cmd("capture-cycle"), "stopped 3");
     let target = window(&mut backend, f.target);
     let cover = window(&mut backend, f.cover);
     assert_eq!(target.pid, f.pid);

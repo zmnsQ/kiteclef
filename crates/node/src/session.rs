@@ -16,6 +16,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::task::JoinSet;
 
 pub(super) struct Options {
+    pub capture_owner: mpsc::Sender<()>,
     pub capability: Option<Capability>,
     pub sid: Uuid,
     pub peer: Uuid,
@@ -303,12 +304,12 @@ impl Peer {
                     .context(phase)
             })??;
             connected = Some(pc.clone());
-            tokio::time::timeout_at(
-                deadline.into(),
-                self.live(pc.clone(), session, video, audio, commands, started),
-            )
-            .await
-            .context(Failure::Expired)?
+            tokio::select! {
+                _ = pc.wait_ended() => bail!("peer transport closed"),
+                outcome = tokio::time::timeout_at(
+                    deadline.into(), self.live(pc.clone(), session, video, audio, commands, started),
+                ) => outcome.context(Failure::Expired)?,
+            }
         }
         .await;
         if let Err(ref error) = result {
@@ -1459,12 +1460,24 @@ impl Peer {
         }
         if let Some(track) = video {
             let settings = office.capture.clone();
+            let capture_owner = self.opts.capture_owner.clone();
             let source = self.opts.source.clone();
             let tx = tx.clone();
             tasks.spawn(async move {
-                let result =
-                    rd_media::send_video(track, &source, settings, changes, requests, tx).await;
+                let result = rd_media::send_video_tracked(
+                    track,
+                    &source,
+                    settings,
+                    changes,
+                    requests,
+                    tx,
+                    Some(capture_owner),
+                )
+                .await;
                 result.map_err(|e| {
+                    if e.is::<rd_media::CaptureStopped>() {
+                        return e.context(Failure::SharingStopped);
+                    }
                     if e.chain().any(|cause| {
                         cause
                             .to_string()
@@ -1494,7 +1507,12 @@ impl Peer {
         let mut system_audio = JoinSet::new();
         if !(cfg!(target_os = "macos") && screen) {
             if let Some(track) = pending_audio.take() {
-                let task = rd_media::send_audio(track, screen, tx.clone());
+                let task = rd_media::send_audio_tracked(
+                    track,
+                    screen,
+                    tx.clone(),
+                    Some(self.opts.capture_owner.clone()),
+                );
                 if screen {
                     system_audio.spawn(task);
                 } else {
@@ -1583,6 +1601,7 @@ impl Peer {
                 signal=self.read() => bail!("unexpected in-session signal {}",signal?["type"]),
                 Some(done)=system_audio.join_next() => {
                     let detail = match done {
+                        Ok(Err(e)) if e.is::<rd_media::CaptureStopped>() => return Err(e.context(Failure::SharingStopped)),
                         Ok(Err(e)) => format!("{e:#}"),
                         Err(e) => e.to_string(),
                         Ok(Ok(())) => "system audio stream ended".into(),
@@ -1712,7 +1731,7 @@ impl Peer {
                     if k == "sent.video" {
                         office.bitrate.hot=m["hot_bitrate"].as_bool().unwrap_or(false);
                         if let Some(track) = pending_audio.take() {
-                            system_audio.spawn(rd_media::send_audio(track, screen, tx.clone()));
+                            system_audio.spawn(rd_media::send_audio_tracked(track, screen, tx.clone(), Some(self.opts.capture_owner.clone())));
                         }
                     }
                     match k.as_str() {

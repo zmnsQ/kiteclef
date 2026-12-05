@@ -54,7 +54,7 @@ void call(String id, String method, Map<String, dynamic> params) {
 
 配对索引按服务、账号、本机 UUID 和本机公钥隔离。Rust 在双方同意本场会话、Ed25519 签名与 DTLS 三方指纹验证通过、双方交换匹配的 `session.ready` 后写入对端公钥。设备列表和邀请均不会建立配对。已固定的公钥发生冲突时，出站 RPC 返回 `IDENTITY_MISMATCH`，入站邀请被拒绝并通知 `pairing.mismatch {device_id,sid}`。用户明确忘记旧配对后，下一次完整握手成功才会登记新公钥。旧单角色程序继续支持已有 JSON-RPC 调用。
 
-同一设备身份和信令连接最多同时承载四个会话，包括待审批邀请。桌面、文件、端口、融合各占一个名额。文件、端口、融合通过 `connect {peer_id,capability}` 独立发起，`capability` 分别为 `files`、`ports`、`seamless`。同类重复请求返回 `CONFLICT`。所有后续工具命令和 `disconnect` 携带各自的 `sid` 与 `generation`。关闭某个会话会保留其余会话，关闭接收入站仅结束本机作为 Host 的会话，注销会结束全部。支持单会话撤权的控制面可经已认证 WSS 发送 `session.revoked`。旧控制面仍可通过关闭 WSS 撤权。
+同一设备身份和信令连接最多同时承载五个会话，包括待审批邀请。桌面、文件、端口、融合、终端各占一个名额。文件、端口、融合、终端通过 `connect {peer_id,capability}` 独立发起，`capability` 分别为 `files`、`ports`、`seamless`、`terminal`。同类重复请求返回 `CONFLICT`。所有后续工具命令和 `disconnect` 携带各自的 `sid` 与 `generation`。关闭某个会话会保留其余会话，关闭接收入站仅结束本机作为 Host 的会话，注销会结束全部。支持单会话撤权的控制面可经已认证 WSS 发送 `session.revoked`。旧控制面仍可通过关闭 WSS 撤权。
 
 
 `session.invited` 提供本地 `role:"host"`、已验签的 `peer_id,peer_name,peer_key`、`sid`、`same_account`、`approval_policy` 与 `granted_scopes`。收到 `approval_policy:"auto"` 时，Rust 已按本机策略开启握手，UI 直接按此 SID 显示会话状态。`"ask"` 需要本机调用 `approve` 或 `decline`。自动允许时，系统拒绝输入权限会保留画面并通知双方仅可观看；采集预检失败则通过 `session.incoming_failed {sid,role,reason}` 提示本机并拒绝本次邀请。协助码邀请带 `grant_id` 和 `verification`。邀请超时、取消或关闭接收时，`session.invite_cancelled {sid,role,reason}` 通知 UI 清理审批框。`session.ready` 与 `session.closed` 都含本场本地角色。
@@ -234,11 +234,11 @@ Viewer 将当前屏幕的宽、高、帧率传给 `media.profile.request`。省�
 
 ### 同账号设备工具会话
 
-主控调用 `connect {peer_id, capability}`，其中 `capability` 为 `files`、`ports` 或 `seamless`。文件可通过 `scopes:["file.read"]` 或 `["file.write"]` 限定一个方向，省略时请求两个方向。连接在签名协商中使用空 `formats` 和该工具的精确授权；双端核对 DTLS 指纹并在 `session.ready.extensions` 中确认唯一服务。SDP 仅含 SCTP 数据通道。`session.invited` 和 `session.ready` 均带 `capability`，客户端据此打开该设备的工具页。早期控制面与客户端无法协商时，用户可更新后重试。
+主控调用 `connect {peer_id, capability}`，其中 `capability` 为 `files`、`ports`、`seamless` 或 `terminal`。终端须在被控端开启同账号终端访问。文件可通过 `scopes:["file.read"]` 或 `["file.write"]` 限定一个方向，省略时请求两个方向。连接在签名协商中使用空 `formats` 和该工具的精确授权；双端核对 DTLS 指纹并在 `session.ready.extensions` 中确认唯一服务。SDP 仅含 SCTP 数据通道。`session.invited` 和 `session.ready` 均带 `capability`，客户端据此打开该设备的工具页。早期控制面与客户端无法协商时，用户可更新后重试。
 
 本机 `incoming.get/set` 的 `account_capabilities` 是允许本机同账号设备访问的工具数组，默认三项开启。关闭本机被控或禁用指定工具后，现有对应的入站会话结束。`same_account_approval:"ask"` 保留每次人工审批。跨账号和访客继续使用带明确授权的常规协助会话。
 
-同一个已登录节点可同时运行一个远控桌面、一项文件传输、一项端口映射和一个融合桌面。各会话有独立的 `sid`。同一工具再次打开时，客户端复用该会话。关闭单个工具后，其余会话继续运行。退出账号会结束全部会话。
+同一个已登录节点可同时运行一个远控桌面、一项文件传输、一项端口映射、一个融合桌面和一个终端会话。各会话有独立的 `sid`。同一工具再次打开时，客户端复用该会话。关闭单个工具后，其余会话继续运行。退出账号会结束全部会话。
 
 同账号文件工具会列出两台电脑上实际存在的下载、文稿、桌面、图片、音乐和视频目录。两侧分别用 `fs.status {side}` 读取 `roots`，用 `fs.root.select {side,root_id,lease}` 选择书签，再以新租约执行 `fs.list` 或 `fs.copy`。书签名在目标电脑上解析。用户可以从本机另选共享目录。系统文件访问权限继续生效。
 

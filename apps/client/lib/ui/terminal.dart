@@ -143,7 +143,17 @@ class _TerminalConsoleState extends State<TerminalConsole>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     sub = widget.events.listen(event);
-    unawaited(run(refresh));
+    unawaited(
+      run(() async {
+        await refresh();
+        if (!mounted) return;
+        if (tabs.isEmpty) {
+          await create();
+        } else {
+          await attach(tabs.keys.first);
+        }
+      }),
+    );
   }
 
   @override

@@ -4,6 +4,7 @@ use std::fmt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Failure {
     ScreenPermission,
+    SharingStopped,
     Ice,
     Capture,
     Format,
@@ -13,6 +14,7 @@ pub(super) enum Failure {
 impl Failure {
     pub fn code(self) -> &'static str {
         match self {
+            Self::SharingStopped => "revoked",
             Self::ScreenPermission => "host_screen_permission",
             Self::Ice => "ice_failed",
             Self::Capture => "media_capture_failed",
@@ -23,6 +25,7 @@ impl Failure {
     }
     pub fn wire(self) -> &'static str {
         match self {
+            Self::SharingStopped => "revoked",
             Self::ScreenPermission | Self::Capture | Self::Format => "unsupported",
             Self::Ice | Self::Transport => "transport",
             Self::Expired => "expired",
@@ -71,6 +74,7 @@ mod tests {
                 "host_screen_permission",
                 "unsupported",
             ),
+            (Failure::SharingStopped, "revoked", "revoked"),
             (Failure::Capture, "media_capture_failed", "unsupported"),
             (Failure::Format, "format_mismatch", "unsupported"),
             (Failure::Ice, "ice_failed", "transport"),

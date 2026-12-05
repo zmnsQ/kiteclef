@@ -137,6 +137,7 @@ struct Active {
     relay_reply: relay::Reply,
     cmd: mpsc::Sender<Request>,
     task: JoinHandle<()>,
+    capture_done: mpsc::Receiver<()>,
 }
 impl Drop for Active {
     fn drop(&mut self) {
@@ -593,8 +594,10 @@ impl Node {
         let (relay_request, relay_reply) = relay::channel();
         self.remember_local_signal(relay_reply.id);
         let epoch = login.epoch;
+        let (capture_owner, capture_done) = mpsc::channel(1);
         let ctx = session::Peer::new(
             session::Options {
+                capture_owner,
                 capability,
                 sid,
                 peer,
@@ -632,6 +635,7 @@ impl Node {
                 signal: wire,
                 relay_reply,
                 cmd,
+                capture_done,
                 task,
             },
         );
@@ -656,6 +660,9 @@ impl Node {
         if let Some(mut a) = self.active.remove(&sid) {
             a.task.abort();
             let _ = (&mut a.task).await;
+            // Native window workers and helper reapers may outlive task cancellation.
+            // Their final sender drops only after the operating-system cleanup completes.
+            let _ = a.capture_done.recv().await;
             event(
                 "session.closed",
                 json!({"sid":sid,"generation":1,"role":a.role.name(),"capability":a.capability,
@@ -1652,6 +1659,7 @@ mod session_routes_tests {
             Some(Capability::Files),
             Some(Capability::Ports),
             Some(Capability::Seamless),
+            Some(Capability::Terminal),
         ] {
             let sid = Uuid::new_v4();
             assert!(node.slot_free(kind, None));
@@ -1674,7 +1682,7 @@ mod session_routes_tests {
             sessions.push((kind, sid));
         }
         node.expire_pending();
-        assert_eq!(node.pending.len(), 3);
+        assert_eq!(node.pending.len(), sessions.len() - 1);
         for (kind, sid) in sessions {
             assert_eq!(
                 node.pending.contains_key(&sid),

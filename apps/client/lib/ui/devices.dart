@@ -23,13 +23,53 @@ int compareDirectoryDevices(Obj a, Obj b) {
   );
 }
 
-IconData platformIcon(String? os) => switch (os) {
-  'macos' => Icons.laptop_mac,
-  'linux' => Icons.computer,
-  'windows' => Icons.desktop_windows_outlined,
-  'android' || 'ios' => Icons.smartphone_outlined,
-  _ => Icons.devices_outlined,
-};
+Widget platformIcon(String? os, {double size = 24, Color? color}) {
+  if (os == 'windows') {
+    return Builder(
+      builder: (context) {
+        final fill = color ?? IconTheme.of(context).color ?? Colors.black;
+        final tile = size * .39;
+        Widget row() => Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox.square(
+              dimension: tile,
+              child: ColoredBox(color: fill),
+            ),
+            SizedBox(width: size * .07),
+            SizedBox.square(
+              dimension: tile,
+              child: ColoredBox(color: fill),
+            ),
+          ],
+        );
+        return SizedBox.square(
+          dimension: size,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              row(),
+              SizedBox(height: size * .07),
+              row(),
+            ],
+          ),
+        );
+      },
+    );
+  }
+  return Icon(
+    switch (os) {
+      'macos' => Icons.apple,
+      'android' => Icons.android,
+      'linux' => Icons.computer,
+      'ios' => Icons.smartphone_outlined,
+      _ => Icons.devices_outlined,
+    },
+    size: size,
+    color: color,
+  );
+}
+
 String shareActionLabel(String? os) => switch (os) {
   'android' => '查看手机屏幕',
   'ios' => '查看共享应用',
@@ -626,8 +666,8 @@ class _DeviceDetails extends StatelessWidget {
                 : '正在连接 $name',
             actionLabel: '断开所有远控',
             onAction: () {
-              if (session != null && sameSession()) {
-                action(context, d.disconnect);
+              if (session != null && sameSession() && sessionPeer != null) {
+                action(context, () => d.stopSharingWith(sessionPeer));
               }
             },
           )
@@ -805,8 +845,6 @@ Future<void> showPair(
       ? Set<String>.from(grant['scopes'] as List)
       : capability != null
       ? capabilityScopes[capability]!
-      : tool == 'terminal'
-      ? {'view', 'terminal'}
       : const {'watch', 'usb', 'gaming'}.contains(tool)
       ? {'view'}
       : {'view', 'audio', 'input'};

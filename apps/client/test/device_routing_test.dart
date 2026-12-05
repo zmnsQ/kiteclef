@@ -22,6 +22,9 @@ class _RoutingDesk extends PairDesk {
 
   final wakes = <String>[];
   final disconnects = <String?>[];
+  final related = <_RoutingDesk>[];
+  @override
+  List<_RoutingDesk> get toolSessions => related;
   @override
   Future<void> wake(String device) async => wakes.add(device);
   @override
@@ -29,6 +32,53 @@ class _RoutingDesk extends PairDesk {
 }
 
 void main() {
+  test(
+    'stop sharing ends desktop and seamless only for the chosen peer',
+    () async {
+      _RoutingDesk active(String peer, String? cap, String sid) =>
+          _RoutingDesk()
+            ..peer = peer
+            ..sid = sid
+            ..sessionCapability = cap;
+      final desk = active(peerId, null, 'screen');
+      final window = active(peerId, 'seamless', 'window');
+      final files = active(peerId, 'files', 'files');
+      final other = active(_second, 'seamless', 'other');
+      desk.related.addAll([window, files, other]);
+      await desk.stopSharingWith(peerId);
+      expect(desk.disconnects, ['screen']);
+      expect(window.disconnects, ['window']);
+      expect(files.disconnects, isEmpty);
+      expect(other.disconnects, isEmpty);
+      for (final d in [desk, window, files, other]) {
+        d.dispose();
+      }
+    },
+  );
+  testWidgets('device badges use platform marks at sidebar size', (t) async {
+    await layout(
+      t,
+      Row(
+        children: [
+          platformIcon('macos', size: 19),
+          platformIcon('android', size: 19),
+          KeyedSubtree(
+            key: const Key('windows-mark'),
+            child: platformIcon('windows', size: 19),
+          ),
+        ],
+      ),
+    );
+    expect(find.byIcon(Icons.apple), findsOneWidget);
+    expect(find.byIcon(Icons.android), findsOneWidget);
+    final windows = find.byKey(const Key('windows-mark'));
+    expect(t.getSize(windows), const Size.square(19));
+    expect(
+      find.descendant(of: windows, matching: find.byType(ColoredBox)),
+      findsNWidgets(4),
+    );
+  });
+
   testWidgets('device window can be raised while the first frame is pending', (
     t,
   ) async {
@@ -205,7 +255,7 @@ void main() {
       );
     }
 
-    await choose('terminal', 'terminal', {'view', 'terminal'});
+    await choose('terminal', 'terminal', {'terminal'});
     await choose('ports', 'ports', {'ports'});
     await t.tap(find.byTooltip('更多设备功能'));
     await t.pumpAndSettle();

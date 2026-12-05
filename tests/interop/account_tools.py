@@ -88,6 +88,36 @@ def exercise_windows(host, viewer, ids, connect, closed):
         print("Default and remembered app catalogs rendered the selected green fixture window.")
 
 
+def exercise_terminal(host, viewer, ids):
+    policy = host.rpc("incoming.get", {})
+    original = policy["account_capabilities"]
+    assert "terminal" not in original
+    def invite():
+        return viewer.rpc("connect", {"peer_id": ids[0], "capability": "terminal"})["sid"]
+    refused = invite()
+    viewer.event("session.closed", lambda p: p["sid"] == refused)
+    host.rpc("incoming.set", {"account_capabilities": [*original, "terminal"]})
+    try:
+        sid = invite()
+        session = {"sid": sid, "generation": 1}
+        invited = host.event("session.invited", lambda p: p["sid"] == sid)
+        assert invited["same_account"] and invited["approval_policy"] == "auto"
+        for ready in m3.secure(host, viewer, sid, with_ready=True):
+            assert ready["extensions"] == ["rd.term.v1"] and ready["scopes"] == ["terminal"]
+        tab = viewer.rpc("terminal.open", session)["term"]
+        binding = dict(session, term_id=tab["term_id"])
+        viewer.rpc("terminal.attach", binding)
+        viewer.event("terminal.output", lambda p: p["term_id"] == tab["term_id"] and p["data"])
+        assert viewer.rpc("input.key", dict(session, usage=4, down=True), error=True)
+        viewer.rpc("terminal.close", binding)
+        viewer.rpc("disconnect", session)
+        for node in (host, viewer):
+            node.event("session.closed", lambda p: p["sid"] == sid)
+        print("Account terminal: host preference enforced, no per-visit approval, PTY output received.")
+    finally:
+        host.rpc("incoming.set", {"account_capabilities": original})
+
+
 def exercise(host, viewer, ids):
     def connect(tool, manual=False):
         sid = viewer.rpc("connect", {"peer_id": ids[0], "capability": tool})["sid"]

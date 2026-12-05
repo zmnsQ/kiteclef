@@ -76,6 +76,7 @@ pub(super) fn channels(feature: &str) -> &'static [&'static str] {
 }
 
 struct FeatureContext {
+    capture_owner: Option<mpsc::Sender<()>>,
     sid: Uuid,
     peer: Uuid,
     host: bool,
@@ -163,6 +164,8 @@ impl Features {
             }
             let (tx, rx) = mpsc::channel(24);
             let ctx = FeatureContext {
+                capture_owner: (name == "rd.seamless.v1" && host)
+                    .then(|| opts.capture_owner.clone()),
                 sid: opts.sid,
                 peer: opts.peer,
                 host,

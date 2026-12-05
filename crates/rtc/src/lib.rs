@@ -146,6 +146,7 @@ struct ReadyChannels {
 struct Handler {
     gathered_tx: watch::Sender<bool>,
     connected_tx: watch::Sender<bool>,
+    ended_tx: watch::Sender<bool>,
     tracks: mpsc::UnboundedSender<Arc<dyn TrackRemote>>,
     candidates: mpsc::UnboundedSender<Option<String>>,
     incoming: Arc<Mutex<HashMap<String, Arc<dyn DataChannel>>>>,
@@ -172,6 +173,11 @@ impl PeerConnectionEventHandler for Handler {
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         if state == RTCPeerConnectionState::Connected {
             let _ = self.connected_tx.send(true);
+        } else if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            self.ended_tx.send_replace(true);
         }
     }
 
@@ -430,6 +436,7 @@ pub struct RtcEngine {
     pc: Arc<dyn PeerConnection>,
     gathered_rx: watch::Receiver<bool>,
     connected_rx: watch::Receiver<bool>,
+    ended_rx: watch::Receiver<bool>,
     channels: Arc<Mutex<HashMap<String, Arc<dyn DataChannel>>>>,
     connect_timeout: Duration,
 }
@@ -475,6 +482,7 @@ impl RtcEngine {
         let (candidates, candidates_rx) = mpsc::unbounded_channel();
         let (gathered_tx, gathered_rx) = watch::channel(false);
         let (connected_tx, connected_rx) = watch::channel(false);
+        let (ended_tx, ended_rx) = watch::channel(false);
         let channels = Arc::new(Mutex::new(HashMap::new()));
         let ready = Arc::new(Mutex::new(ReadyChannels {
             base_only,
@@ -486,6 +494,7 @@ impl RtcEngine {
             candidates,
             gathered_tx,
             connected_tx,
+            ended_tx,
             incoming: channels.clone(),
         });
         let runtime = default_runtime().ok_or_else(|| anyhow!("webrtc runtime not available"))?;
@@ -543,6 +552,7 @@ impl RtcEngine {
             pc: Arc::new(pc),
             gathered_rx,
             connected_rx,
+            ended_rx,
             channels,
             connect_timeout: config.connect_timeout,
         })
@@ -750,6 +760,12 @@ impl RtcEngine {
         };
         self.pc.add_ice_candidate(init).await?;
         Ok(())
+    }
+
+    /// Terminal transport loss also ends capture when signaling cannot deliver a close.
+    pub async fn wait_ended(&self) {
+        let mut state = self.ended_rx.clone();
+        let _ = state.wait_for(|ended| *ended).await;
     }
 
     pub async fn wait_connected(&self) -> Result<()> {

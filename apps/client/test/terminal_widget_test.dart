@@ -103,10 +103,11 @@ void main() {
       }
 
       await pump('first');
-      expect(find.text('暂无终端标签'), findsOneWidget);
-      expect(calls.map((e) => e.m), ['terminal.list']);
-      await t.tap(find.byKey(const Key('terminal-new')));
-      await t.pump();
+      expect(calls.map((e) => e.m).take(3), [
+        'terminal.list',
+        'terminal.open',
+        'terminal.attach',
+      ]);
       expect(find.text('回显演示 · 运行中'), findsOneWidget);
       final first = tabs.keys.single;
       final bytes = utf8.encode('\x1b[31m红\x1b[0mZ');
@@ -188,9 +189,7 @@ void main() {
       expect(find.textContaining('550e8400'), findsNothing);
       await pump('reauthorized');
       expect(find.text('标签 1'), findsOneWidget);
-      expect(find.byType(vt.TerminalView), findsNothing);
-      await t.tap(find.text('标签 1'));
-      await t.pump();
+      expect(find.byType(vt.TerminalView), findsOneWidget);
       expect(calls.where((x) => x.m == 'terminal.data'), hasLength(1));
       expect(
         calls

@@ -35,6 +35,8 @@ extern "C" {
         selected: *mut *mut c_void,
     ) -> NativeResult;
     fn rd_mac_release_field(field: *mut c_void);
+    fn rd_mac_capture_frame(window: u32, pid: i32, handle: *mut *mut c_void) -> NativeResult;
+    fn rd_mac_capture_stop(handle: *mut c_void) -> i32;
     fn rd_mac_free(bytes: *mut c_void);
 }
 
@@ -79,9 +81,20 @@ impl Drop for SelectedField {
 }
 
 #[derive(Default)]
+struct CaptureStream(*mut c_void);
+impl Drop for CaptureStream {
+    fn drop(&mut self) {
+        if !self.0.is_null() && unsafe { rd_mac_capture_stop(self.0) } != 0 {
+            eprintln!("ScreenCaptureKit did not confirm window capture stop");
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct MacBackend {
     // Refuse unlisted handles. Revalidate their host process for every operation.
     owners: HashMap<u64, i32>,
+    captures: HashMap<u64, CaptureStream>,
     fields: HashMap<u64, SelectedField>,
 }
 
@@ -109,7 +122,8 @@ impl MacBackend {
             .get(&window.id)
             .filter(|field| &field.frame == frame && field.point == point)
             .map_or(ptr::null_mut(), |field| field.handle.as_ptr());
-        if !is_press && previous.is_null() {
+        if matches!(action, crate::protocol::BackgroundAction::SetText { .. }) && previous.is_null()
+        {
             return Err(BackendError::Unsupported);
         }
         let mut field = ptr::null_mut();
@@ -158,9 +172,31 @@ impl MacBackend {
         let result = unsafe { rd_mac_window(8, 0, 0, 0, 0, query.as_ptr()) }.check()?;
         self.inventory(result)
     }
+    pub fn capture_window_matches(
+        &self,
+        window: &NativeWindow,
+        account: bool,
+    ) -> Result<bool, BackendError> {
+        let query = CString::new(
+            serde_json::json!({
+                "window_id":window.id, "pids":[window.pid], "account_windows":account
+            })
+            .to_string(),
+        )
+        .map_err(|_| BackendError::Unsupported)?;
+        let result = unsafe { rd_mac_window(8, 0, 0, 0, 0, query.as_ptr()) }.check()?;
+        let windows: Vec<NativeWindow> = serde_json::from_slice(result.bytes())
+            .map_err(|e| BackendError::Failed(e.to_string()))?;
+        Ok(windows.as_slice() == std::slice::from_ref(window))
+    }
     fn inventory(&mut self, result: NativeResult) -> Result<Vec<NativeWindow>, BackendError> {
         let windows: Vec<NativeWindow> = serde_json::from_slice(result.bytes())
             .map_err(|e| BackendError::Failed(format!("Invalid macOS window list: {e}")))?;
+        self.captures.retain(|id, _| {
+            windows
+                .iter()
+                .any(|w| w.id == *id && self.owners.get(id) == Some(&(w.pid as i32)))
+        });
         self.owners = windows.iter().map(|w| (w.id, w.pid as i32)).collect();
         self.fields.retain(|id, _| self.owners.contains_key(id));
         Ok(windows)
@@ -196,7 +232,12 @@ impl WindowBackend for MacBackend {
 
     fn capture(&mut self, id: u64) -> Result<Frame, BackendError> {
         let (window, pid) = self.address(id)?;
-        let result = unsafe { rd_mac_window(6, window, pid, 0, 0, ptr::null()) }.check()?;
+        let stream = self.captures.entry(id).or_default();
+        let result = unsafe { rd_mac_capture_frame(window, pid, &mut stream.0) }.check();
+        if result.is_err() {
+            self.release_capture(id);
+        }
+        let result = result?;
         let frame = Frame {
             width: result.width,
             height: result.height,
@@ -205,6 +246,11 @@ impl WindowBackend for MacBackend {
         };
         frame.validate()?;
         Ok(frame)
+    }
+
+    fn release_capture(&mut self, id: u64) {
+        self.captures.remove(&id);
+        self.fields.remove(&id);
     }
 
     fn launch(&mut self, app: &AppTarget) -> Result<(), BackendError> {

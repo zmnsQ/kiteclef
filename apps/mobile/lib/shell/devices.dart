@@ -10,6 +10,40 @@ bool isDesktopTarget(Object? platform) =>
 bool _mobileTarget(Object? platform) =>
     const {'android', 'ios'}.contains(platform);
 
+Widget _deviceMark(Object? platform) {
+  if (platform == 'windows') {
+    return SizedBox.square(
+      dimension: 17,
+      child: Center(
+        child: SizedBox.square(
+          dimension: 15,
+          child: Wrap(
+            spacing: 1,
+            runSpacing: 1,
+            children: List.filled(
+              4,
+              const SizedBox.square(
+                dimension: 7,
+                child: ColoredBox(color: muted),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+  return Icon(
+    switch (platform) {
+      'macos' => Icons.apple,
+      'android' => Icons.android,
+      'ios' => Icons.smartphone_outlined,
+      _ => Icons.devices_outlined,
+    },
+    size: 17,
+    color: muted,
+  );
+}
+
 class DevicesPage extends StatefulWidget {
   const DevicesPage({
     super.key,
@@ -198,11 +232,7 @@ class _DevicesState extends State<DevicesPage> {
                           Row(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              const Icon(
-                                Icons.devices_outlined,
-                                size: 17,
-                                color: muted,
-                              ),
+                              _deviceMark(d['platform']),
                               const SizedBox(width: 6),
                               Text(
                                 platformName(d['platform']),

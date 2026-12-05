@@ -9,6 +9,7 @@ pub(super) enum Capability {
     Files,
     Ports,
     Seamless,
+    Terminal,
 }
 impl Capability {
     pub fn defaults() -> Vec<Self> {
@@ -18,6 +19,7 @@ impl Capability {
         match self {
             Self::Files => vec!["file.read", "file.write"],
             Self::Ports => vec!["ports"],
+            Self::Terminal => vec!["terminal"],
             Self::Seamless => vec!["seamless"],
         }
         .into_iter()
@@ -39,6 +41,7 @@ impl Capability {
             return Ok(Some(Self::Files));
         }
         match scopes {
+            [s] if s == "terminal" => Ok(Some(Self::Terminal)),
             [s] if s == "ports" => Ok(Some(Self::Ports)),
             [s] if s == "seamless" => Ok(Some(Self::Seamless)),
             _ => bail!("FORBIDDEN: invalid dedicated session scopes"),
@@ -48,6 +51,7 @@ impl Capability {
         match self {
             Self::Files => "files",
             Self::Ports => "ports",
+            Self::Terminal => "rd.term.v1",
             Self::Seamless => "rd.seamless.v1",
         }
     }
@@ -156,7 +160,11 @@ mod tests {
     use super::*;
     #[test]
     fn each_tool_accepts_only_its_own_signed_scopes() {
-        for tool in Capability::defaults() {
+        assert!(!Capability::defaults().contains(&Capability::Terminal));
+        for tool in Capability::defaults()
+            .into_iter()
+            .chain([Capability::Terminal])
+        {
             assert_eq!(Capability::from_scopes(&tool.scopes()).unwrap(), Some(tool));
         }
         assert_eq!(
@@ -165,7 +173,7 @@ mod tests {
         );
         for scopes in [
             vec![],
-            vec!["terminal"],
+            vec!["terminal", "ports"],
             vec!["ports", "view"],
             vec!["seamless", "file.write"],
         ] {

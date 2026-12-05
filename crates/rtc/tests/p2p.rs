@@ -72,7 +72,11 @@ async fn local_p2p_data_channels_and_certificates() {
         offer_fp
     );
 
-    a.close().await.ok();
+    a.close().await.expect("local close");
+    // ICE gives a disconnected path 25 seconds to recover after the initial 5-second timeout.
+    tokio::time::timeout(Duration::from_secs(38), b.wait_ended())
+        .await
+        .expect("closing the peer must notify the surviving session");
     b.close().await.ok();
 }
 

@@ -246,6 +246,7 @@ export function bindInput(
     if (multi && points.size !== 2) return;
     const now = multi ? center() : p;
     if (!moved && distance(start, now) <= 6) return;
+    if (!moved && multi && mode === "direct" && !absolute(start)) return;
     moved = true;
     if (multi) {
       wheel((last.x - now.x) / 24, (last.y - now.y) / 24);

@@ -165,7 +165,18 @@ impl EncoderControl {
         Ok(())
     }
 }
+/// ScreenCaptureKit ended the share at the local user's or operating system's request.
+#[derive(Debug)]
+pub struct CaptureStopped;
+impl std::fmt::Display for CaptureStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("screen sharing stopped by the host")
+    }
+}
+impl std::error::Error for CaptureStopped {}
+
 pub struct ScreenSource {
+    cleanup: Option<mpsc::Sender<()>>,
     control: Option<EncoderControl>,
     child: Option<Child>,
     out: Option<ChildStdout>,
@@ -176,7 +187,33 @@ pub struct ScreenSource {
     reaped: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl ScreenSource {
+    async fn classify_pipe_end(&mut self, error: anyhow::Error) -> anyhow::Error {
+        // stdout can reach EOF just before waitpid reports the helper's exit.
+        if cfg!(target_os = "macos")
+            && error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+        {
+            if let Some(child) = self.child.as_mut() {
+                match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+                    Ok(Ok(status)) if status.code() == Some(77) => {
+                        return error.context(CaptureStopped)
+                    }
+                    Err(_) | Ok(Err(_)) => return error.context(CaptureStopped),
+                    _ => {}
+                }
+            }
+        }
+        error
+    }
     pub async fn open(audio: bool, settings: &CaptureSettings) -> Result<Self> {
+        Self::open_tracked(audio, settings, None).await
+    }
+    async fn open_tracked(
+        audio: bool,
+        settings: &CaptureSettings,
+        cleanup: Option<mpsc::Sender<()>>,
+    ) -> Result<Self> {
         let mut command = Command::new(desktop::helper()?);
         if cfg!(any(windows, target_os = "macos")) {
             command
@@ -236,14 +273,31 @@ impl ScreenSource {
                 }
             });
         }
-        let mut out = child.stdout.take().context("screen helper stdout")?;
+        let out = child.stdout.take().context("screen helper stdout")?;
+        let mut source = Self {
+            control: None,
+            child: Some(child),
+            out: Some(out),
+            cleanup,
+            timed: false,
+            measured: false,
+            capture_timing: false,
+            expected_size: (p.width, p.height),
+            reaped: None,
+        };
         let mut magic = [0; 4];
         // The Windows sidecar trials the chosen hardware encoder before emitting
         // its first PES. Allow its 12-second adapter-selection budget to finish.
         let startup = if cfg!(windows) && !audio { 20 } else { 6 };
-        tokio::time::timeout(Duration::from_secs(startup), out.read_exact(&mut magic))
-            .await
-            .context("screen permission or startup timeout")??;
+        let header = tokio::time::timeout(
+            Duration::from_secs(startup),
+            source.out.as_mut().unwrap().read_exact(&mut magic),
+        )
+        .await
+        .context("screen permission or startup timeout")?;
+        if let Err(e) = header {
+            return Err(source.classify_pipe_end(e.into()).await);
+        }
         ensure!(
             if audio {
                 &magic == b"RDA1"
@@ -252,23 +306,22 @@ impl ScreenSource {
             },
             "screen capture unavailable"
         );
-        Ok(Self {
-            timed: &magic != b"RDS1" && !audio,
-            measured: matches!(&magic, b"RDS3" | b"RDS4" | b"RDS5"),
-            capture_timing: matches!(&magic, b"RDS4" | b"RDS5"),
-            control: if &magic == b"RDS5" {
-                Some(EncoderControl {
-                    input: child.stdin.take().context("missing encoder control")?,
-                    replies,
-                })
-            } else {
-                None
-            },
-            expected_size: (p.width, p.height),
-            reaped: None,
-            child: Some(child),
-            out: Some(out),
-        })
+        source.timed = &magic != b"RDS1" && !audio;
+        source.measured = matches!(&magic, b"RDS3" | b"RDS4" | b"RDS5");
+        source.capture_timing = matches!(&magic, b"RDS4" | b"RDS5");
+        if &magic == b"RDS5" {
+            source.control = Some(EncoderControl {
+                input: source
+                    .child
+                    .as_mut()
+                    .unwrap()
+                    .stdin
+                    .take()
+                    .context("missing encoder control")?,
+                replies,
+            });
+        }
+        Ok(source)
     }
 }
 impl Drop for ScreenSource {
@@ -279,7 +332,9 @@ impl Drop for ScreenSource {
         // EOF asks the helper to stop its ScreenCaptureKit stream and invalidate
         // VideoToolbox before the process exits. Keep draining to unblock an
         // encoder callback already writing its final access unit.
+        drop(self.control.take());
         drop(child.stdin.take());
+        let cleanup = self.cleanup.take();
         let reaped = self.reaped.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -289,8 +344,10 @@ impl Drop for ScreenSource {
                 })
                 .await;
                 if joined.is_err() {
-                    let _ = child.kill().await;
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
                 }
+                drop(cleanup);
                 if let Some(reaped) = reaped {
                     let _ = reaped.send(());
                 }
@@ -488,8 +545,11 @@ impl LiveScreen {
             let _ = reaped.await;
         }
     }
-    async fn start(settings: &CaptureSettings) -> Result<(Self, CapturedFrame)> {
-        let mut source = ScreenSource::open(false, settings).await?;
+    async fn start(
+        settings: &CaptureSettings,
+        cleanup: Option<mpsc::Sender<()>>,
+    ) -> Result<(Self, CapturedFrame)> {
+        let mut source = ScreenSource::open_tracked(false, settings, cleanup).await?;
         let first = tokio::time::timeout(Duration::from_secs(6), source.capture(1))
             .await
             .context("no first frame from new display/encoder")
@@ -497,6 +557,7 @@ impl LiveScreen {
         let first = match first {
             Ok(frame) => frame,
             Err(error) => {
+                let error = source.classify_pipe_end(error).await;
                 // Reap a failed candidate before the caller can start the old
                 // stream again. Otherwise the failed SCStream can tear down
                 // the replacement as its process finishes shutting down.
@@ -517,11 +578,7 @@ impl LiveScreen {
                 pulled += 1;
                 let mut next = source.capture(pulled).await;
                 if let Err(error) = next {
-                    let status = source
-                        .child
-                        .as_mut()
-                        .and_then(|c| c.try_wait().ok().flatten());
-                    next = Err(error.context(format!("native capture ended (child {status:?})")));
+                    next = Err(source.classify_pipe_end(error).await);
                 }
                 let failed = next.is_err();
                 if out.send(next).await.is_err() || failed {
@@ -556,10 +613,21 @@ fn adaptive_capture_fps(negotiated: u32, bitrate: u32) -> u32 {
 pub async fn send_video(
     track: Track,
     source: &str,
+    settings: CaptureSettings,
+    changes: mpsc::Receiver<SwitchCapture>,
+    requests: mpsc::Receiver<()>,
+    tx: mpsc::Sender<Value>,
+) -> Result<()> {
+    send_video_tracked(track, source, settings, changes, requests, tx, None).await
+}
+pub async fn send_video_tracked(
+    track: Track,
+    source: &str,
     mut settings: CaptureSettings,
     mut changes: mpsc::Receiver<SwitchCapture>,
     mut requests: mpsc::Receiver<()>,
     tx: mpsc::Sender<Value>,
+    cleanup: Option<mpsc::Sender<()>>,
 ) -> Result<()> {
     if source != "screen" {
         ensure!(source == "synthetic", "unknown source");
@@ -567,7 +635,7 @@ pub async fn send_video(
     }
     let pt = track.payload_type().await?;
     let nominal_frame_time = Duration::from_nanos(1_000_000_000 / u64::from(settings.profile.fps));
-    let (mut initial, first) = LiveScreen::start(&settings).await?;
+    let (mut initial, first) = LiveScreen::start(&settings, cleanup.clone()).await?;
     let initial_rate = settings.profile.bitrate;
     let mut pacer = VideoPacer::new(&track, pt)?;
     pacer
@@ -634,10 +702,11 @@ pub async fn send_video(
                 // encoder before starting the replacement. settings is committed
                 // only on the first new AU; a failed replacement restores it.
                 let previous=if cfg!(target_os="macos"){active.take()}else{None};
+                let capture_owner = cleanup.clone();
                 starters.spawn(async move {
                     if let Some(previous)=previous {previous.stop().await;}
 
-                    let stream = LiveScreen::start(&change.settings).await;
+                    let stream = LiveScreen::start(&change.settings, capture_owner).await;
                     (change.settings,change.automatic,Some(change.reply),stream)
                 });
                 continue;
@@ -665,11 +734,13 @@ pub async fn send_video(
                         first
                     }
                     Err(error) => {
+                        if error.is::<CaptureStopped>() { return Err(error); }
                         if let Some(reply) = reply {
                             let _ = reply.send(Err(error));
                             if active.is_none() {
                                 let restore=settings.clone();
-                                starters.spawn(async move {let stream=LiveScreen::start(&restore).await;(restore,automatic,None,stream)});
+                                let capture_owner = cleanup.clone();
+                starters.spawn(async move {let stream=LiveScreen::start(&restore, capture_owner).await;(restore,automatic,None,stream)});
                             }
                         }
                         continue;
@@ -681,7 +752,11 @@ pub async fn send_video(
                     data
                 } else {
                     active = None;
-                    let reason=frame.and_then(Result::err).map_or_else(||"capture reader closed".into(),|e|e.to_string());
+                    let reason = match frame.and_then(Result::err) {
+                        Some(e) if e.is::<CaptureStopped>() => return Err(e),
+                        Some(e) => e.to_string(),
+                        None => "capture reader closed".into(),
+                    };
                     let _ = tx.try_send(json!({"event":"source_lost","display_id":settings.display,"reason":reason}));
                     retry.reset();
                     continue;
@@ -690,8 +765,9 @@ pub async fn send_video(
             _ = retry.tick(), if active.is_none() && starters.is_empty() => {
                 // A removed display never authorizes sharing a different desktop.
                 let same = settings.clone();
+                let capture_owner = cleanup.clone();
                 starters.spawn(async move {
-                    let stream = LiveScreen::start(&same).await;
+                    let stream = LiveScreen::start(&same, capture_owner).await;
                     (same,automatic,None,stream)
                 });
                 continue;
@@ -745,24 +821,35 @@ async fn stream_video(
     Ok(())
 }
 pub async fn send_audio(track: Track, screen: bool, tx: mpsc::Sender<Value>) -> Result<()> {
+    send_audio_tracked(track, screen, tx, None).await
+}
+pub async fn send_audio_tracked(
+    track: Track,
+    screen: bool,
+    tx: mpsc::Sender<Value>,
+    cleanup: Option<mpsc::Sender<()>>,
+) -> Result<()> {
     let pt = track.payload_type().await?;
     let mut enc = opus::Encoder::new(48000, opus::Channels::Mono, opus::Application::Audio)?;
     let mut ticker = tokio::time::interval(Duration::from_millis(20));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut system = if screen {
-        Some(ScreenSource::open(true, &CaptureSettings::default()).await?)
+        Some(ScreenSource::open_tracked(true, &CaptureSettings::default(), cleanup).await?)
     } else {
         None
     };
     for n in 0u64.. {
         let pcm = if let Some(system) = system.as_mut() {
             let mut data = [0u8; 1920];
-            system
+            let read = system
                 .out
                 .as_mut()
                 .context("screen audio closed")?
                 .read_exact(&mut data)
-                .await?;
+                .await;
+            if let Err(e) = read {
+                return Err(system.classify_pipe_end(e.into()).await);
+            }
             data.chunks_exact(2)
                 .map(|b| i16::from_le_bytes([b[0], b[1]]))
                 .collect()

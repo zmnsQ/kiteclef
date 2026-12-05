@@ -3,7 +3,7 @@
 from urllib.parse import urlparse
 
 RELEASE = "https://github.com/zmnsQ/kiteclef/releases"
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 TAG = f"v{VERSION}"
 PACKAGES = [
     "macos-universal.dmg", "android-arm64-v8a-release.apk", "android-universal-release.apk",

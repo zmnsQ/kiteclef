@@ -159,7 +159,8 @@ test("both modes scroll by whole lines and a two-finger scroll never clicks", (t
     f.pointer("move", 2, 135, 104);
     f.pointer("up", 1, 80, 104);
     f.pointer("up", 2, 135, 104);
-    assert.deepEqual(inputs(f), [["input.wheel", { dx: 0, dy: 1 }]]);
+    const atTouch = mode === "direct" ? [["input.absolute", { x: .4875, y: .6 }]] : [];
+    assert.deepEqual(inputs(f), [...atTouch, ["input.wheel", { dx: 0, dy: 1 }]]);
     assert.equal(f.frames[0].label, "rd.ctrl.v1");
   }
 });

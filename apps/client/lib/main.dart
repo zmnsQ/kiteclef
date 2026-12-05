@@ -844,12 +844,23 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
                                           },
                                         ),
                                         IconButton(
-                                          tooltip: '断开工具连接',
-                                          onPressed: session.sid == null
+                                          tooltip:
+                                              session.sessionCapability ==
+                                                  'seamless'
+                                              ? '结束与此设备的屏幕共享'
+                                              : '断开工具连接',
+                                          onPressed:
+                                              session.sid == null &&
+                                                  !session.connecting
                                               ? null
                                               : () => action(
                                                   context,
-                                                  session.disconnect,
+                                                  session.sessionCapability ==
+                                                          'seamless'
+                                                      ? () => d.stopSharingWith(
+                                                          session.peer!,
+                                                        )
+                                                      : session.disconnect,
                                                 ),
                                           icon: const Icon(
                                             Icons.link_off,

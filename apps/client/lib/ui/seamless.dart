@@ -465,9 +465,12 @@ class _SeamlessState extends State<SeamlessWorkspace>
             subtitle: Text(
               [
                 toolTitle(w['app_name'], '远程应用'),
-                if (attached.containsKey(w['window_id']) &&
-                    backgroundAllowed('press', w, attached[w['window_id']]!))
-                  '可在独立窗口中直接点击控件',
+                if (attached[w['window_id']] case final binding?)
+                  backgroundAllowed('press', w, binding)
+                      ? '可在独立窗口中直接点击控件'
+                      : status['background_actions']?['supported'] == true
+                      ? '仅观看 · 可在被控 Mac 的设备权限中启用本应用的后台操作'
+                      : '仅观看',
               ].join(' · '),
             ),
             trailing: attached.containsKey(w['window_id'])

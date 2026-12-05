@@ -80,7 +80,9 @@ Future<void> openDedicatedTool(
 }) async {
   final attempt = d.sessionAttempt;
   final name = d.visitorName;
-  final extension = tool == 'seamless' ? 'rd.seamless.v1' : tool;
+  final extension = tool == 'seamless' || tool == 'terminal'
+      ? extensionFor(tool)
+      : tool;
   bool current() =>
       d.sessionAttempt == attempt &&
       d.sessionCapability == tool &&
@@ -104,6 +106,18 @@ Future<void> openDedicatedTool(
                       style: Theme.of(ctx).textTheme.titleLarge,
                     ),
                   ),
+                  if (tool == 'seamless')
+                    TextButton.icon(
+                      icon: const Icon(Icons.stop_screen_share_outlined),
+                      label: const Text('结束融合桌面'),
+                      onPressed: () async {
+                        if (!current()) return;
+                        await action(ctx, () async {
+                          await d.disconnect();
+                          if (ctx.mounted) Navigator.pop(ctx);
+                        });
+                      },
+                    ),
                   IconButton(
                     tooltip: '返回设备',
                     onPressed: () => Navigator.pop(ctx),
@@ -141,7 +155,8 @@ Future<void> openDedicatedTool(
                           'ports' when d.scopes.contains('ports') => PortsPage(
                             d,
                           ),
-                          'seamless' when d.scopes.contains('seamless') =>
+                          'terminal' || 'seamless'
+                              when d.scopes.contains(tool) =>
                             desktopToolBody(d, sid, tool),
                           _ => const Center(child: Text('本次访问未获授权')),
                         };

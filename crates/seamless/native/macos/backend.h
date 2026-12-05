@@ -11,6 +11,8 @@ typedef struct {
 
 RdMacResult rd_mac_window(int32_t op, uint32_t window, int32_t pid, int64_t a, int64_t b,
                           const char *bundle);
+RdMacResult rd_mac_capture_frame(uint32_t window, int32_t pid, void **handle);
+int32_t rd_mac_capture_stop(void *handle);
 void rd_mac_free(void *bytes);
 
 RdMacResult rd_mac_background(uint32_t window,int32_t pid,int32_t x,int32_t y,const char *json,

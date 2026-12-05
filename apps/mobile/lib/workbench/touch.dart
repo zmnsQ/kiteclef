@@ -18,6 +18,8 @@ class TouchSurface {
   Offset _motionTotal = Offset.zero, _start = Offset.zero;
   bool _drag = false, _multi = false, _leftDown = false;
   String? _twoMode;
+  Stopwatch? _twoTap;
+  final _origins = <int, Offset>{};
   final _twoMoved = <int>{};
   int _twoSamples = 0;
   double _initialSpan = 0, _startZoom = 1;
@@ -38,12 +40,15 @@ class TouchSurface {
   void down(int id, Offset point) {
     if (_fingers.isEmpty && !rect.contains(point)) return;
     _fingers[id] = point;
+    _origins[id] = point;
+    if (_multi) _twoTap = null;
     if (_fingers.length == 1) {
       _start = point;
       return;
     }
-    if (_fingers.length == 2) {
+    if (_fingers.length == 2 && !_multi) {
       _multi = true;
+      _twoTap = _drag ? null : (Stopwatch()..start());
       _release();
       final a = _fingers.values.first, b = _fingers.values.last;
       _initialSpan = (a - b).distance;
@@ -61,6 +66,7 @@ class TouchSurface {
     final previous = _fingers[id];
     if (previous == null) return;
     _fingers[id] = point;
+    if ((point - _origins[id]!).distance > 6) _twoTap = null;
     if (_multi) {
       if (_fingers.length == 2) {
         _twoMoved.add(id);
@@ -108,6 +114,9 @@ class TouchSurface {
     final shift = (center - _initialCenter).distance;
     if (_twoMode == null && (spread >= 14 || shift >= 12)) {
       _twoMode = spread > shift * 1.4 ? 'zoom' : 'scroll';
+      if (_twoMode == 'scroll' && mode == TouchMode.direct) {
+        _absolute(_initialCenter);
+      }
     }
     if (_twoMode == 'zoom' && _initialSpan > 1) {
       zoom = (_startZoom * span / _initialSpan).clamp(1, 4);
@@ -125,7 +134,7 @@ class TouchSurface {
       );
     }
     if (_twoMode == 'scroll') {
-      _wheelRemainder += _lastCenter - center;
+      _wheelRemainder += (_lastCenter - center) / 24;
       final dx = _wheelRemainder.dx.truncate().clamp(-120, 120);
       final dy = _wheelRemainder.dy.truncate().clamp(-120, 120);
       if (dx != 0 || dy != 0) {
@@ -156,13 +165,25 @@ class TouchSurface {
 
   void up(int id, Offset point, {bool cancelled = false}) {
     if (!_fingers.containsKey(id)) return;
+    if (cancelled || (point - _origins[id]!).distance > 6) _twoTap = null;
     if (!_multi && !cancelled && !_drag && rect.contains(point)) {
       if (mode == TouchMode.direct) _absolute(point);
       _button(true);
     }
     _release();
+    _origins.remove(id);
     _fingers.remove(id);
     if (_fingers.isEmpty) {
+      final tap = _twoTap;
+      if (_multi &&
+          _twoMode == null &&
+          tap != null &&
+          tap.elapsed < const Duration(milliseconds: 400)) {
+        if (mode == TouchMode.direct) _absolute(_initialCenter);
+        send('input.button', {'button': 'right', 'down': true});
+        send('input.button', {'button': 'right', 'down': false});
+      }
+      _twoTap = null;
       _drag = _multi = false;
       _twoMode = null;
     }
@@ -171,6 +192,8 @@ class TouchSurface {
   void reset() {
     _release();
     _fingers.clear();
+    _origins.clear();
+    _twoTap = null;
     _drag = _multi = false;
     _twoMode = null;
   }

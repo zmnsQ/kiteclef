@@ -130,6 +130,9 @@ impl<B: WindowBackend> Host<B> {
                     && old.info.scale == info.scale
                     && (old.info.state == WindowState::Minimized)
                         == (info.state == WindowState::Minimized);
+                if !same && old.binding.is_some() {
+                    self.backend.release_capture(old.native.id);
+                }
                 (old.binding, if same { old.presented } else { None })
             } else {
                 changed = true;
@@ -144,6 +147,9 @@ impl<B: WindowBackend> Host<B> {
                     presented,
                 },
             );
+        }
+        for lost in prior.values().filter(|e| e.binding.is_some()) {
+            self.backend.release_capture(lost.native.id);
         }
         if changed || !prior.is_empty() {
             self.revision = self
@@ -276,15 +282,25 @@ impl<B: WindowBackend> Host<B> {
             .expect("live window");
         e.presented = None;
         if op == Operation::Close {
+            self.backend.release_capture(e.native.id);
             e.binding = None;
         }
         Ok(Success::Applied {})
     }
 
     fn forget(&mut self, id: &str) {
-        if self.windows.remove(id).is_some() {
+        if let Some(entry) = self.windows.remove(id) {
+            self.backend.release_capture(entry.native.id);
             self.revision = self.revision.saturating_add(1);
         }
+    }
+
+    fn refresh_capture(&mut self, binding: &Binding) -> Result<(), ControlError> {
+        let window = self.bound(binding)?.native.clone();
+        if !self.backend.capture_window_unchanged(&window)? {
+            self.refresh()?;
+        }
+        Ok(())
     }
 
     /// A captured image may travel via the peer session's media channel. Pass its
@@ -294,7 +310,7 @@ impl<B: WindowBackend> Host<B> {
         if !self.grants.capture {
             return Err(ControlError::PermissionDenied);
         }
-        self.refresh()?;
+        self.refresh_capture(binding)?;
         let before = self.bound(binding)?;
         if before.info.state == WindowState::Minimized {
             return Err(ControlError::StaleFrame);
@@ -307,7 +323,7 @@ impl<B: WindowBackend> Host<B> {
         let frame = result?;
         frame.validate()?;
         // During OS capture, the window can be resized, closed, or transferred to another PID.
-        self.refresh()?;
+        self.refresh_capture(binding)?;
         let after = self.bound(binding)?;
         if geometry != (after.info.bounds, after.info.scale)
             || after.info.state == WindowState::Minimized
@@ -387,6 +403,10 @@ impl<B: WindowBackend> Host<B> {
             }
             _ => {}
         }
+        if let Command::Detach(binding) = command {
+            self.detach(binding)?;
+            return Ok(Success::Applied {});
+        }
         self.refresh()?;
         match command {
             Command::List {} => {
@@ -394,13 +414,7 @@ impl<B: WindowBackend> Host<B> {
                 Ok(Success::Snapshot(self.snapshot()))
             }
             Command::Attach { window_id } => self.attach(window_id),
-            Command::Detach(b) => {
-                self.bound(b)?;
-                let e = self.windows.get_mut(&b.window_id).expect("attached window");
-                e.binding = None;
-                e.presented = None;
-                Ok(Success::Applied {})
-            }
+            Command::Detach(_) => unreachable!("handled before inventory"),
             Command::Focus(b) => self.operate(b, Operation::Focus),
             Command::Minimize(b) => self.operate(b, Operation::Minimize),
             Command::Close(b) => self.operate(b, Operation::Close),
@@ -440,6 +454,11 @@ impl<B: WindowBackend> Host<B> {
                 }
                 if let crate::protocol::BackgroundAction::SetText { text } = action {
                     if text.len() > 4096 || text.contains('\0') {
+                        return Err(ControlError::BadRequest);
+                    }
+                }
+                if let crate::protocol::BackgroundAction::Scroll { dx, dy } = action {
+                    if !(-12.0..=12.0).contains(dx) || !(-12.0..=12.0).contains(dy) {
                         return Err(ControlError::BadRequest);
                     }
                 }
@@ -512,12 +531,35 @@ impl<B: WindowBackend> Host<B> {
         reply(0, Err(ControlError::BadRequest))
     }
 
+    /// Release a known lease even if the source disappeared or permission was revoked.
+    pub fn detach(&mut self, binding: &Binding) -> Result<(), ControlError> {
+        self.live()?;
+        let id = self.bound(binding)?.native.id;
+        self.backend.release_capture(id);
+        let entry = self
+            .windows
+            .get_mut(&binding.window_id)
+            .expect("bound window");
+        entry.binding = None;
+        entry.presented = None;
+        Ok(())
+    }
+
     /// Ends this session. Disconnecting a viewer releases attachments and does not
     /// issue a close request to the host's running applications.
     pub fn disconnect(&mut self) {
         self.closed = true;
+        for entry in self.windows.values().filter(|e| e.binding.is_some()) {
+            self.backend.release_capture(entry.native.id);
+        }
         self.windows.clear();
         self.published.clear();
         self.last_reply = None;
+    }
+}
+
+impl<B: WindowBackend> Drop for Host<B> {
+    fn drop(&mut self) {
+        self.disconnect();
     }
 }

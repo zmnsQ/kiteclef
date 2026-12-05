@@ -349,6 +349,12 @@ void main() {
       expect(node.calls.last.$1, 'input.wheel');
       expect(node.calls.last.$2['dy'], 2);
       await mouse.removePointer();
+      final trackpad = await t.createGesture(kind: PointerDeviceKind.trackpad);
+      await trackpad.panZoomStart(center);
+      await trackpad.panZoomUpdate(center, pan: const Offset(0, -60));
+      await trackpad.panZoomEnd();
+      expect(node.calls.last.$1, 'input.wheel');
+      expect(node.calls.last.$2['dy'], 3);
       await t.sendKeyDownEvent(LogicalKeyboardKey.keyA);
       await t.sendKeyUpEvent(LogicalKeyboardKey.keyA);
       expect(

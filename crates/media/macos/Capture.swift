@@ -482,6 +482,7 @@ func inputLoop(diagnostic:Bool=false) throws {
       let e = CGEvent(
         scrollWheelEvent2Source: source, units: .line, wheelCount: 2,
         wheel1: Int32(-dy), wheel2: Int32(-dx), wheel3: 0)
+      if let point = lastPoint { e?.location = point }
       e?.flags = modifiers()
       deliver(e)
     } else {
@@ -677,6 +678,16 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Send
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     let detail = error as NSError
     FileHandle.standardError.write(Data("capture stopped: \(detail.domain)/\(detail.code)\n".utf8))
+    // The user or OS explicitly ended the share. The host must not reopen it.
+    if detail.domain == SCStreamErrorDomain {
+      let code = detail.code
+      if code == SCStreamError.Code.userStopped.rawValue || code == SCStreamError.Code.userDeclined.rawValue {
+        exit(77)
+      }
+      if #available(macOS 15.0, *), code == SCStreamError.Code.systemStoppedStream.rawValue {
+        exit(77)
+      }
+    }
     exit(4)
   }
   func stream(
@@ -1126,12 +1137,12 @@ struct Main {
         guard let current = content.displays.first(where: { $0.displayID == display.displayID })
         else { throw Failure.unavailable("selected display disconnected") }
         let helper = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-        let allowed = content.applications.filter { app in
+        let excluded = content.applications.filter { app in
           guard let exe = NSRunningApplication(processIdentifier: app.processID)?.executableURL
-          else { return false }
-          return exe.resolvingSymlinksInPath() != helper
+          else { return true }
+          return exe.resolvingSymlinksInPath() == helper
         }
-        return SCContentFilter(display: current, including: allowed, exceptingWindows: [])
+        return SCContentFilter(display: current, excludingApplications: excluded, exceptingWindows: [])
       }
       let filter: SCContentFilter
       if fixture {

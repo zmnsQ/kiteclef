@@ -89,9 +89,29 @@ void main() {
       touch.up(2, const Offset(230, 180));
       touch.up(1, const Offset(100, 180));
       expect(events, isNotEmpty);
-      expect(events.every((e) => e.$1 == 'input.wheel'), isTrue);
-      expect(events.map((e) => e.$2['dy'] as int).reduce((a, b) => a + b), -60);
+      expect(events.first.$1, 'input.absolute');
+      expect(events.first.$2, {'x': .4125, 'y': .35});
+      final wheel = events.skip(1);
+      expect(wheel.every((e) => e.$1 == 'input.wheel'), isTrue);
+      expect(wheel.map((e) => e.$2['dy'] as int).reduce((a, b) => a + b), -2);
       expect(touch.zoom, 1);
+    },
+  );
+  test(
+    'two finger tap opens the context menu exactly once, except after cancellation',
+    () {
+      for (final cancel in [true, false]) {
+        events.clear();
+        touch.down(1, const Offset(100, 150));
+        touch.down(2, const Offset(140, 150));
+        touch.up(1, const Offset(100, 150), cancelled: cancel);
+        touch.up(2, const Offset(140, 150));
+        expect(
+          events.map((e) => e.$1),
+          cancel ? [] : ['input.absolute', 'input.button', 'input.button'],
+        );
+        if (!cancel) expect(events.last.$2, {'button': 'right', 'down': false});
+      }
     },
   );
   test('horizontal two finger scroll does not become a transient pinch', () {
@@ -100,8 +120,8 @@ void main() {
     touch.move(1, const Offset(130, 150));
     touch.move(2, const Offset(270, 150));
     expect(touch.zoom, 1);
-    expect(events.single.$1, 'input.wheel');
-    expect(events.single.$2, {'dx': -30, 'dy': 0});
+    expect(events.last.$1, 'input.wheel');
+    expect(events.last.$2, {'dx': -1, 'dy': 0});
   });
   test(
     'changing sessions mid-drag never sends old button release to new peer',

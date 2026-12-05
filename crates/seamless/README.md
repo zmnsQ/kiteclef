@@ -64,7 +64,7 @@
 
 ## 平台行为
 
-- **macOS** 使用 Core Graphics 枚举，使用 ScreenCaptureKit 的单窗过滤器和 SCScreenshotManager 获取目标图像。外部窗采集要求系统录屏权限，单帧后端要求 macOS 14 及以上。AX 操控需要辅助功能授权，并按所属进程、标题和几何唯一匹配。不能唯一匹配或权限不足时，调用方会收到错误。启动目录本机值为 bundle identifier。[Apple 单窗过滤器](https://developer.apple.com/documentation/screencapturekit/sccontentfilter)
+- **macOS** 使用 Core Graphics 枚举，每个已附着窗口使用独立的 ScreenCaptureKit 采集流；分离、撤权和断开时显式停止对应流。外部窗采集要求系统录屏权限，单帧后端要求 macOS 14 及以上。AX 操控需要辅助功能授权，并按所属进程、标题和几何唯一匹配。不能唯一匹配或权限不足时，调用方会收到错误。启动目录本机值为 bundle identifier。[Apple 单窗过滤器](https://developer.apple.com/documentation/screencapturekit/sccontentfilter)
 - **Windows** 在当前交互登录桌面上枚举顶层窗口，使用 DWM 可见边界与每窗 DPI，以 Win32 窗口操作同步几何、聚焦和关闭。WGC 通过 `CreateForWindow(HWND)` 获取该窗的 D3D11 表面，读回 BGRA。宿主拦截 Session 0，并检查登录身份与交互桌面。目录值为本机绝对 EXE 路径。Windows 前台焦点策略可能拒绝激活，应将错误带回界面。[Microsoft 单窗采集接口](https://learn.microsoft.com/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow)
 
 ## 构建与实机验证

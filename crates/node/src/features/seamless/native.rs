@@ -177,6 +177,21 @@ impl WindowBackend for Filtered {
             Err(BackendError::Unsupported)
         }
     }
+    #[cfg(target_os = "macos")]
+    fn capture_window_unchanged(&mut self, window: &NativeWindow) -> Result<bool, BackendError> {
+        self.live(false)?;
+        let account = self.view_scope == "seamless";
+        let included =
+            self.windows.contains(&window.into()) || self.apps.contains(&window.bundle_or_exe);
+        if (account && !ordinary_account_window(window)) || !(included || account && self.ordinary)
+        {
+            return Ok(false);
+        }
+        self.native.borrow().capture_window_matches(window, account)
+    }
+    fn release_capture(&mut self, id: u64) {
+        self.native.borrow_mut().release_capture(id);
+    }
     fn capture(&mut self, id: u64) -> Result<rd_seamless::Frame, BackendError> {
         self.live(false)?;
         self.native.borrow_mut().capture(id)
@@ -221,6 +236,7 @@ impl Worker {
         inputs: Arc<AtomicU32>,
         view_scope: &'static str,
         background: BTreeSet<String>,
+        capture_owner: Option<mpsc::Sender<()>>,
     ) -> Result<Self> {
         let (jobs, mut rx) = mpsc::channel::<Job>(3);
         let alive = Arc::new(AtomicBool::new(true));
@@ -248,6 +264,8 @@ impl Worker {
                     let _ = reply.send(result);
                 }
                 desk.clear();
+                drop(desk);
+                drop(capture_owner);
             })?;
         Ok(Self { jobs, alive })
     }
@@ -320,7 +338,7 @@ struct Desktop {
     snapshot: Vec<WindowInfo>,
     seq: u64,
     rr: usize,
-    tick_count: usize,
+    last_refresh: Option<std::time::Instant>,
     revision: u64,
     shared_apps: Vec<Value>,
     why: Option<String>,
@@ -353,7 +371,7 @@ impl Desktop {
             snapshot: vec![],
             seq: 0,
             rr: 0,
-            tick_count: 0,
+            last_refresh: None,
             revision: 0,
             shared_apps: vec![],
             why: None,
@@ -556,7 +574,7 @@ impl Desktop {
             .map(|w| {
                 let mut wv = json!(w);
                 wv["background_actions"] = if self.operable.contains(&w.window_id) {
-                    json!(["press", "set_text"])
+                    json!(["press", "set_text", "scroll"])
                 } else {
                     json!([])
                 };
@@ -642,7 +660,7 @@ impl Desktop {
                 if self.active.get(&b.window_id) != Some(&b.lease) {
                     return Ok(json!({"kind":"applied"}));
                 }
-                let _ = self.invoke(c.clone());
+                self.host.as_mut().context("FORBIDDEN")?.detach(b)?;
                 self.active.remove(&b.window_id);
                 return Ok(json!({"kind":"applied"}));
             }
@@ -687,9 +705,14 @@ impl Desktop {
         if self.host.is_none() {
             return Ok(Output::Idle);
         }
-        self.tick_count = self.tick_count.wrapping_add(1);
-        if self.tick_count % 6 == 1 && self.refresh()? {
-            return Ok(Output::Changed(self.status()));
+        if self
+            .last_refresh
+            .is_none_or(|last| last.elapsed() >= std::time::Duration::from_millis(660))
+        {
+            self.last_refresh = Some(std::time::Instant::now());
+            if self.refresh()? {
+                return Ok(Output::Changed(self.status()));
+            }
         }
         if self.active.is_empty() {
             return Ok(Output::Idle);
@@ -711,6 +734,7 @@ impl Desktop {
             }
             Err(rd_seamless::ControlError::StaleFrame) => Ok(Output::Idle),
             Err(e) => {
+                let _ = self.host.as_mut().unwrap().detach(&binding);
                 self.active.remove(&binding.window_id);
                 self.why = Some(reason(&e));
                 Ok(Output::Changed(self.status()))

@@ -78,7 +78,22 @@ int main(int argc, char **argv) {
                     } else if ([cmd isEqual:@"restore"]) {
                         [target deminiaturize:nil];
                     }
-                    if ([cmd hasPrefix:@"pixels-"]) {
+                    if ([cmd isEqual:@"capture-cycle"]) {
+                        void *handle = NULL;
+                        int confirmed = 0;
+                        for (int round = 0; round < 3; ++round) {
+                            RdMacResult frame = rd_mac_capture_frame((uint32_t)target.windowNumber, getpid(), &handle);
+                            BOOL received = frame.status == 0 && frame.length > 0;
+                            if (!received) fprintf(stderr, "capture cycle %d frame error %d: %.*s\n", round, frame.status, (int)frame.length, frame.bytes ? (char *)frame.bytes : "");
+                            rd_mac_free(frame.bytes);
+                            int stopped = rd_mac_capture_stop(handle);
+                            handle = NULL;
+                            if (stopped != 0) fprintf(stderr, "capture cycle %d stop failed (%d)\n", round, stopped);
+                            if (!received || stopped != 0) break;
+                            confirmed++;
+                        }
+                        printf("stopped %d\n", confirmed);
+                    } else if ([cmd hasPrefix:@"pixels-"]) {
                         NSWindow *w = [cmd isEqual:@"pixels-red"] ? cover : target;
                         RdMacResult r =
                             rd_mac_window(6, (uint32_t)w.windowNumber, getpid(), 0, 0, NULL);

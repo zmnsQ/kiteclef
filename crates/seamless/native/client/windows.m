@@ -21,14 +21,20 @@ static RDClientBounds boundsFromRect(NSRect r) {
 @implementation RDClientCanvas
 - (BOOL)isOpaque { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { return YES; }
-- (void)mouseDown:(NSEvent *)event {
+- (void)enqueue:(NSEvent *)event dx:(double)dx dy:(double)dy {
     NSRect image = self.imageRect;
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (NSIsEmptyRect(image) || !NSPointInRect(p,image)) return;
     if (!_clicks) _clicks = [NSMutableArray array];
     if (_clicks.count >= 16) return;
     CGFloat height = NSHeight(self.bounds);
-    [_clicks addObject:@[@(p.x), @(height-p.y), @(NSMinX(image)), @(height-NSMaxY(image)), @(NSWidth(image)), @(NSHeight(image))]];
+    [_clicks addObject:@[@(p.x), @(height-p.y), @(NSMinX(image)), @(height-NSMaxY(image)), @(NSWidth(image)), @(NSHeight(image)), @(dx), @(dy)]];
+}
+- (void)mouseDown:(NSEvent *)event { [self enqueue:event dx:0 dy:0]; }
+- (void)scrollWheel:(NSEvent *)event {
+    double units = event.hasPreciseScrollingDeltas ? 24.0 : 1.0;
+    double dx = -event.scrollingDeltaX / units, dy = -event.scrollingDeltaY / units;
+    if (dx != 0 || dy != 0) [self enqueue:event dx:dx dy:dy];
 }
 - (void)replaceImage:(CGImageRef)next {
     if (_frameImage) CGImageRelease(_frameImage);
@@ -47,7 +53,7 @@ static RDClientBounds boundsFromRect(NSRect r) {
     [[NSColor blackColor] setFill]; NSRectFill(dirty);
     if (_frameImage) {
         CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
-        CGContextSetInterpolationQuality(ctx,kCGInterpolationNone);
+        CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
         CGContextDrawImage(ctx,NSRectToCGRect(self.imageRect),_frameImage);
     }
 }
@@ -159,7 +165,7 @@ bool rd_client_mac_present(void *raw,const uint8_t *bytes,size_t size,uint32_t w
         if (!provider) return false;
         CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGImageRef image=CGImageCreate(width,height,8,32,stride,space,kCGBitmapByteOrder32Little|kCGImageAlphaNoneSkipFirst,
-                  provider,NULL,false,kCGRenderingIntentDefault);
+                  provider,NULL,true,kCGRenderingIntentDefault);
         CGColorSpaceRelease(space);CGDataProviderRelease(provider);
         if (!image) return false;
         [v.canvas replaceImage:image];[v.canvas displayIfNeeded];
@@ -235,7 +241,7 @@ bool rd_client_mac_take_click(void *raw,double *values) {
     RDClientCanvas *canvas=((__bridge RDClientSurface *)raw).canvas;
     NSArray<NSNumber *> *click=canvas.clicks.firstObject;
     if (!click) return false;
-    for (NSUInteger i=0;i<6;i++) values[i]=click[i].doubleValue;
+    for (NSUInteger i=0;i<8;i++) values[i]=click[i].doubleValue;
     [canvas.clicks removeObjectAtIndex:0];
     return true;
 }

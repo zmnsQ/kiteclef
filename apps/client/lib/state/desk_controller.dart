@@ -28,10 +28,16 @@ const allScopes = [
   'file.write',
 ];
 const requestableScopes = [...allScopes, 'terminal', 'seamless', 'ports'];
-const capabilityLabels = {'files': '文件传输', 'ports': '端口映射', 'seamless': '融合桌面'};
+const capabilityLabels = {
+  'files': '文件传输',
+  'ports': '端口映射',
+  'seamless': '融合桌面',
+  'terminal': '远程终端',
+};
 const capabilityScopes = <String, Set<String>>{
   'files': {'file.read', 'file.write'},
   'ports': {'ports'},
+  'terminal': {'terminal'},
   'seamless': {'seamless'},
 };
 const scopeNames = {
@@ -1552,9 +1558,24 @@ class DeskController extends ChangeNotifier {
     }
   }
 
+  /// End screen sharing with this device in either desktop mode. Other peers
+  /// and independent file, terminal and port-forwarding jobs keep their leases.
+  Future<void> stopSharingWith(String device) async {
+    final sessions = [this, ...toolSessions]
+        .where(
+          (s) =>
+              s.peer == device &&
+              (s.sessionCapability == null ||
+                  s.sessionCapability == 'seamless') &&
+              (s.sid != null || s.connecting),
+        )
+        .toList();
+    await Future.wait(sessions.map((s) => s.disconnect()));
+  }
+
   Future<void> disconnect() async {
     final id = sid;
-    if (viewingMobile && connecting) {
+    if (connecting && (viewingMobile || id == null)) {
       if (id != null) _rememberClosed(id);
       _resetSession();
       changed();

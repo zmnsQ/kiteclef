@@ -163,7 +163,7 @@ class _SidebarState extends State<DeviceSidebar> {
                       Stack(
                         clipBehavior: Clip.none,
                         children: [
-                          Icon(platformIcon(device['platform']), size: 19),
+                          platformIcon(device['platform'], size: 19),
                           Positioned(
                             right: -3,
                             bottom: 0,
@@ -231,7 +231,7 @@ class _SidebarState extends State<DeviceSidebar> {
                       ? MainAxisAlignment.center
                       : MainAxisAlignment.start,
                   children: [
-                    Icon(platformIcon(localOs), size: 18, color: muted),
+                    platformIcon(localOs, size: 18, color: muted),
                     if (!rail) ...[
                       const SizedBox(width: 9),
                       Expanded(

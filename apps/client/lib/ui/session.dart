@@ -392,13 +392,22 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   void wheel(PointerSignalEvent e) {
-    if (e is! PointerScrollEvent || !captured || !canInput) return;
+    if (e is PointerScrollEvent) scrollAt(e.localPosition, e.scrollDelta);
+  }
+
+  void scrollAt(Offset position, Offset delta) {
+    if (!canInput || delta == Offset.zero) return;
+    if (!captured) {
+      if (videoPoint(position) == null) return;
+      focus.requestFocus();
+      setState(() => captured = true);
+    }
     if (!relative) {
-      pendingPoint = videoPoint(e.localPosition);
+      pendingPoint = videoPoint(position);
       if (pendingPoint == null) return;
       flushMove();
     }
-    final lines = scrollRemainder + e.scrollDelta / 20;
+    final lines = scrollRemainder + delta / 20;
     final dx = lines.dx.truncate(), dy = lines.dy.truncate();
     scrollRemainder = lines - Offset(dx.toDouble(), dy.toDouble());
     if (dx != 0 || dy != 0) {
@@ -495,6 +504,9 @@ class _SessionState extends State<SessionPage> with WidgetsBindingObserver {
                 onPointerCancel: (_) => release(),
                 onPointerHover: move,
                 onPointerSignal: wheel,
+                onPointerPanZoomUpdate: (e) {
+                  scrollAt(e.localPosition, -e.localPanDelta);
+                },
                 onPointerMove: (e) {
                   move(e);
                   if (masks.entries.any(

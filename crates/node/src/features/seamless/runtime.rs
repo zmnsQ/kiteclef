@@ -307,7 +307,13 @@ impl Viewer {
         cmd: Command,
         reply: Option<oneshot::Sender<Result<Value>>>,
     ) -> Result<()> {
-        ensure!(self.calls.len() < 24, "CONFLICT: 窗口操作繁忙");
+        // One detach per attached surface must still pass a full input queue.
+        let limit = if matches!(cmd, Command::Detach(_)) {
+            28
+        } else {
+            24
+        };
+        ensure!(self.calls.len() < limit, "CONFLICT: 窗口操作繁忙");
         self.seq = self
             .seq
             .checked_add(1)
@@ -371,7 +377,14 @@ impl Viewer {
                 && selection["viewport"] == window.local["viewport"],
             "CONFLICT: 窗口画面已变化，请重新点选控件"
         );
-        let action = if op == "set_text" {
+        let action = if op == "scroll" {
+            let delta = selection
+                .as_object_mut()
+                .and_then(|point| point.remove("scroll"))
+                .context("INVALID_MESSAGE: 缺少滚动距离")?;
+            let [dx, dy]: [f64; 2] = serde_json::from_value(delta)?;
+            json!({"kind":"scroll", "dx":dx.clamp(-12.,12.), "dy":dy.clamp(-12.,12.)})
+        } else if op == "set_text" {
             let value = text
                 .as_str()
                 .filter(|s| s.len() <= 4096 && !s.contains('\0'))
@@ -465,6 +478,7 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                 ctx.input_epoch.clone(),
                 view_scope,
                 background_apps,
+                ctx.capture_owner.clone(),
             )
         })
         .transpose()?;
@@ -511,6 +525,13 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
     let mut timer = tokio::time::interval(Duration::from_millis(110));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        let attached =
+            !viewer.open.is_empty() || local["bindings"].as_object().is_some_and(|b| !b.is_empty());
+        let period = Duration::from_millis(if attached { 33 } else { 110 });
+        if timer.period() != period {
+            timer = tokio::time::interval(period);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        }
         tokio::select! {
             biased;
             changed=ctx.grants.changed()=>{
@@ -641,8 +662,16 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                             let Some(id)=point["frame"]["window_id"].as_str() else{continue};
                             let Some(lease)=point["frame"]["lease"].as_u64() else{continue};
                             if viewer.calls.len()<24 && allowed(&ctx.grants,view_scope) {
-                                if let Ok(c)=viewer.background(id,lease,"press",Some(point.clone()),&Value::Null){
-                                    viewer.request(&mut out,c,None).await?;
+                                let op=if point.get("scroll").is_some() {"scroll"} else {"press"};
+                                match viewer.background(id,lease,op,Some(point.clone()),&Value::Null) {
+                                    Ok(c)=>viewer.request(&mut out,c,None).await?,
+                                    Err(e)=>{
+                                        let reason=json!(e.to_string());
+                                        if viewer.status["reason"]!=reason {
+                                            viewer.status["reason"]=reason;
+                                            notify(&ctx);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -652,11 +681,79 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                                 c if viewer.status["control"]==true && allowed(&ctx.grants,"input")=>c,
                                 _=>continue
                             };
-                            if viewer.calls.len()<24{viewer.request(&mut out,command,None).await?;}
+                            if matches!(command, Command::Detach(_)) || viewer.calls.len()<24 {
+                                viewer.request(&mut out, command, None).await?;
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detach_can_follow_a_full_input_queue() {
+        let mut viewer = Viewer::new();
+        let mut out = tokio::io::sink();
+        for _ in 0..24 {
+            viewer
+                .request(&mut out, Command::List {}, None)
+                .await
+                .unwrap();
+        }
+        assert!(viewer
+            .request(&mut out, Command::List {}, None)
+            .await
+            .is_err());
+        for i in 0..4 {
+            let binding = Binding {
+                window_id: i.to_string(),
+                lease: 1,
+            };
+            viewer
+                .request(&mut out, Command::Detach(binding), None)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn native_scroll_uses_current_frame_and_advertised_action() {
+        let mut viewer = Viewer::new();
+        let frame = json!({"window_id":"sample", "lease":2, "width":320,"height":180,"geometry":1});
+        let viewport = json!({"x":0,"y":0,"w":320,"h":180});
+        viewer.open.insert(
+            "sample".into(),
+            OpenWindow {
+                binding: Binding {
+                    window_id: "sample".into(),
+                    lease: 2,
+                },
+                selected: None,
+                frames: 1,
+                local: json!({"header":frame,"viewport":viewport}),
+            },
+        );
+        let point = json!({"frame":frame,"viewport":viewport,"x":30,"y":40,"scroll":[0.5,-3]});
+        assert!(viewer
+            .background("sample", 2, "scroll", Some(point.clone()), &Value::Null)
+            .is_err());
+        viewer.status = json!({"background_actions":{"supported":true,"accessibility":true},
+            "windows":[{"window_id":"sample","background_actions":["scroll"]}]});
+        let command = viewer
+            .background("sample", 2, "scroll", Some(point.clone()), &Value::Null)
+            .unwrap();
+        let action = &serde_json::to_value(command).unwrap()["params"]["action"];
+        assert_eq!(action, &json!({"kind":"scroll","dx":0.5,"dy":-3.0}));
+        let mut stale = point;
+        stale["frame"]["geometry"] = json!(2);
+        assert!(viewer
+            .background("sample", 2, "scroll", Some(stale), &Value::Null)
+            .is_err());
     }
 }
