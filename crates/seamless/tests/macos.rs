@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 use rd_seamless::{
     macos::MacBackend, AppTarget, BackendError, BackgroundAccess, Binding, Bounds, Frame, Grants,
-    Host, NativeWindow, Operation, WindowBackend, WindowScope,
+    Host, MouseButton, NativeWindow, Operation, WindowBackend, WindowInput, WindowScope,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -41,6 +41,9 @@ struct Fixture {
 }
 impl Fixture {
     fn start() -> Self {
+        Self::start_with(None)
+    }
+    fn start_with(mode: Option<&str>) -> Self {
         let dir = std::env::temp_dir().join(format!("rd-seamless-{}", uuid::Uuid::new_v4()));
         let contents = dir.join("SeamlessFixture.app/Contents");
         let binary = contents.join("MacOS/SeamlessFixture");
@@ -71,11 +74,12 @@ impl Fixture {
             .status()
             .unwrap()
             .success());
-        let mut child = Command::new(binary)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut command = Command::new(binary);
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        if let Some(mode) = mode {
+            command.arg(mode);
+        }
+        let mut child = command.spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
@@ -475,4 +479,243 @@ fn protocol_attaches_maps_and_detaches_an_occluded_fixture_window() {
         [b, g, r, a],
         expected
     );
+}
+
+#[test]
+#[ignore = "posts real pointer and keyboard events into temporary Cocoa windows; requires accessibility and event posting"]
+fn direct_input_reaches_the_leased_window_and_refuses_a_covered_point() {
+    let mut f = Fixture::start_with(Some("--input"));
+    let mut backend = MacBackend::default();
+    assert_eq!(f.cmd("solo"), "ok");
+    let target = window(&mut backend, f.target);
+
+    let point = |raw: String| -> (f64, f64) {
+        let values: Vec<f64> = raw
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(values.len(), 2, "unexpected point answer {raw}");
+        (values[0], values[1])
+    };
+    let (fx, fy) = point(f.cmd("field-point"));
+    let (bx, by) = point(f.cmd("button-point"));
+
+    // Another application may be frontmost on the host; the click still has to
+    // land on the leased window and must not be refused for that reason.
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseDown { nx: fx, ny: fy, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("click on the leased window was refused");
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseUp { nx: fx, ny: fy, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("release on the leased window was refused");
+    std::thread::sleep(Duration::from_millis(200));
+    backend
+        .window_input(&target, &WindowInput::Text { text: "kite".into() })
+        .expect("typing into the leased window was refused");
+    std::thread::sleep(Duration::from_millis(200));
+    let fields = f.cmd("fields");
+    assert!(fields.contains("text=kite"), "typed text did not arrive: {fields}");
+
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseDown { nx: bx, ny: by, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("button click on the leased window was refused");
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseUp { nx: bx, ny: by, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("button release on the leased window was refused");
+    std::thread::sleep(Duration::from_millis(200));
+    let fields = f.cmd("fields");
+    assert!(fields.contains("clicks=1"), "button press did not arrive: {fields}");
+
+    // A point the leased window does not own stays refused.
+    assert_eq!(f.cmd("cover-front"), "ok");
+    std::thread::sleep(Duration::from_millis(200));
+    let covered = backend.window_input(
+        &target,
+        &WindowInput::MouseDown { nx: bx, ny: by, button: MouseButton::Left, clicks: 1 },
+    );
+    assert!(covered.is_err(), "click through a covering window must stay refused");
+}
+
+#[test]
+#[ignore = "posts real pointer events under a foreign overlay; requires accessibility and event posting"]
+fn direct_input_refuses_a_point_owned_by_a_foreign_overlay() {
+    let mut f = Fixture::start_with(Some("--input"));
+    let mut backend = MacBackend::default();
+    assert_eq!(f.cmd("solo"), "ok");
+    let target = window(&mut backend, f.target);
+    let values: Vec<f64> = f
+        .cmd("field-point")
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(values.len(), 2);
+    let (fx, fy) = (values[0], values[1]);
+
+    // A floating panel owned by another process now covers the whole fixture.
+    let _overlay = Fixture::start_with(Some("--overlay"));
+    std::thread::sleep(Duration::from_millis(600));
+
+    let refused = backend.window_input(
+        &target,
+        &WindowInput::MouseDown { nx: fx, ny: fy, button: MouseButton::Left, clicks: 1 },
+    );
+    assert!(refused.is_err(), "a click under a foreign overlay must stay refused");
+
+    // The refusal has to be a refusal, not a click that lands somewhere else.
+    std::thread::sleep(Duration::from_millis(300));
+    let fields = f.cmd("fields");
+    assert!(fields.contains("text=") && !fields.contains("kite"), "input leaked: {fields}");
+    assert!(fields.contains("clicks=0"), "click reached the leased window: {fields}");
+}
+
+#[test]
+#[ignore = "posts real keyboard events while a sibling window of the same app is focused; requires accessibility and event posting"]
+fn typing_never_leaves_the_leased_window_when_a_sibling_is_focused() {
+    let mut f = Fixture::start_with(Some("--input"));
+    let mut backend = MacBackend::default();
+    assert_eq!(f.cmd("solo"), "ok");
+    let target = window(&mut backend, f.target);
+
+    // The same application focuses another one of its windows.
+    assert_eq!(f.cmd("focus-cover"), "ok");
+    std::thread::sleep(Duration::from_millis(400));
+
+    let outcome = backend.window_input(&target, &WindowInput::Text { text: "kite".into() });
+    std::thread::sleep(Duration::from_millis(300));
+
+    let cover = f.cmd("cover-fields");
+    assert!(
+        !cover.contains("kite"),
+        "typed text leaked into a sibling window of the same application: {cover}"
+    );
+    if outcome.is_ok() {
+        let fields = f.cmd("fields");
+        assert!(
+            fields.contains("text=kite"),
+            "typing was accepted but did not reach the leased window: {fields}"
+        );
+    }
+}
+
+fn parse_point(raw: String) -> (f64, f64) {
+    let values: Vec<f64> = raw.split_whitespace().map(|v| v.parse().unwrap()).collect();
+    assert_eq!(values.len(), 2, "unexpected point answer {raw}");
+    (values[0], values[1])
+}
+
+#[test]
+#[ignore = "posts a real pointer event onto plain window background; requires accessibility and event posting"]
+fn direct_input_still_clicks_plain_window_background() {
+    let mut f = Fixture::start_with(Some("--input"));
+    let mut backend = MacBackend::default();
+    assert_eq!(f.cmd("solo"), "ok");
+    let target = window(&mut backend, f.target);
+    let (nx, ny) = parse_point(f.cmd("bg-point"));
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseDown { nx, ny, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("a click on plain window background was refused");
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseUp { nx, ny, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("a release on plain window background was refused");
+}
+
+#[test]
+#[ignore = "posts real pointer events under a same-process floating panel; requires accessibility and event posting"]
+fn direct_input_refuses_a_same_process_overlay_point() {
+    let mut f = Fixture::start_with(Some("--input"));
+    let mut backend = MacBackend::default();
+    assert_eq!(f.cmd("solo"), "ok");
+    let target = window(&mut backend, f.target);
+    let (fx, fy) = parse_point(f.cmd("field-point"));
+    let (bx, by) = parse_point(f.cmd("button-point"));
+
+    // The same process floats a non-layer-0 panel above its own leased window.
+    assert_eq!(f.cmd("panel-on"), "ok");
+    std::thread::sleep(Duration::from_millis(400));
+
+    let field_click = backend.window_input(
+        &target,
+        &WindowInput::MouseDown { nx: fx, ny: fy, button: MouseButton::Left, clicks: 1 },
+    );
+    assert!(field_click.is_err(), "a click under a same-process panel must stay refused");
+    let button_click = backend.window_input(
+        &target,
+        &WindowInput::MouseDown { nx: bx, ny: by, button: MouseButton::Left, clicks: 1 },
+    );
+    assert!(button_click.is_err(), "a click under a same-process panel must stay refused");
+    std::thread::sleep(Duration::from_millis(300));
+    let fields = f.cmd("fields");
+    assert!(fields.contains("clicks=0"), "the button was pressed through the panel: {fields}");
+
+    // The refusal is not permanent: the same point works once the panel is gone.
+    assert_eq!(f.cmd("panel-off"), "ok");
+    std::thread::sleep(Duration::from_millis(400));
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseDown { nx: bx, ny: by, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("the click stayed refused after the panel was removed");
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseUp { nx: bx, ny: by, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("the release stayed refused after the panel was removed");
+    std::thread::sleep(Duration::from_millis(300));
+    let fields = f.cmd("fields");
+    assert!(fields.contains("clicks=1"), "the button press did not arrive: {fields}");
+}
+
+#[test]
+#[ignore = "posts real pointer events while accessibility cannot resolve the window; requires accessibility and event posting"]
+fn direct_input_refuses_when_the_ax_window_is_not_locatable() {
+    let mut f = Fixture::start_with(Some("--input"));
+    let mut backend = MacBackend::default();
+    assert_eq!(f.cmd("solo"), "ok");
+    let target = window(&mut backend, f.target);
+    let (fx, fy) = parse_point(f.cmd("field-point"));
+
+    // The CG row still owns the point, but accessibility can no longer resolve
+    // a unique window for it. This is not a permission revocation.
+    assert_eq!(f.cmd("untitled"), "ok");
+    std::thread::sleep(Duration::from_millis(400));
+    let refused = backend.window_input(
+        &target,
+        &WindowInput::MouseDown { nx: fx, ny: fy, button: MouseButton::Left, clicks: 1 },
+    );
+    assert!(
+        refused.is_err(),
+        "an unresolvable accessibility window must refuse the click instead of delivering it"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    let fields = f.cmd("fields");
+    assert!(fields.contains("clicks=0"), "input was delivered without an AX window: {fields}");
+
+    assert_eq!(f.cmd("retitle"), "ok");
+    std::thread::sleep(Duration::from_millis(400));
+    backend
+        .window_input(
+            &target,
+            &WindowInput::MouseDown { nx: fx, ny: fy, button: MouseButton::Left, clicks: 1 },
+        )
+        .expect("the click stayed refused after the window became resolvable again");
 }

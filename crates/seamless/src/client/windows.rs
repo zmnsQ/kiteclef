@@ -200,16 +200,8 @@ unsafe fn normalized_client_point(
     }
     let frame = data.frame.borrow();
     let image = frame.as_ref()?;
-    let (vx, vy, vw, vh) = fit(r, image);
-    if vw <= 0 || vh <= 0 {
-        return None;
-    }
-    if !clamp_outside && (x < vx || x >= vx + vw || y < vy || y >= vy + vh) {
-        return None;
-    }
-    let nx = (f64::from(x - vx) / f64::from(vw)).clamp(0.0, 1.0);
-    let ny = (f64::from(y - vy) / f64::from(vh)).clamp(0.0, 1.0);
-    Some((nx, ny))
+    let video = fit(r, image);
+    super::geometry::normalize(video, x, y, clamp_outside)
 }
 
 unsafe fn win_mod_mask() -> u8 {
@@ -311,20 +303,17 @@ unsafe fn bounds(hwnd: HWND, desktop_viewer: bool) -> Option<Bounds> {
 }
 
 unsafe fn place_window(hwnd: HWND, b: Bounds, desktop_viewer: bool) -> Result<(), BackendError> {
+    let dpi = GetDpiForWindow(hwnd);
+    // WindowManager already maps each remote rectangle into physical local
+    // desktop coordinates and reverses geometry intents. Do not scale that
+    // rectangle a second time here (especially on a negative-origin monitor).
     let mut r = RECT {
         left: 0,
         top: 0,
         right: b.w as i32,
         bottom: b.h as i32,
     };
-    if !desktop_viewer
-        && AdjustWindowRectExForDpi(
-            &mut r,
-            local_window_style(false),
-            0,
-            0,
-            GetDpiForWindow(hwnd),
-        ) == 0
+    if desktop_viewer && AdjustWindowRectExForDpi(&mut r, local_window_style(true), 0, 0, dpi) == 0
     {
         return Err(failed("AdjustWindowRectExForDpi"));
     }
@@ -350,11 +339,7 @@ unsafe fn place_window(hwnd: HWND, b: Bounds, desktop_viewer: bool) -> Result<()
 }
 
 fn fit(r: RECT, f: &Image) -> (i32, i32, i32, i32) {
-    let scale =
-        (f64::from(r.right) / f64::from(f.width)).min(f64::from(r.bottom) / f64::from(f.height));
-    let w = (f64::from(f.width) * scale).round() as i32;
-    let h = (f64::from(f.height) * scale).round() as i32;
-    ((r.right - w) / 2, (r.bottom - h) / 2, w, h)
+    super::geometry::fit_rect(r.right, r.bottom, f.width, f.height)
 }
 unsafe fn paint(hwnd: HWND, dc: HDC, data: &Data) {
     let mut r = RECT::default();
@@ -459,6 +444,73 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             if !RemoteUpdate::active() && data.closable.get() {
                 data.events.borrow_mut().close = true;
+            }
+            return 0;
+        }
+        WM_NCCALCSIZE if !data.desktop_viewer && wparam != 0 => {
+            // No native caption or visible frame: the client area is the whole
+            // window. A maximized window keeps the default inset so it cannot
+            // cover the taskbar.
+            if IsZoomed(hwnd) != 0 {
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            return 0;
+        }
+        WM_NCHITTEST if !data.desktop_viewer => {
+            let mut r = RECT::default();
+            if GetClientRect(hwnd, &mut r) == 0 {
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            let mut pt = POINT {
+                x: (lparam & 0xffff) as i16 as i32,
+                y: ((lparam >> 16) & 0xffff) as i16 as i32,
+            };
+            if ScreenToClient(hwnd, &mut pt) == 0 {
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            let video = match data.frame.borrow().as_ref() {
+                Some(image) => fit(r, image),
+                None => (0, 0, 0, 0),
+            };
+            let hit = super::geometry::hit_test(
+                r.right, r.bottom, GetDpiForWindow(hwnd), video, pt.x, pt.y,
+            );
+            return match hit {
+                super::geometry::Hit::Left => HTLEFT,
+                super::geometry::Hit::Right => HTRIGHT,
+                super::geometry::Hit::Top => HTTOP,
+                super::geometry::Hit::Bottom => HTBOTTOM,
+                super::geometry::Hit::TopLeft => HTTOPLEFT,
+                super::geometry::Hit::TopRight => HTTOPRIGHT,
+                super::geometry::Hit::BottomLeft => HTBOTTOMLEFT,
+                super::geometry::Hit::BottomRight => HTBOTTOMRIGHT,
+                super::geometry::Hit::Caption => HTCAPTION,
+                super::geometry::Hit::Client => HTCLIENT,
+            } as LRESULT;
+        }
+        WM_GETMINMAXINFO if !data.desktop_viewer => {
+            let info = &mut *(lparam as *mut MINMAXINFO);
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            info.ptMinTrackSize.x = 320 * dpi / 96;
+            info.ptMinTrackSize.y = 200 * dpi / 96;
+            return 0;
+        }
+        WM_DPICHANGED if !data.desktop_viewer => {
+            // The suggested rectangle is already in local physical pixels.
+            // Applying this local DPI-only transition is not a remote resize.
+            let _local_dpi = RemoteUpdate::begin();
+            let suggested = &*(lparam as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            if !data.local_sizing.get() {
+                data.last_rect.set(bounds(hwnd, false));
             }
             return 0;
         }
@@ -600,6 +652,14 @@ unsafe extern "system" fn wnd_proc(
             if data.desktop_viewer {
                 enqueue_input(data, serde_json::json!({"kind":"release"}));
             }
+        }
+        // Preserve the system menu for keyboard move/size even when video
+        // fills every client pixel. Never forward this local shortcut.
+        WM_SYSKEYDOWN | WM_SYSKEYUP
+            if !data.desktop_viewer && !data.composing.get() && GetFocus() == hwnd
+                && wparam == VK_SPACE as usize && lparam & (1 << 29) != 0 =>
+        {
+            return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
             if !RemoteUpdate::active() && !data.composing.get() && GetFocus() == hwnd =>

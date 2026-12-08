@@ -607,6 +607,15 @@ static void postMarkedEvent(CGEventRef ev) {
     CFRelease(ev);
 }
 
+// Keyboard events must never reach whatever application happens to be
+// frontmost, so they are delivered to the verified target process only.
+static void postMarkedEventToPid(pid_t pid, CGEventRef ev) {
+    if (!ev) return;
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, 0x5244494eLL);
+    CGEventPostToPid(pid, ev);
+    CFRelease(ev);
+}
+
 // This is the native foreground route, not the opt-in AX background route.
 static BOOL isVisibleShareableTarget(NSDictionary *row, pid_t pid) {
     NSNumber *sharing = row[(id)kCGWindowSharingState];
@@ -623,10 +632,39 @@ static BOOL exactTargetIsAtPoint(CGWindowID wid, pid_t pid, CGPoint point) {
     for (NSDictionary *row in rows) {
         NSNumber *alpha = row[(id)kCGWindowAlpha];
         if (alpha && alpha.doubleValue <= 0.0) continue;
+        // Non-window layers (Dock, menu bar, tooltips, IME candidates) publish
+        // screen-sized bounds but never take a click at that point.
+        if (!isWindow(row)) continue;
         if (!CGRectContainsPoint(rectFor(row), point)) continue;
         return windowID(row) == wid && isVisibleShareableTarget(row, pid);
     }
     return NO;
+}
+
+// Non-window layers may use desktop-sized CG bounds. Confirm the actual
+// accessible hit belongs to the exact leased window before a click. A failed
+// AX query or a same-process overlay does not authorize delivery.
+static BOOL leasedWindowOwnsAxHit(CGWindowID wid, pid_t pid, CGPoint point) {
+    NSArray *rows = cgRows();
+    NSDictionary *row = findWindow(rows, wid);
+    if (!isVisibleShareableTarget(row, pid) || !CGRectContainsPoint(rectFor(row), point))
+        return NO;
+    id app = axApp(pid);
+    id target = app ? resolveAX(row, rows, axWindowSnapshot(app, pid)) : nil;
+    if (!target) return NO;
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    if (!system) return NO;
+    AXUIElementRef element = NULL;
+    AXError result = AXUIElementCopyElementAtPosition(system, (float)point.x, (float)point.y, &element);
+    CFRelease(system);
+    if (result != kAXErrorSuccess || !element) {
+        if (element) CFRelease(element);
+        return NO;
+    }
+    pid_t actual = 0;
+    BOOL sameProcess = AXUIElementGetPid(element, &actual) == kAXErrorSuccess && actual == pid;
+    id hit = CFBridgingRelease(element);
+    return sameProcess && axFieldBelongsToWindow(hit, target);
 }
 
 static NSDictionary *ensureTargetWindowFocused(CGWindowID wid, pid_t pid, NSArray *cg, NSDictionary *row) {
@@ -637,7 +675,9 @@ static NSDictionary *ensureTargetWindowFocused(CGWindowID wid, pid_t pid, NSArra
 
     BOOL minimized = [axGet(win, kAXMinimizedAttribute) boolValue];
     pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-    if (!minimized && front == pid && [axGet(app, kAXFocusedWindowAttribute) isEqual:win] &&
+    // Accessibility focus is the binding that matters: the host may be unable to
+    // keep the target frontmost while the local user keeps working.
+    if (!minimized && [axGet(app, kAXFocusedWindowAttribute) isEqual:win] &&
         isVisibleShareableTarget(row, pid)) {
         return row;
     }
@@ -654,25 +694,35 @@ static NSDictionary *ensureTargetWindowFocused(CGWindowID wid, pid_t pid, NSArra
     }
 
     BOOL attemptedRaise = NO;
-    double deadline = NSProcessInfo.processInfo.systemUptime + 0.15;
-    for (int i = 0; i < 16 && NSProcessInfo.processInfo.systemUptime < deadline; ++i) {
-        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
-            if (!attemptedRaise) {
-                // Activating an application can select its default window.
-                // Raise only the previously verified target after activation.
-                AXUIElementPerformAction(ax, kAXRaiseAction);
-                if (axSettable(win, kAXMainAttribute))
-                    AXUIElementSetAttributeValue(ax, kAXMainAttribute, kCFBooleanTrue);
-                if (axSettable(win, kAXFocusedAttribute))
-                    AXUIElementSetAttributeValue(ax, kAXFocusedAttribute, kCFBooleanTrue);
-                attemptedRaise = YES;
-            }
-            if ([axGet(app, kAXFocusedWindowAttribute) isEqual:win]) {
-                NSDictionary *fresh = findWindow(cgRows(), wid);
-                if (isVisibleShareableTarget(fresh, pid) &&
-                    NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid)
-                    return fresh;
-            }
+    BOOL attemptedActivate = front == pid;
+    // Activation of a background application is asynchronous and routinely
+    // takes longer than a single short poll on a busy host.
+    double deadline = NSProcessInfo.processInfo.systemUptime + 0.8;
+    for (int i = 0; i < 80 && NSProcessInfo.processInfo.systemUptime < deadline; ++i) {
+        pid_t current = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        if (current != pid && (!attemptedActivate || i % 15 == 0)) {
+            NSRunningApplication *running =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [running activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+            attemptedActivate = YES;
+        }
+        if (current == pid && !attemptedRaise) {
+            // Activating an application can select its default window.
+            // Raise only the previously verified target after activation.
+            AXUIElementPerformAction(ax, kAXRaiseAction);
+            if (axSettable(win, kAXMainAttribute))
+                AXUIElementSetAttributeValue(ax, kAXMainAttribute, kCFBooleanTrue);
+            if (axSettable(win, kAXFocusedAttribute))
+                AXUIElementSetAttributeValue(ax, kAXFocusedAttribute, kCFBooleanTrue);
+            attemptedRaise = YES;
+        }
+        if ([axGet(app, kAXFocusedWindowAttribute) isEqual:win]) {
+            NSDictionary *fresh = findWindow(cgRows(), wid);
+            if (isVisibleShareableTarget(fresh, pid))
+                return fresh;
         }
         [NSThread sleepForTimeInterval:0.01];
     }
@@ -747,11 +797,17 @@ RdMacResult rd_mac_window_input(uint32_t wid, int32_t pid, const char *json) {
         if (isMouseDown || isText || (isKey && [event[@"down"] boolValue])) {
             traceMacInput(isMouseDown ? RdTraceClickReceived :
                           (isText ? RdTraceTextReceived : RdTraceKeyReceived));
-            row = ensureTargetWindowFocused(wid, pid, cg, row);
-            if (!row) {
+            NSDictionary *focused = ensureTargetWindowFocused(wid, pid, cg, row);
+            if (focused) {
+                row = focused;
+            } else if (!isMouseDown) {
+                // Keys and text would otherwise land on whatever is frontmost.
                 traceMacInput(RdTraceFocusFailed);
                 return failed(@"Selected window did not receive focus");
             }
+            // An unconfirmed click still stays bound to the leased window: the
+            // hit test below refuses any point the target does not own, and the
+            // click itself activates the window it lands on.
         }
 
         CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -769,8 +825,7 @@ RdMacResult rd_mac_window_input(uint32_t wid, int32_t pid, const char *json) {
             double maxY = live.size.height > 1.0 ? live.size.height - 1.0 : 0.0;
             CGPoint pt = CGPointMake(live.origin.x + nx * maxX, live.origin.y + ny * maxY);
             if (isMouseDown &&
-                (!exactTargetIsAtPoint(wid, pid, pt) ||
-                 NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid)) {
+                (!leasedWindowOwnsAxHit(wid, pid, pt) || !exactTargetIsAtPoint(wid, pid, pt))) {
                 CFRelease(source);
                 traceMacInput(RdTraceClickObscured);
                 return failed(@"Selected window is not at the click point");
@@ -836,7 +891,7 @@ RdMacResult rd_mac_window_input(uint32_t wid, int32_t pid, const char *json) {
                 }
                 CGEventSetFlags(ev, cgFlagsFromMask(mods));
             }
-            postMarkedEvent(ev);
+            postMarkedEventToPid(pid, ev);
             CFRelease(source);
             return status(0);
         }
@@ -858,13 +913,13 @@ RdMacResult rd_mac_window_input(uint32_t wid, int32_t pid, const char *json) {
                     CGEventSetFlags(down, 0);
                     CGEventKeyboardSetUnicodeString(down, chunk, buf);
                 }
-                postMarkedEvent(down);
+                postMarkedEventToPid(pid, down);
                 CGEventRef up = CGEventCreateKeyboardEvent(source, 0, false);
                 if (up) {
                     CGEventSetFlags(up, 0);
                     CGEventKeyboardSetUnicodeString(up, chunk, buf);
                 }
-                postMarkedEvent(up);
+                postMarkedEventToPid(pid, up);
                 offset += chunk;
             }
             CFRelease(source);

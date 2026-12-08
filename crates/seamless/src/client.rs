@@ -16,6 +16,8 @@ use std::{
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{NativeWindow, NativeWindows};
+#[allow(dead_code)]
+mod geometry;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
