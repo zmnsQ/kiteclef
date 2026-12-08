@@ -228,7 +228,7 @@ impl<B: WindowFactory> WindowManager<B> {
             .filter(|e| e.lease == lease)
             .ok_or(BackendError::NotFound)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     pub fn presented_surfaces(&self) -> impl Iterator<Item = (&B::Surface, &FrameHeader)> {
         self.windows
             .values()
@@ -253,8 +253,9 @@ impl<B: WindowFactory> WindowManager<B> {
         entry.surface.update(&info)?;
         if info.bounds != entry.remote {
             entry.remote = info.bounds;
-            entry.last = info.bounds;
-            entry.pending = None;
+            if entry.pending.is_none() {
+                entry.last = info.bounds;
+            }
         }
         entry.closable = info.closable;
         entry.close_requested = false;

@@ -768,3 +768,5 @@ h2 {
     margin-block: 8px;
   }
 }
+
+[data-release-asset].release-asset-unavailable { display: none; }

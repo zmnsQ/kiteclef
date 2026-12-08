@@ -1,0 +1,178 @@
+/* /app/ only. Brand tint and solid surfaces are the baseline, not a GPU dependency. */
+:root {
+  --bg: #f6f3f3;
+  --line: #e5dce0;
+  --red: #aa342b;
+  --red-ink: #972d28;
+  --glass-light: #fffaf8;
+  --glass-dark: #29262d;
+  --glass-lip: inset 0 1px 0 rgb(255 255 255 / 85%);
+  background:
+    radial-gradient(ellipse at 12% 1%, #f9ded8 0, transparent 26rem),
+    radial-gradient(ellipse at 94% 34%, #e9e3f6 0, transparent 30rem),
+    var(--bg);
+}
+.mast {
+  background: var(--glass-light);
+  border-bottom-color: rgb(67 26 52 / 11%);
+}
+.mast .site-link {
+  color: var(--red-ink);
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+#auth {
+  padding: clamp(15px, 4vw, 26px);
+  border: 1px solid rgb(107 60 67 / 13%);
+  border-radius: 29px;
+  background: var(--glass-light);
+  box-shadow: var(--glass-lip), 0 12px 44px rgb(102 57 79 / 9%);
+}
+.hero {
+  display: block;
+  border-radius: 18px;
+  height: clamp(92px, 16svh, 147px);
+  object-position: center 34%;
+}
+#auth h1 {
+  margin: 5px 0 4px;
+}
+#auth input,
+#assist input {
+  min-height: 46px;
+  border-radius: 14px;
+  border-color: #dcd0d6;
+  box-shadow: inset 0 2px 4px rgb(95 71 87 / 4%);
+}
+#assist input {
+  text-align: center;
+}
+#auth .check-row input,
+#accountSettings .check-row input {
+  min-height: 0;
+}
+#auth details summary,
+#accountSettings .check-row,
+#auth .check-row {
+  min-height: 44px;
+}
+#auth details summary {
+  padding-block: 12px;
+  color: var(--muted);
+}
+#mfaForm {
+  background: #fff;
+  padding: 12px;
+}
+#auth #switchAuth {
+  margin-top: 6px;
+}
+#auth button:not(.link),
+#home button,
+#dismiss {
+  border-radius: 999px;
+}
+#dismiss {
+  min-width: 44px;
+}
+.primary,
+.deviceText button:not(:disabled) {
+  background: linear-gradient(155deg, #af4333, #972e2a 56%, #8a252f);
+  border-color: #8d312d;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 33%), 0 4px 10px rgb(137 39 48 / 18%);
+  min-height: 48px;
+}
+button[data-liquid-lens] {
+  isolation: isolate;
+  position: relative;
+  touch-action: manipulation;
+}
+button[data-liquid-lens] > .liquid-lens {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  z-index: -1;
+  pointer-events: none;
+}
+button[data-liquid-lens].liquid-ready > .liquid-lens {
+  display: block;
+}
+.device,
+.empty,
+#assist,
+#install {
+  background: var(--glass-light);
+  border-color: rgb(107 60 67 / 15%);
+  border-radius: 23px;
+  box-shadow: var(--glass-lip), 0 6px 20px rgb(106 68 88 / 8%);
+}
+.device .art img {
+  display: block;
+}
+.badge {
+  background: #fff;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 66%), 0 4px 12px rgb(39 22 30 / 15%);
+}
+.badge.online {
+  background: #ecfdf3;
+}
+.assist-shortcut {
+  padding: 0 14px;
+  margin: 0 0 12px;
+  background: #fff9f6;
+  border: 1px solid #efdad5;
+  border-radius: 999px;
+}
+#accountSettings {
+  background: var(--glass-light);
+}
+#remote .session-actions,
+#remote #sessionTools,
+#remote #peer {
+  /* Keep the live feed out of the lens compositor. No new overlay or hit area. */
+  background: var(--glass-dark);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 11%);
+}
+#remote .media-actions button,
+#remote .mode-options button {
+  border-radius: 999px;
+}
+@supports ((-webkit-backdrop-filter: blur(12px)) or (backdrop-filter: blur(12px))) {
+  @media not (prefers-reduced-transparency: reduce) {
+    /* Limit blur to the app mast and small entry controls, never device lists or remote video. */
+    .mast {
+      background: rgb(255 250 248 / 80%);
+      -webkit-backdrop-filter: blur(14px) saturate(130%);
+      backdrop-filter: blur(14px) saturate(130%);
+    }
+    .badge:not(.online) {
+      background: rgb(255 255 255 / 87%);
+      -webkit-backdrop-filter: blur(8px);
+      backdrop-filter: blur(8px);
+    }
+  }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :root { background: var(--bg); }
+  .mast, .badge:not(.online) {
+    background: var(--glass-light);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  button[data-liquid-lens] > .liquid-lens {
+    display: none !important;
+  }
+}
+@media (forced-colors: active) {
+  button[data-liquid-lens] > .liquid-lens { display: none !important; }
+}
+@media (max-width: 400px) {
+  .mast small { display: none; }
+}
+@media (orientation: landscape) and (max-height: 550px) {
+  .hero { display: none; }
+}

@@ -869,6 +869,7 @@ pub async fn send_audio_tracked(
     Ok(())
 }
 pub struct ReceiveVideo {
+    pub native_output: bool,
     pub synthetic: bool,
     pub hevc: bool,
     pub projection_negotiated: bool,
@@ -890,6 +891,7 @@ pub async fn receive(
         audio_allowed,
         start,
         ReceiveVideo {
+            native_output: true,
             synthetic,
             hevc,
             dimensions,
@@ -907,6 +909,7 @@ pub async fn receive_tracks(
     video: ReceiveVideo,
 ) -> Result<()> {
     let ReceiveVideo {
+        native_output,
         synthetic,
         hevc,
         mut dimensions,
@@ -915,6 +918,10 @@ pub async fn receive_tracks(
     dimensions.retain(|&(w, h)| desktop::native_raster(w, h));
     ensure!(!dimensions.is_empty(), "no negotiated video dimensions");
     let dimensions = Arc::new(dimensions);
+    let output = DecoderOutput {
+        hevc,
+        native_output,
+    };
     let mut readers = JoinSet::new();
     let gate = Arc::new(projection::Gate::default());
     if projection_negotiated {
@@ -940,23 +947,33 @@ pub async fn receive_tracks(
             incoming=pc.next_track()=>{
                 let track=incoming?;
                 ensure!(audio_allowed || track.kind().await!=RtpCodecKind::Audio,"unexpected audio track");
-                readers.spawn(read_track(track,tx.clone(),synthetic,start, dimensions.clone(),hevc,gate.clone()));
+                readers.spawn(read_track(track,tx.clone(),synthetic,start, dimensions.clone(),output,gate.clone()));
             }
             Some(done)=readers.join_next()=>{done??;anyhow::bail!("RTP track ended");}
         }
     }
 }
+#[derive(Clone, Copy)]
+struct DecoderOutput {
+    hevc: bool,
+    native_output: bool,
+}
+
 async fn read_track(
     track: Arc<dyn TrackRemote>,
     tx: mpsc::Sender<Value>,
     synthetic: bool,
     start: Instant,
     dimensions: Arc<Vec<(u32, u32)>>,
-    hevc: bool,
+    output: DecoderOutput,
     gate: Arc<projection::Gate>,
 ) -> Result<()> {
+    let DecoderOutput {
+        hevc,
+        native_output,
+    } = output;
     if track.kind().await == RtpCodecKind::Audio {
-        return read_audio(track, tx).await;
+        return read_audio(track, tx, native_output).await;
     }
     // Poll the WebRTC driver's small packet queue continuously. Neither software
     // decode nor JPEG conversion may occupy this task or block the ICE runtime.
@@ -991,7 +1008,8 @@ async fn read_track(
     });
     workers.spawn(async move {
         #[cfg(any(unix, windows))] let mut input=input;
-        #[cfg(any(unix, windows))] match native::connect(if hevc{2}else{1}).await {
+        #[cfg(any(unix, windows))] if native_output {
+            match native::connect(if hevc{2}else{1}).await {
             Ok(Some(socket))=>{
                 if !render_gate.jpeg_active() {let _=stats.try_send(json!({"event":"renderer","kind":"video","active":true,"transport":native::TRANSPORT}));}
                 let result=native::video(socket,&mut input,&stats,start,&dimensions,hevc).await;
@@ -1001,6 +1019,7 @@ async fn read_track(
             Err(_) if !hevc=>{let _=stats.try_send(json!({"event":"renderer","kind":"video","active":false,"reason":"native renderer unavailable"}));}
             Err(e)=>return Err(e),
             Ok(None)=>{}
+            }
         }
         ensure!(!hevc,"CAPABILITY_UNAVAILABLE: HEVC requires native rendering");
         tokio::task::spawn_blocking(move ||decode_video(input,previews,stats,synthetic,start,&dimensions)).await?
@@ -1012,9 +1031,17 @@ async fn read_track(
     }
 }
 
-async fn read_audio(track: Arc<dyn TrackRemote>, tx: mpsc::Sender<Value>) -> Result<()> {
+async fn read_audio(
+    track: Arc<dyn TrackRemote>,
+    tx: mpsc::Sender<Value>,
+    _native_output: bool,
+) -> Result<()> {
     #[cfg(unix)]
-    let mut sink = native::connect(3).await.ok().flatten();
+    let mut sink = if _native_output {
+        native::connect(3).await.ok().flatten()
+    } else {
+        None
+    };
     let mut decoder = opus::Decoder::new(48000, opus::Channels::Mono)?;
     let (mut packets, mut bytes, mut total) = (0u64, 0u64, 0usize);
     while let Some(event) = track.poll().await {

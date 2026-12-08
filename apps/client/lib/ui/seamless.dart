@@ -237,18 +237,9 @@ class _SeamlessState extends State<SeamlessWorkspace>
         ListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('后台操作'),
-          subtitle: Text(ax ? '仅可操作这台设备已获准访问的应用。' : '本机需要辅助功能权限。'),
+          subtitle: Text(ax ? '同账号设备允许控制时，可直接操作已打开的窗口。' : '本机需要辅助功能权限。'),
           trailing: ax
-              ? widget.editBackgroundAccess == null
-                    ? null
-                    : TextButton(
-                        onPressed: busy
-                            ? null
-                            : () => act(
-                                () => widget.editBackgroundAccess!(context),
-                              ),
-                        child: const Text('管理已授权应用'),
-                      )
+              ? null
               : TextButton(
                   onPressed: busy ? null : () => permitted('input'),
                   child: const Text('申请辅助功能'),
@@ -466,10 +457,15 @@ class _SeamlessState extends State<SeamlessWorkspace>
               [
                 toolTitle(w['app_name'], '远程应用'),
                 if (attached[w['window_id']] case final binding?)
-                  backgroundAllowed('press', w, binding)
-                      ? '可在独立窗口中直接点击控件'
+                  (status['direct_input'] as bool? ??
+                          (widget.mayControl && status['control'] == true))
+                      ? '可直接点击与输入操作'
+                      : backgroundAllowed('press', w, binding)
+                      ? '可使用已授权的辅助操作'
+                      : status['input_permission'] == false
+                      ? '仅观看 · 请在被控端检查辅助功能及输入权限'
                       : status['background_actions']?['supported'] == true
-                      ? '仅观看 · 可在被控 Mac 的设备权限中启用本应用的后台操作'
+                      ? '仅观看 · 请在被控端允许窗口控制'
                       : '仅观看',
               ].join(' · '),
             ),

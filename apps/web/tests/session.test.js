@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Session } from "../public/assets/session.js";
+import { Session, PEER_CLOSE_GRACE_MS } from "../public/assets/session.js";
 import { canonical, raw64, sign } from "../public/assets/identity.js";
 
 const format = (width) => ({width, height: 720, fps: 30, codec: "h264", chroma: "420", depth: 8, hdr: false});
@@ -118,4 +118,40 @@ test("only the target going offline before signed acceptance ends an invitation"
       assert.equal(s.active, phase === "playing");
     }
   }
+});
+
+test("media failure waits for signed clean close after native teardown", async (t) => {
+  const {s, ended, signals} = fixture(t);
+  const keys = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+  s.device = {key_version: 1, public_key: raw64(await crypto.subtle.exportKey("raw", keys.publicKey))};
+  s.active = true;
+  s.transportLost("媒体连接已中断");
+  assert.equal(s.active, false);
+  await new Promise(resolve => setTimeout(resolve, 570));
+  assert.equal(ended.length, 0);
+  const frame = {type:"session.close", v:1, id:crypto.randomUUID(), key_version:1, payload:{reason:"user"}};
+  await s.handle({...frame, sig:await sign(keys, "signal", frame)});
+  assert.deepEqual(ended, [["对方已断开连接", "user"]]);
+  assert.deepEqual(signals, []);
+});
+
+test("a real missing signed close still has a deadline", async (t) => {
+  const {s, ended} = fixture(t);
+  t.mock.timers.enable({apis:["setTimeout"]});
+  s.transportLost("新会话未建立媒体连接，请重新连接");
+  t.mock.timers.tick(PEER_CLOSE_GRACE_MS - 1);
+  assert.equal(ended.length, 0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(ended, [["新会话未建立媒体连接，请重新连接","transport"]]);
+});
+
+test("cleanup of an old session must not detach a new video stream", (t) => {
+  const {s, ended} = fixture(t);
+  const fresh = {};
+  s.video.srcObject = fresh;
+  s.video.muted = false;
+  s.end("user");
+  assert.equal(s.video.srcObject, fresh);
+  assert.equal(s.video.muted, false);
+  assert.deepEqual(ended,[["已断开连接","user"]]);
 });

@@ -53,6 +53,91 @@ pub enum BackgroundAction {
     SetText { text: String },
     Scroll { dx: f64, dy: f64 },
 }
+
+/// Keystrokes delivered to the field selected by an earlier in-window click.
+/// These carry no frame stamp: a video refresh must not invalidate typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaretEdge {
+    Start,
+    End,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum KeyAction {
+    /// Insert (or replace the current selection with) text at the located caret.
+    Type { text: String },
+    /// Delete one whole grapheme cluster before the caret, or the selection.
+    Backspace,
+    /// Move the caret by N grapheme clusters (negative = left).
+    Move { delta: i32 },
+    /// Move to the start/end of the whole field. In a multi-line text area this
+    /// is the field edge, not the visual line boundary; Home/End are mapped here
+    /// explicitly and must be validated against a real editor.
+    MoveTo { edge: CaretEdge },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Real OS-level mouse, scroll, keyboard shortcut and IME/Unicode text input
+/// targeting a bound seamless window, using normalized window coordinates [0, 1].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WindowInput {
+    MouseMove {
+        nx: f64,
+        ny: f64,
+    },
+    MouseDown {
+        nx: f64,
+        ny: f64,
+        button: MouseButton,
+        #[serde(default = "default_clicks")]
+        clicks: u8,
+    },
+    MouseUp {
+        nx: f64,
+        ny: f64,
+        button: MouseButton,
+        #[serde(default = "default_clicks")]
+        clicks: u8,
+    },
+    MouseDrag {
+        nx: f64,
+        ny: f64,
+        button: MouseButton,
+    },
+    Scroll {
+        nx: f64,
+        ny: f64,
+        dx: f64,
+        dy: f64,
+        #[serde(default)]
+        precise: bool,
+    },
+    /// Hardware key using USB HID usage code (4..=231) and modifier bitmask:
+    /// bit 0 = Shift, bit 1 = Control, bit 2 = Alt/Option, bit 3 = Meta/Command.
+    Key {
+        hid: u16,
+        down: bool,
+        #[serde(default)]
+        modifiers: u8,
+    },
+    /// Committed Unicode / IME text string.
+    Text {
+        text: String,
+    },
+}
+
+fn default_clicks() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 pub enum Command {
@@ -92,6 +177,9 @@ pub enum Command {
         viewport: Viewport,
         x: f64,
         y: f64,
+        /// Generation of the click that produced this action. The host only
+        /// arms a text selection for a confirmed press of this generation.
+        seq: u64,
         action: BackgroundAction,
     },
     #[serde(rename = "seamless.window.map_input")]
@@ -100,6 +188,22 @@ pub enum Command {
         viewport: Viewport,
         x: f64,
         y: f64,
+    },
+    /// Operate on the caret selected by a prior click without a fresh frame stamp.
+    #[serde(rename = "seamless.window.key")]
+    Key {
+        window_id: String,
+        lease: u64,
+        /// Must equal the generation of the host-confirmed text selection.
+        seq: u64,
+        action: KeyAction,
+    },
+    /// Direct OS-level mouse/keyboard/IME input into a bound seamless window.
+    #[serde(rename = "seamless.window.input")]
+    Input {
+        window_id: String,
+        lease: u64,
+        event: WindowInput,
     },
 }
 
@@ -164,6 +268,8 @@ pub enum ControlError {
     StaleLease,
     #[error("refresh the window frame before mapping input")]
     StaleFrame,
+    #[error("the confirmed text selection is no longer active")]
+    StaleSelection,
     #[error("point is outside the displayed window")]
     OutsideWindow,
     #[error("invalid window geometry")]

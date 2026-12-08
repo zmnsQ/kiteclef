@@ -12,7 +12,8 @@ CHALLENGE = "5ab32893-199c-4e98-be36-642282104c99"
 EMAIL = "owner@example.test"
 EXPIRY = "2099-01-01T00:00:00Z"
 state = dict(devices={}, issued_access=[], refresh=None, trust=None, access=None, rotations=0,
-             resends=0, logouts=[], sockets=0, ttl=900, revoke=False, trust_used=False)
+             resends=0, logouts=[], sockets=0, ttl=900, revoke=False, trust_used=False,
+             idem={}, refresh_keys=[])
 
 
 def issued(legacy=False):
@@ -106,6 +107,13 @@ class Control(BaseHTTPRequestHandler):
             return self.reply(200, dict(access_token='guest-access', refresh_token='guest-refresh',
                 account_id=ACCOUNT, token_type='Bearer', expires_in=900, device_id=str(uuid.uuid4())))
         if path == 'auth/refresh':
+            key = self.headers.get('Idempotency-Key')
+            if key:
+                state['refresh_keys'].append(key)
+                cached = state['idem'].get(key)
+                if cached is not None and state['refresh'] == cached['refresh_token']:
+                    state['resends'] += 1
+                    return self.reply(200, cached)
             if state.get('unavailable'):
                 return self.reply(503, dict(code='UNAVAILABLE'))
             if state.get('hold_refresh'):
@@ -116,7 +124,13 @@ class Control(BaseHTTPRequestHandler):
             if state['revoke'] or not state['refresh'] or state['refresh'] != body.get('refresh_token'):
                 return self.reply(401, dict(code='UNAUTHENTICATED'))
             state['rotations'] += 1
-            return self.reply(200, issued())
+            result = issued()
+            if key:
+                state['idem'][key] = result
+            if state.get('lose_refresh_response'):
+                state['lose_refresh_response'] = False
+                return self.reply(503, dict(code='UNAVAILABLE'))
+            return self.reply(200, result)
         if path == 'auth/logout':
             state['logouts'].append(dict(forget=body['forget_device'],
                 current_refresh=bool(state['refresh'] and body.get('refresh_token') == state['refresh']),

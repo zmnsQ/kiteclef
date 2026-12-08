@@ -3,8 +3,8 @@ use super::runtime::{allowed, reason, Record};
 use anyhow::{anyhow, ensure, Context, Result};
 use rd_seamless::{
     protocol::{Outcome, Success},
-    AppTarget, BackendError, Binding, Command, Grants, Host, NativeWindow, Operation, Request,
-    WindowBackend, WindowInfo, WindowScope,
+    AppTarget, BackendError, BackgroundAccess, Binding, Command, Grants, Host, NativeWindow,
+    Operation, Request, WindowBackend, WindowInfo, WindowScope,
 };
 use serde_json::{json, Value};
 use std::{
@@ -36,12 +36,31 @@ fn permissions() -> (bool, bool) {
     (true, true)
 }
 
+// Direct mouse and keyboard injection has an additional OS check on macOS.
+#[cfg(target_os = "macos")]
+fn can_post_events() -> bool {
+    extern "C" {
+        fn CGPreflightPostEventAccess() -> bool;
+    }
+    unsafe { CGPreflightPostEventAccess() }
+}
+#[cfg(windows)]
+fn can_post_events() -> bool {
+    true
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Identity(u64, u32, String);
 impl From<&NativeWindow> for Identity {
     fn from(w: &NativeWindow) -> Self {
         Self(w.id, w.pid, w.bundle_or_exe.clone())
     }
+}
+// Keep the native executable/bundle private. Stable for the host process,
+// including reconnects; intentionally rotates when that process restarts.
+fn native_app_key(app: &str) -> String {
+    static SALT: std::sync::OnceLock<Uuid> = std::sync::OnceLock::new();
+    rd_identity::sha256_hex(format!("{}\n{app}", SALT.get_or_init(Uuid::new_v4)).as_bytes())
 }
 fn ordinary_account_window(w: &NativeWindow) -> bool {
     let app = w.bundle_or_exe.to_ascii_lowercase();
@@ -89,6 +108,7 @@ fn ordinary_account_window(w: &NativeWindow) -> bool {
 #[cfg(target_os = "macos")]
 pub(super) fn background_apps() -> Result<Value> {
     let mut native = Platform::default();
+    let accessibility = permissions().1;
     let mut apps = BTreeMap::new();
     for w in native
         .list_account_windows()?
@@ -98,12 +118,12 @@ pub(super) fn background_apps() -> Result<Value> {
         apps.insert(w.bundle_or_exe, w.app_name);
     }
     Ok(
-        json!({"apps":apps.into_iter().map(|(id,name)|json!({"identifier":id,"name":name})).collect::<Vec<_>>(),"background_actions":{"supported":true,"accessibility":permissions().1}}),
+        json!({"apps":apps.into_iter().map(|(id,name)|json!({"identifier":id,"name":name})).collect::<Vec<_>>(),"background_actions":{"supported":true,"accessibility":accessibility},"dock_badges":{"supported":true,"accessibility":accessibility}}),
     )
 }
 struct Filtered {
-    background: BTreeSet<String>,
     ordinary: bool,
+    background: Arc<AtomicBool>,
     view_scope: &'static str,
     native: Rc<RefCell<Platform>>,
     windows: BTreeSet<Identity>,
@@ -158,8 +178,9 @@ impl WindowBackend for Filtered {
         action: &rd_seamless::protocol::BackgroundAction,
     ) -> Result<(), BackendError> {
         self.live(false)?;
-        if self.view_scope != "seamless"
-            || !self.background.contains(&window.bundle_or_exe)
+        if !self.background.load(Ordering::Acquire)
+            || self.inputs.load(Ordering::Acquire) != self.approved
+            || self.view_scope != "seamless"
             || !ordinary_account_window(window)
             || !permissions().1
         {
@@ -174,6 +195,33 @@ impl WindowBackend for Filtered {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (frame, point, action);
+            Err(BackendError::Unsupported)
+        }
+    }
+    fn key_in_window(
+        &mut self,
+        window: &NativeWindow,
+        lease: u64,
+        action: &rd_seamless::protocol::KeyAction,
+    ) -> Result<(), BackendError> {
+        self.live(false)?;
+        if !self.background.load(Ordering::Acquire)
+            || self.inputs.load(Ordering::Acquire) != self.approved
+            || self.view_scope != "seamless"
+            || !ordinary_account_window(window)
+            || !permissions().1
+        {
+            return Err(BackendError::PermissionDenied);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.native
+                .borrow_mut()
+                .key_in_window(window, lease, action)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = action;
             Err(BackendError::Unsupported)
         }
     }
@@ -200,6 +248,20 @@ impl WindowBackend for Filtered {
         self.live(true)?;
         self.native.borrow_mut().control(id, op)
     }
+    fn window_input(
+        &mut self,
+        window: &NativeWindow,
+        event: &rd_seamless::protocol::WindowInput,
+    ) -> Result<(), BackendError> {
+        self.live(true)?;
+        if !permissions().1 || !can_post_events() {
+            return Err(BackendError::PermissionDenied);
+        }
+        if self.view_scope == "seamless" && !ordinary_account_window(window) {
+            return Err(BackendError::PermissionDenied);
+        }
+        self.native.borrow_mut().window_input(window, event)
+    }
     fn launch(&mut self, app: &AppTarget) -> Result<(), BackendError> {
         self.live(true)?;
         self.native.borrow_mut().launch(app)
@@ -208,6 +270,8 @@ impl WindowBackend for Filtered {
 enum Work {
     Local(Option<u32>),
     Ordinary,
+    #[cfg(target_os = "macos")]
+    ConfigureBadges(Vec<String>),
     Share(Value),
     Request(String, Command),
     Tick,
@@ -235,7 +299,7 @@ impl Worker {
         scopes: watch::Receiver<Vec<String>>,
         inputs: Arc<AtomicU32>,
         view_scope: &'static str,
-        background: BTreeSet<String>,
+        background: Arc<AtomicBool>,
         capture_owner: Option<mpsc::Sender<()>>,
     ) -> Result<Self> {
         let (jobs, mut rx) = mpsc::channel::<Job>(3);
@@ -250,6 +314,11 @@ impl Worker {
                         break;
                     }
                     let result = match work {
+                        #[cfg(target_os = "macos")]
+                        Work::ConfigureBadges(apps) => {
+                            desk.badge_apps = apps.into_iter().collect();
+                            Ok(Output::Idle)
+                        }
                         Work::Ordinary => desk.ordinary().map(Output::Changed),
                         Work::Local(pid) => desk.inventory(pid).map(Output::Json),
                         Work::Share(p) => desk.share(p).map(Output::Changed),
@@ -276,6 +345,11 @@ impl Worker {
             .await
             .map_err(|_| anyhow!("native window worker closed"))?;
         rx.await?
+    }
+    #[cfg(target_os = "macos")]
+    pub async fn configure_badges(&self, apps: Vec<String>) -> Result<()> {
+        self.call(Work::ConfigureBadges(apps)).await?;
+        Ok(())
     }
     pub async fn ordinary(&self) -> Result<Value> {
         match self.call(Work::Ordinary).await? {
@@ -322,8 +396,8 @@ impl Worker {
     }
 }
 struct Desktop {
-    background: BTreeSet<String>,
     operable: BTreeSet<String>,
+    background: Arc<AtomicBool>,
     view_scope: &'static str,
     native: Rc<RefCell<Platform>>,
     listed: BTreeMap<String, NativeWindow>,
@@ -332,10 +406,20 @@ struct Desktop {
     selected_apps: Vec<String>,
     launch: bool,
     control: bool,
+    ordinary_mode: bool,
+    last_input_capabilities: (bool, bool, bool),
     epoch: String,
     host: Option<Host<Filtered>>,
     active: BTreeMap<String, u64>,
+    last_frame_sig: BTreeMap<String, (u32, u32, u64, std::time::Instant)>,
     snapshot: Vec<WindowInfo>,
+    native_keys: BTreeMap<String, String>,
+    #[cfg(target_os = "macos")]
+    badge_apps: BTreeSet<String>,
+    #[cfg(target_os = "macos")]
+    badge_values: BTreeMap<String, u32>,
+    #[cfg(target_os = "macos")]
+    badge_probe: super::badge::Probe,
     seq: u64,
     rr: usize,
     last_refresh: Option<std::time::Instant>,
@@ -352,12 +436,12 @@ impl Desktop {
         inputs: Arc<AtomicU32>,
         alive: Arc<AtomicBool>,
         view_scope: &'static str,
-        background: BTreeSet<String>,
+        background: Arc<AtomicBool>,
     ) -> Self {
         Self {
             native: Default::default(),
-            background,
             operable: BTreeSet::new(),
+            background,
             view_scope,
             listed: Default::default(),
             apps: Default::default(),
@@ -365,10 +449,20 @@ impl Desktop {
             selected_apps: vec![],
             launch: false,
             control: false,
+            ordinary_mode: false,
+            last_input_capabilities: (false, false, false),
             epoch: Uuid::new_v4().to_string(),
             host: None,
             active: Default::default(),
+            last_frame_sig: Default::default(),
             snapshot: vec![],
+            native_keys: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            badge_apps: Default::default(),
+            #[cfg(target_os = "macos")]
+            badge_values: Default::default(),
+            #[cfg(target_os = "macos")]
+            badge_probe: Default::default(),
             seq: 0,
             rr: 0,
             last_refresh: None,
@@ -386,13 +480,19 @@ impl Desktop {
         }
         self.epoch = Uuid::new_v4().to_string();
         self.snapshot.clear();
+        self.native_keys.clear();
+        #[cfg(target_os = "macos")]
+        self.badge_values.clear();
         self.operable.clear();
         self.shared_apps.clear();
         self.active.clear();
+        self.last_frame_sig.clear();
         self.windows.clear();
         self.selected_apps.clear();
         self.control = false;
         self.launch = false;
+        self.ordinary_mode = false;
+        self.last_input_capabilities = (false, false, false);
         self.why = None;
     }
     fn inventory(&mut self, pid: Option<u32>) -> Result<Value> {
@@ -446,8 +546,8 @@ impl Desktop {
         );
         self.clear();
         let backend = Filtered {
-            background: self.background.clone(),
             ordinary: true,
+            background: self.background.clone(),
             view_scope: self.view_scope,
             native: self.native.clone(),
             windows: BTreeSet::new(),
@@ -457,18 +557,20 @@ impl Desktop {
             inputs: self.inputs.clone(),
             approved: self.inputs.load(Ordering::Acquire),
         };
-        let mut host = Host::new(
+        let can_control = allowed(&self.scopes, "input") && permissions().1;
+        let host = Host::new(
             backend,
             Grants {
                 scope: WindowScope::AllWindows,
                 capture: true,
-                control: false,
+                control: can_control,
                 launch_catalog: BTreeMap::new(),
+                background: BackgroundAccess::BoundWindow,
+                background_control: self.background.load(Ordering::Acquire),
             },
         );
-        if self.view_scope == "seamless" {
-            host.set_background_apps(self.background.clone());
-        }
+        self.control = can_control;
+        self.ordinary_mode = true;
         self.host = Some(host);
         self.refresh()?;
         Ok(self.status())
@@ -528,8 +630,8 @@ impl Desktop {
         approved_apps.extend(windows.iter().map(|w| w.2.clone()));
         self.clear();
         let backend = Filtered {
-            background: self.background.clone(),
             ordinary: false,
+            background: Arc::new(AtomicBool::new(control)),
             view_scope: self.view_scope,
             native: self.native.clone(),
             windows,
@@ -539,18 +641,17 @@ impl Desktop {
             inputs: self.inputs.clone(),
             approved: self.inputs.load(Ordering::Acquire),
         };
-        let mut host = Host::new(
+        let host = Host::new(
             backend,
             Grants {
                 scope: WindowScope::Applications(approved_apps),
                 capture: true,
                 control,
                 launch_catalog: catalog,
+                background: BackgroundAccess::BoundWindow,
+                background_control: control,
             },
         );
-        if self.view_scope == "seamless" {
-            host.set_background_apps(self.background.clone());
-        }
         self.host = Some(host);
         self.windows = win;
         self.shared_apps = apps
@@ -567,21 +668,57 @@ impl Desktop {
         self.refresh()?;
         Ok(self.status())
     }
+    fn input_capabilities(&self) -> (bool, bool, bool) {
+        let accessibility = permissions().1;
+        let can_post = can_post_events();
+        let direct = self.control && allowed(&self.scopes, "input") && accessibility && can_post;
+        (accessibility, can_post, direct)
+    }
     fn status(&self) -> Value {
+        let (accessibility, can_post, direct) = self.input_capabilities();
         let rows: Vec<_> = self
             .snapshot
             .iter()
             .map(|w| {
                 let mut wv = json!(w);
+                wv["native_app_key"] = json!(self.native_keys.get(&w.window_id));
+                #[cfg(target_os = "macos")]
+                if self.active.contains_key(&w.window_id) {
+                    if let Some(count) = self.badge_values.get(&w.window_id) {
+                        wv["dock_badge"] = json!(count);
+                    }
+                }
                 wv["background_actions"] = if self.operable.contains(&w.window_id) {
-                    json!(["press", "set_text", "scroll"])
+                    json!([
+                        "press",
+                        "set_text",
+                        "scroll",
+                        "type",
+                        "backspace",
+                        "move",
+                        "move_to"
+                    ])
                 } else {
                     json!([])
                 };
                 wv
             })
             .collect();
-        json!({"background_actions":{"supported":cfg!(target_os="macos") && self.view_scope=="seamless","accessibility":permissions().1},"epoch":self.epoch,"enabled":self.host.is_some(),"control":self.control,"allow_launch":self.launch,"bindings":self.active,"attached":self.active.iter().map(|(id,lease)|json!({"window_id":id,"lease":lease})).collect::<Vec<_>>(),"revision":self.revision,"windows":rows,"apps":self.shared_apps,"reason":self.why})
+        json!({
+            "background_actions":{"supported":cfg!(target_os="macos") && self.view_scope=="seamless","accessibility":accessibility},
+            "direct_input": direct,
+            "input_permission": accessibility && can_post,
+            "epoch":self.epoch,
+            "enabled":self.host.is_some(),
+            "control":self.control,
+            "allow_launch":self.launch,
+            "bindings":self.active,
+            "attached":self.active.iter().map(|(id,lease)|json!({"window_id":id,"lease":lease})).collect::<Vec<_>>(),
+            "revision":self.revision,
+            "windows":rows,
+            "apps":self.shared_apps,
+            "reason":self.why
+        })
     }
     fn invoke(&mut self, cmd: Command) -> Result<Success> {
         self.seq += 1;
@@ -596,6 +733,40 @@ impl Desktop {
             Outcome::Err { error } => Err(anyhow!(reason(&error))),
         }
     }
+    #[cfg(target_os = "macos")]
+    fn refresh_badges(&mut self) -> bool {
+        let mut targets = Vec::new();
+        if self.view_scope == "seamless"
+            && !self.ordinary_mode
+            && !self.badge_apps.is_empty()
+            && !self.selected_apps.is_empty()
+            && allowed(&self.scopes, "seamless")
+            && permissions().1
+        {
+            if let Some(host) = &self.host {
+                for (id, &lease) in &self.active {
+                    if let Some(w) = host.attached_native(&Binding {
+                        window_id: id.clone(),
+                        lease,
+                    }) {
+                        if self.badge_apps.contains(&w.bundle_or_exe)
+                            && self.selected_apps.iter().any(|key| {
+                                self.apps
+                                    .get(key)
+                                    .is_some_and(|(_, app)| app == &w.bundle_or_exe)
+                            })
+                        {
+                            targets.push((id.clone(), lease, w.pid, w.bundle_or_exe.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        let values = self.badge_probe.observe(targets);
+        let changed = self.badge_values != *values;
+        self.badge_values.clone_from(values);
+        changed
+    }
     fn refresh(&mut self) -> Result<bool> {
         let Success::Snapshot(s) = self.invoke(Command::List {})? else {
             unreachable!()
@@ -603,20 +774,40 @@ impl Desktop {
         self.revision = s.revision;
         let mut windows = s.windows;
         let permission = permissions().1;
+        let mut control_changed = false;
+        if self.ordinary_mode {
+            let next_control = allowed(&self.scopes, "input") && permission;
+            if next_control != self.control {
+                self.control = next_control;
+                if let Some(h) = self.host.as_mut() {
+                    h.set_control(next_control);
+                }
+                control_changed = true;
+            }
+        }
         let operable = windows
             .iter()
-            .filter(|w| {
+            .filter(|_| {
                 permission
                     && cfg!(target_os = "macos")
                     && self.view_scope == "seamless"
-                    && self.background.contains(&w.bundle_or_exe)
+                    && self.background.load(Ordering::Acquire)
             })
             .map(|w| w.window_id.clone())
             .collect();
-        let permission_changed = self.operable != operable;
+        let capabilities = self.input_capabilities();
+        let permission_changed = self.operable != operable
+            || control_changed
+            || capabilities != self.last_input_capabilities;
+        self.last_input_capabilities = capabilities;
         self.operable = operable;
         windows.truncate(128);
+        self.native_keys.clear();
         for w in &mut windows {
+            if !w.bundle_or_exe.trim().is_empty() {
+                self.native_keys
+                    .insert(w.window_id.clone(), native_app_key(&w.bundle_or_exe));
+            }
             w.bundle_or_exe.clear();
             w.title = w.title.chars().take(160).collect();
             w.app_name = w.app_name.chars().take(80).collect();
@@ -625,6 +816,8 @@ impl Desktop {
         self.active
             .retain(|id, _| windows.iter().any(|w| &w.window_id == id));
         self.snapshot = windows;
+        #[cfg(target_os = "macos")]
+        let changed = self.refresh_badges() || changed;
         Ok(changed)
     }
     fn request(&mut self, epoch: String, c: Command) -> Result<Value> {
@@ -699,7 +892,11 @@ impl Desktop {
             }
             _ => {}
         }
-        Ok(serde_json::to_value(result)?)
+        let mut wire = serde_json::to_value(result)?;
+        if let Command::Attach { window_id } = &c {
+            wire["window"]["native_app_key"] = json!(self.native_keys.get(window_id));
+        }
+        Ok(wire)
     }
     fn tick(&mut self) -> Result<Output> {
         if self.host.is_none() {
@@ -725,7 +922,25 @@ impl Desktop {
         };
         match self.host.as_mut().unwrap().capture(&binding) {
             Ok((header, frame)) => {
+                let sig = frame_signature(&frame);
+                let now = std::time::Instant::now();
+                let same =
+                    self.last_frame_sig
+                        .get(&binding.window_id)
+                        .is_some_and(|&(w, h, prev, at)| {
+                            w == frame.width
+                                && h == frame.height
+                                && prev == sig
+                                && now.duration_since(at) < std::time::Duration::from_millis(900)
+                        });
+                if same {
+                    return Ok(Output::Idle);
+                }
                 let bytes = rd_seamless::surface_io::encode(&frame)?;
+                self.last_frame_sig.insert(
+                    binding.window_id.clone(),
+                    (frame.width, frame.height, sig, now),
+                );
                 self.why = None;
                 Ok(Output::Frame(Record {
                     meta: json!({"type":"frame","epoch":self.epoch,"header":header}),
@@ -736,9 +951,25 @@ impl Desktop {
             Err(e) => {
                 let _ = self.host.as_mut().unwrap().detach(&binding);
                 self.active.remove(&binding.window_id);
+                self.last_frame_sig.remove(&binding.window_id);
                 self.why = Some(reason(&e));
                 Ok(Output::Changed(self.status()))
             }
         }
     }
+}
+
+fn frame_signature(frame: &rd_seamless::Frame) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let step = (frame.bgra.len() / 2048).max(1);
+    let mut i = 0;
+    while i < frame.bgra.len() {
+        let end = (i + 8).min(frame.bgra.len());
+        for &b in &frame.bgra[i..end] {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        i += step.max(8);
+    }
+    hash ^ ((u64::from(frame.width) << 32) | u64::from(frame.height))
 }

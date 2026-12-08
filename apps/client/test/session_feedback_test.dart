@@ -25,9 +25,9 @@ Future<(DeskController, FakeNode)> connect() async {
 
 void main() {
   testWidgets(
-    'HUD geometry stays fixed as samples arrive, fades on idle and expands on hover',
+    'session readings stay fixed and pass mouse clicks to the remote canvas',
     (t) async {
-      t.view.physicalSize = const Size(1280, 800);
+      t.view.physicalSize = const Size(1280, 720);
       t.view.devicePixelRatio = 1;
       addTearDown(t.view.resetPhysicalSize);
       addTearDown(t.view.resetDevicePixelRatio);
@@ -54,10 +54,11 @@ void main() {
           ),
         ),
       );
-      final surface = find.byKey(const Key('hud-surface'));
+      final surface = find.byKey(const Key('hud-metrics'));
       final measured = t.getRect(surface);
       for (final ms in [0.1, 123.4, null, 17.0]) {
         event('session.stats', {
+          'video': {'width': 5120, 'height': 2880},
           'hud': {
             'path': 'lan',
             'capture_delivery_ms': ms,
@@ -72,25 +73,19 @@ void main() {
       }
       expect(find.textContaining('采集交付', findRichText: true), findsNothing);
       await t.pump(const Duration(seconds: 4));
-      await t.pump(const Duration(milliseconds: 220));
-      final idle = t.getRect(surface);
-      expect(idle.width, lessThan(measured.width));
-      expect(
-        t.widget<AnimatedOpacity>(find.byKey(const Key('hud-opacity'))).opacity,
-        lessThan(.3),
-      );
+      expect(t.getRect(surface), measured);
+      expect(find.byKey(const Key('session-floating-menu')), findsNothing);
       final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
       await mouse.addPointer(location: const Offset(1, 600));
-      await mouse.moveTo(idle.center);
+      await mouse.moveTo(measured.center);
       await t.pump();
-      await t.pump(const Duration(milliseconds: 220));
-      expect(t.getRect(surface), measured);
-      await t.pump(const Duration(seconds: 4));
+      expect(find.byKey(const Key('session-floating-menu')), findsNothing);
+      await mouse.down(measured.center);
+      await mouse.up();
       expect(
-        t.widget<AnimatedOpacity>(find.byKey(const Key('hud-opacity'))).opacity,
-        1,
+        n.calls.where((c) => c.$1 == 'input.button').map((c) => c.$2['down']),
+        [true, false],
       );
-      await mouse.moveTo(const Offset(2, 600));
       await mouse.removePointer();
       await t.pumpWidget(const SizedBox.shrink());
       d.dispose();
@@ -194,7 +189,9 @@ void main() {
       expect(find.text(text), findsOneWidget);
       expect(
         t.getBottomLeft(find.text(text)).dy,
-        lessThan(t.getTopLeft(find.byKey(const Key('hud-toggle'))).dy),
+        lessThan(
+          t.getTopLeft(find.byKey(const Key('session-passive-status'))).dy,
+        ),
       );
       await t.tap(find.byTooltip('关闭仅观看提示'));
       event('session.permissions.changed', why);

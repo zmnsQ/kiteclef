@@ -1,0 +1,314 @@
+// ServerConfig.swift
+// Server configuration management for USB/IP server
+
+import Foundation
+import Common
+
+/// Type alias for log level to use Common.LogLevel
+public typealias LogLevel = Common.LogLevel
+
+/// Codable conformance for DispatchQoS.QoSClass, used by ServerConfig's synthesized
+/// Codable for the usbRequestQoS property.
+///
+/// Unlike LogLevel — which this project owns and whose conformance now lives in the
+/// Common module — QoSClass belongs to Dispatch, so the conformance is unavoidably
+/// retroactive. @retroactive acknowledges that: if Apple ever adds Codable to
+/// QoSClass, this declaration loses to theirs and the encoding could change.
+extension DispatchQoS.QoSClass: @retroactive Codable {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+
+        switch rawValue.lowercased() {
+        case "background": self = .background
+        case "utility": self = .utility
+        case "default": self = .default
+        case "userinitiated": self = .userInitiated
+        case "userinteractive": self = .userInteractive
+        case "unspecified": self = .unspecified
+        default:
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Invalid QoS class: \(rawValue)"
+                )
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        let rawValue: String
+
+        switch self {
+        case .background: rawValue = "background"
+        case .utility: rawValue = "utility"
+        case .default: rawValue = "default"
+        case .userInitiated: rawValue = "userinitiated"
+        case .userInteractive: rawValue = "userinteractive"
+        case .unspecified: rawValue = "unspecified"
+        @unknown default: rawValue = "default"
+        }
+
+        try container.encode(rawValue)
+    }
+}
+
+/// Server configuration class
+public class ServerConfig: Codable {
+    /// Default configuration file name
+    public static let defaultConfigFileName = "usbipd-config.json"
+
+    /// Default USB/IP port
+    public static let defaultPort = 3240
+
+    /// Default log level
+    public static let defaultLogLevel = LogLevel.info
+
+    /// Default configuration directory name
+    public static let defaultConfigDirName = ".usbipd"
+
+    /// Port to listen on
+    public var port: Int
+
+    /// Log level for server operations
+    public var logLevel: LogLevel
+
+    /// Enable debug mode for protocol-level details
+    public var debugMode: Bool
+
+    /// Maximum number of concurrent client connections
+    public var maxConnections: Int
+
+    /// Connection timeout in seconds
+    public var connectionTimeout: TimeInterval
+
+    /// Log file path (nil means log to stdout only)
+    public var logFilePath: String?
+
+    // MARK: - USB Operation Configuration
+
+    /// Maximum concurrent USB requests per client connection
+    public var maxConcurrentRequests: Int
+
+    /// Maximum total concurrent requests across all clients
+    public var maxTotalConcurrentRequests: Int
+
+    /// Default timeout for USB operations in milliseconds
+    /// Per-transfer USB timeout in milliseconds.
+    ///
+    /// This defaulted to 5000, which breaks real clients: an IN endpoint with nothing
+    /// to say is normal, and adb was measured giving up when a bulk read returned
+    /// ETIMEDOUT after five seconds. Real usbip servers leave such reads pending until
+    /// data arrives or the client unlinks them.
+    ///
+    /// It cannot simply be removed. UNLINK currently answers RET_UNLINK without
+    /// aborting the in-flight IOKit read, so the read is only reclaimed when this
+    /// timeout expires — without it, a cancelled transfer would leak permanently.
+    /// Wiring AbortPipe into the unlink path is what would allow unlimited waits.
+    public var usbOperationTimeout: UInt32
+
+    /// Maximum buffer size for USB transfers (1MB default)
+    public var maxUSBBufferSize: UInt32
+
+    /// Maximum number of pending URBs per device
+    public var maxPendingURBsPerDevice: Int
+
+    /// USB request processing queue quality of service
+    public var usbRequestQoS: DispatchQoS.QoSClass
+
+    /// Initialize with default values
+    public init(
+        port: Int = defaultPort,
+        logLevel: LogLevel = defaultLogLevel,
+        debugMode: Bool = false,
+        maxConnections: Int = 10,
+        connectionTimeout: TimeInterval = 30.0,
+        logFilePath: String? = nil,
+        maxConcurrentRequests: Int = 16,
+        maxTotalConcurrentRequests: Int = 64,
+        usbOperationTimeout: UInt32 = 60000,
+        maxUSBBufferSize: UInt32 = 1048576,
+        maxPendingURBsPerDevice: Int = 32,
+        usbRequestQoS: DispatchQoS.QoSClass = .userInitiated,
+    ) {
+        self.port = port
+        self.logLevel = logLevel
+        self.debugMode = debugMode
+        self.maxConnections = maxConnections
+        self.connectionTimeout = connectionTimeout
+        self.logFilePath = logFilePath
+        self.maxConcurrentRequests = maxConcurrentRequests
+        self.maxTotalConcurrentRequests = maxTotalConcurrentRequests
+        self.usbOperationTimeout = usbOperationTimeout
+        self.maxUSBBufferSize = maxUSBBufferSize
+        self.maxPendingURBsPerDevice = maxPendingURBsPerDevice
+        self.usbRequestQoS = usbRequestQoS
+    }
+
+    /// Load configuration from file
+    /// - Parameter filePath: Path to configuration file (optional, uses default if nil)
+    /// - Returns: ServerConfig instance loaded from file, or default config if file doesn't exist
+    /// - Throws: Configuration loading errors
+    public static func load(from filePath: String? = nil) throws -> ServerConfig {
+        let configPath = filePath ?? defaultConfigPath()
+
+        // Return default config if file doesn't exist
+        guard FileManager.default.fileExists(atPath: configPath) else {
+            return ServerConfig()
+        }
+
+        do {
+            let data = try Data(contentsOf: URL(fileURLWithPath: configPath))
+            let decoder = JSONDecoder()
+            let config = try decoder.decode(ServerConfig.self, from: data)
+
+            // Validate the loaded configuration
+            try config.validate()
+
+            return config
+        } catch let decodingError as DecodingError {
+            throw ServerError.configurationError("Failed to decode configuration from \(configPath): \(decodingError.localizedDescription)")
+        } catch let validationError as ServerError {
+            throw validationError
+        } catch {
+            throw ServerError.configurationError("Failed to load configuration from \(configPath): \(error.localizedDescription)")
+        }
+    }
+
+    /// Save configuration to file
+    /// - Parameter filePath: Path to save configuration file (optional, uses default if nil)
+    /// - Throws: Configuration saving errors
+    public func save(to filePath: String? = nil) throws {
+        // Validate before saving
+        try validate()
+
+        let configPath = filePath ?? ServerConfig.defaultConfigPath()
+
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(self)
+
+            // Create directory if it doesn't exist
+            let configURL = URL(fileURLWithPath: configPath)
+            let configDir = configURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true, attributes: nil)
+
+            try data.write(to: configURL, options: .atomic)
+        } catch let encodingError as EncodingError {
+            throw ServerError.configurationError("Failed to encode configuration for \(configPath): \(encodingError.localizedDescription)")
+        } catch {
+            throw ServerError.configurationError("Failed to save configuration to \(configPath): \(error.localizedDescription)")
+        }
+    }
+
+    /// Get default configuration file path
+    /// - Returns: Default path for configuration file
+    public static func defaultConfigPath() -> String {
+        URL(fileURLWithPath: configDirectoryPath(), isDirectory: true)
+            .appendingPathComponent(defaultConfigFileName).path
+    }
+
+    /// Get configuration directory path
+    /// - Returns: Path to configuration directory
+    public static func configDirectoryPath() -> String {
+        if let override = ProcessInfo.processInfo.environment["USBIPD_STATE_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true).path
+        }
+        let homeDir = FileManager.default.homeDirectoryForCurrentUser
+        return homeDir.appendingPathComponent(defaultConfigDirName).path
+    }
+
+    /// Check if a log message should be logged based on current log level
+    /// - Parameter messageLevel: Log level of the message
+    /// - Returns: True if message should be logged
+    public func shouldLog(level messageLevel: LogLevel) -> Bool {
+        return messageLevel >= logLevel
+    }
+
+    /// Validate configuration values
+    /// - Throws: Configuration validation errors
+    public func validate() throws {
+        guard port > 0 && port <= 65535 else {
+            throw ServerError.configurationError("Invalid port number: \(port). Must be between 1 and 65535.")
+        }
+
+        guard maxConnections > 0 else {
+            throw ServerError.configurationError("Invalid max connections: \(maxConnections). Must be greater than 0.")
+        }
+
+        guard connectionTimeout > 0 else {
+            throw ServerError.configurationError("Invalid connection timeout: \(connectionTimeout). Must be greater than 0.")
+        }
+
+        // Validate USB operation parameters
+        guard maxConcurrentRequests > 0 && maxConcurrentRequests <= 128 else {
+            throw ServerError.configurationError("Invalid max concurrent requests: \(maxConcurrentRequests). Must be between 1 and 128.")
+        }
+
+        guard maxTotalConcurrentRequests > 0 && maxTotalConcurrentRequests >= maxConcurrentRequests else {
+            throw ServerError.configurationError("Invalid max total concurrent requests: \(maxTotalConcurrentRequests). Must be >= maxConcurrentRequests.")
+        }
+
+        guard usbOperationTimeout > 0 && usbOperationTimeout <= 60000 else {
+            throw ServerError.configurationError("Invalid USB operation timeout: \(usbOperationTimeout)ms. Must be between 1 and 60000ms.")
+        }
+
+        guard maxUSBBufferSize > 0 && maxUSBBufferSize <= 10485760 else { // 10MB limit
+            throw ServerError.configurationError("Invalid max USB buffer size: \(maxUSBBufferSize) bytes. Must be between 1 and 10MB.")
+        }
+
+        guard maxPendingURBsPerDevice > 0 && maxPendingURBsPerDevice <= 256 else {
+            throw ServerError.configurationError("Invalid max pending URBs per device: \(maxPendingURBsPerDevice). Must be between 1 and 256.")
+        }
+
+        // Validate System Extension configuration
+        // Validate log file path if specified
+        if let logPath = logFilePath {
+            let logFileURL = URL(fileURLWithPath: logPath)
+            let logDir = logFileURL.deletingLastPathComponent()
+
+            // Check if directory exists or can be created
+            if !FileManager.default.fileExists(atPath: logDir.path) {
+                do {
+                    try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true, attributes: nil)
+                } catch {
+                    throw ServerError.configurationError("Invalid log file path: \(logPath). Directory cannot be created: \(error.localizedDescription)")
+                }
+            }
+
+            // Check if file is writable or can be created
+            if FileManager.default.fileExists(atPath: logPath) {
+                guard FileManager.default.isWritableFile(atPath: logPath) else {
+                    throw ServerError.configurationError("Invalid log file path: \(logPath). File is not writable.")
+                }
+            } else {
+                guard FileManager.default.createFile(atPath: logPath, contents: nil, attributes: nil) else {
+                    throw ServerError.configurationError("Invalid log file path: \(logPath). File cannot be created.")
+                }
+                try FileManager.default.removeItem(atPath: logPath)
+            }
+        }
+    }
+
+    // The bind list used to live here, as `allowedDevices` with methods to add to and
+    // remove from it. It now lives in BoundDeviceStore, on its own, because it is state
+    // rather than configuration: it is written by `bind` and read by the daemon, while
+    // everything in this file is chosen by a person and read at startup.
+    //
+    // Keeping them together meant `bind` rewrote this whole file to append one string.
+    // Since the CLI falls back to a default configuration when this file will not
+    // parse, one malformed character turned the next `bind` into a silent reset of the
+    // port and the log level.
+
+    // MARK: - System Extension Bundle Configuration
+
+}
+
+/// Extension to add configuration error to ServerError
+extension ServerError {
+    public static func configurationError(_ message: String) -> ServerError {
+        return .initializationFailed("Configuration error: \(message)")
+    }
+}

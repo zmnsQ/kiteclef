@@ -1,0 +1,17 @@
+# Keep the vendored distribution limited to the CLI/core source and its focused tests.
+/*
+!/Package.swift
+!/LICENSE
+!/UPSTREAM.md
+!/Sources/
+/Sources/*
+!/Sources/Common/
+!/Sources/Common/**
+!/Sources/USBIPDCLI/
+!/Sources/USBIPDCLI/**
+!/Sources/USBIPDCore/
+!/Sources/USBIPDCore/**
+!/Tests/
+/Tests/*
+!/Tests/KiteclefTests/
+!/Tests/KiteclefTests/**

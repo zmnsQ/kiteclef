@@ -6,7 +6,7 @@ import 'dart:io';
 typedef Json = Map<String, dynamic>;
 typedef ReleaseReader = Future<Json> Function(Uri url);
 
-const desktopVersion = '0.2.5';
+const desktopVersion = '0.2.12';
 final githubLatest = Uri.https(
   'api.github.com',
   '/repos/zmnsQ/kiteclef/releases/latest',

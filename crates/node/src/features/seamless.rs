@@ -33,3 +33,6 @@ pub(crate) async fn local_background_apps() -> anyhow::Result<serde_json::Value>
         )
     }
 }
+
+#[cfg(target_os = "macos")]
+mod badge;

@@ -97,7 +97,8 @@
           "file.write",
           "terminal",
           "seamless",
-          "ports"
+          "ports",
+          "usb"
         ]
       },
       "minItems": 1,
@@ -110,7 +111,7 @@
           },
           "not": {
             "contains": {
-              "const": "ports"
+              "enum": ["ports", "usb"]
             }
           }
         },
@@ -128,13 +129,21 @@
           ]
         },
         {
-          "const": [
-            "seamless"
-          ]
+          "items": {
+            "enum": ["seamless", "input"]
+          },
+          "contains": {
+            "const": "seamless"
+          }
         },
         {
           "const": [
             "ports"
+          ]
+        },
+        {
+          "const": [
+            "usb"
           ]
         }
       ]
@@ -242,6 +251,13 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "desktop_handoff": {
+          "const": true
+        },
+        "handoff_nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
         "mode": {
           "type": "string",
           "enum": [
@@ -277,6 +293,20 @@
         "expires_at"
       ],
       "allOf": [
+        {
+          "if": { "required": ["handoff_nonce"] },
+          "then": { "required": ["desktop_handoff"] }
+        },
+        {
+          "if": { "required": ["desktop_handoff"] },
+          "then": {
+            "properties": {
+              "mode": { "const": "builtin.rtc" },
+              "scopes": { "contains": { "const": "input" } }
+            },
+            "not": { "required": ["grant_id"] }
+          }
+        },
         {
           "if": {
             "properties": {
@@ -346,6 +376,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "handoff_nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
         "invite_hash": {
           "type": "string",
           "pattern": "^[a-f0-9]{64}$"
@@ -356,14 +390,17 @@
             "declined",
             "expired",
             "untrusted",
-            "unsupported"
+            "unsupported",
+            "occupied"
           ]
         }
       },
       "required": [
         "invite_hash",
         "reason"
-      ]
+      ],
+      "if": { "required": ["handoff_nonce"] },
+      "then": { "properties": { "reason": { "const": "occupied" } } }
     },
     "Offer": {
       "type": "object",

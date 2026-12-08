@@ -4,6 +4,10 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <math.h>
+#import <dispatch/dispatch.h>
+#import <os/log.h>
+#import <stdatomic.h>
+#import <time.h>
 
 #import "backend.h"
 
@@ -257,9 +261,11 @@ static void targetsAt(id node, CGPoint point, NSString *kind, int depth, int *vi
     if (++*visited > 384 || depth > 18) { *incomplete = YES; return; }
     NSString *role = axGet(node, kAXRoleAttribute);
     NSString *subrole = axGet(node, kAXSubroleAttribute);
+    // Secure fields and modal surfaces stay off limits. Web areas are traversed:
+    // an ordinary web input is a legitimate AXTextField/AXTextArea target.
     if ([role isEqual:(__bridge NSString *)kAXSheetRole] ||
         [subrole isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole] ||
-        [role isEqual:@"AXWebArea"] || [role isEqual:@"AXDialog"]) return;
+        [role isEqual:@"AXDialog"]) return;
     CGRect bounds;
     BOOL geometric = axRect(node, &bounds);
     if (geometric && !CGRectContainsPoint(bounds, point)) return;
@@ -270,6 +276,7 @@ static void targetsAt(id node, CGPoint point, NSString *kind, int depth, int *vi
     BOOL text = [kind isEqual:@"set_text"];
     BOOL candidate = text ? ([role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"]) :
                             ([role isEqual:@"AXCheckBox"] || [role isEqual:@"AXRadioButton"] ||
+                             [role isEqual:@"AXSwitch"] ||
                              ([role isEqual:@"AXButton"] && ![@[@"AXCloseButton",@"AXMinimizeButton",@"AXZoomButton",@"AXFullScreenButton"] containsObject:subrole ?: @""]));
     if (![kind isEqual:@"scroll"] && candidate && geometric) {
         if ([axGet(node,kAXEnabledAttribute) boolValue] && ![matches containsObject:node]) [matches addObject:node];
@@ -279,6 +286,62 @@ static void targetsAt(id node, CGPoint point, NSString *kind, int depth, int *vi
     if ([children isKindOfClass:NSArray.class]) {
         for (id child in children) targetsAt(child,point,kind,depth+1,visited,incomplete,matches);
     }
+}
+
+// Convert a screen point into the character index under it. A caret set here is
+// what makes a later insert land between the click's neighbours instead of at
+// the start of the field or over the whole value.
+static BOOL axCaretAtPoint(id node, CGPoint point, CFIndex *outIndex) {
+    AXUIElementRef el = (__bridge AXUIElementRef)node;
+    AXValueRef pv = AXValueCreate(kAXValueCGPointType, &point);
+    if (!pv) return NO;
+    AXValueRef range = NULL;
+    AXError e = AXUIElementCopyParameterizedAttributeValue(el, kAXRangeForPositionParameterizedAttribute, pv,
+                                                           (CFTypeRef *)&range);
+    CFRelease(pv);
+    if (e != kAXErrorSuccess || !range) {
+        if (range) CFRelease(range);
+        return NO;
+    }
+    CFRange r;
+    BOOL ok = AXValueGetValue(range, kAXValueCFRangeType, &r);
+    CFRelease(range);
+    if (!ok || r.location < 0) return NO;
+    *outIndex = r.location;
+    return YES;
+}
+static BOOL axSetCaret(id node, CFIndex index) {
+    AXUIElementRef el = (__bridge AXUIElementRef)node;
+    CFRange r = CFRangeMake(index, 0);
+    AXValueRef v = AXValueCreate(kAXValueCFRangeType, &r);
+    if (!v) return NO;
+    AXError e = AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute, v);
+    CFRelease(v);
+    return e == kAXErrorSuccess;
+}
+static BOOL axSettable(id node, CFStringRef attr) {
+    Boolean writable = false;
+    AXUIElementRef el = (__bridge AXUIElementRef)node;
+    return AXUIElementIsAttributeSettable(el, attr, &writable) == kAXErrorSuccess && writable;
+}
+// A retained AX element is only valid while it still belongs to the leased window.
+// Re-walk the ancestry on every keystroke: a field can be replaced by a secure
+// input or moved under a sheet after the click that armed it.
+static BOOL axFieldBelongsToWindow(id field, id window) {
+    id node = field;
+    for (int i = 0; i < 24 && node; ++i) {
+        NSString *role = axGet(node, kAXRoleAttribute);
+        NSString *subrole = axGet(node, kAXSubroleAttribute);
+        if ([role isEqual:(__bridge NSString *)kAXSheetRole] ||
+            [role isEqual:@"AXDialog"] ||
+            [subrole isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole]) return NO;
+        if ([node isEqual:window]) return YES;
+        if ([role isEqual:(__bridge NSString *)kAXWindowRole]) return NO;
+        id parent = axGet(node, kAXParentAttribute);
+        if (!parent || [parent isEqual:node]) return NO;
+        node = parent;
+    }
+    return NO;
 }
 
 static RdMacResult backgroundAction(CGWindowID wid, pid_t pid, CGPoint point, NSDictionary *payload, id previous, void **selectedField) {
@@ -331,12 +394,19 @@ static RdMacResult backgroundAction(CGWindowID wid, pid_t pid, CGPoint point, NS
         return axStatus(AXUIElementSetAttributeValue(scrollbar,kAXValueAttribute,(__bridge CFNumberRef)@(next)));
     }
     if (replace || selectingText) {
-        Boolean writable=false;
-        if (AXUIElementIsAttributeSettable(el,kAXValueAttribute,&writable)!=kAXErrorSuccess || !writable) return status(3);
         if (selectingText) {
+            // Locate the character under the click and arm local insertion there.
+            // Refuse rather than silently falling back to the start of the field.
+            CFIndex index=0;
+            if (!axCaretAtPoint(target,point,&index) || !axSetCaret(target,index))
+                return failed(@"无法在点击位置定位远端光标");
+            if (!axSettable(target,kAXSelectedTextAttribute) ||
+                !axSettable(target,kAXSelectedTextRangeAttribute))
+                return failed(@"远端控件不支持局部文字输入");
             *selectedField=(__bridge_retained void *)target;
             return status(0);
         }
+        if (!axSettable(target,kAXValueAttribute)) return status(3);
         if (!previous || ![target isEqual:previous]) return status(3);
         return axStatus(AXUIElementSetAttributeValue(el,kAXValueAttribute,(__bridge CFStringRef)text));
     }
@@ -357,7 +427,454 @@ RdMacResult rd_mac_background(uint32_t wid,int32_t pid,int32_t x,int32_t y,const
         return backgroundAction(wid,pid,CGPointMake(x,y),payload,(__bridge id)previous,selectedField);
     }
 }
+// Read the substring in [start, end) from an AX text field.
+static CFStringRef axTextInRange(id node, CFIndex start, CFIndex end) {
+    if (end <= start) return NULL;
+    CFRange r = CFRangeMake(start, end - start);
+    AXValueRef v = AXValueCreate(kAXValueCFRangeType, &r);
+    if (!v) return NULL;
+    CFStringRef out = NULL;
+    AXError e = AXUIElementCopyParameterizedAttributeValue(
+        (__bridge AXUIElementRef)node, kAXStringForRangeParameterizedAttribute, v, (CFTypeRef *)&out);
+    CFRelease(v);
+    if (e != kAXErrorSuccess) { if (out) CFRelease(out); return NULL; }
+    return out;
+}
+// The complete grapheme cluster before a caret: combining marks, emoji ZWJ
+// sequences and surrogate pairs must be deleted as one unit, not per UTF-16 unit.
+static BOOL axGraphemeBefore(id node, CFIndex caret, CFRange *out) {
+    CFIndex span = 64;
+    while (span <= 8192) {
+        CFIndex start = MAX(0, caret - span);
+        CFStringRef prefix = axTextInRange(node, start, caret);
+        if (!prefix) return NO;
+        NSString *s = (__bridge NSString *)prefix;
+        NSUInteger n = s.length;
+        NSRange last = n ? [s rangeOfComposedCharacterSequenceAtIndex:n - 1] : NSMakeRange(NSNotFound, 0);
+        CFRelease(prefix);
+        if (last.location == NSNotFound) return NO;
+        // A cluster started before the probe window; widen and retry.
+        if (last.location == 0 && start > 0) { span *= 4; continue; }
+        *out = CFRangeMake(start + (CFIndex)last.location, (CFIndex)last.length);
+        return YES;
+    }
+    return NO;
+}
+static BOOL axCaretMove(id node, CFIndex caret, int delta, CFIndex *out) {
+    if (delta == 0) { *out = caret; return YES; }
+    CFIndex pos = caret;
+    if (delta < 0) {
+        for (int i = 0; i < -delta; ++i) {
+            CFRange unit;
+            if (!axGraphemeBefore(node, pos, &unit)) return NO;
+            pos = unit.location;
+        }
+        *out = pos;
+        return YES;
+    }
+    NSString *value = axGet(node, kAXValueAttribute);
+    if (![value isKindOfClass:NSString.class] || (NSUInteger)pos > value.length) return NO;
+    for (int i = 0; i < delta && (NSUInteger)pos < value.length; ++i)
+        pos = (CFIndex)NSMaxRange([value rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)pos]);
+    *out = pos;
+    return YES;
+}
+// Deliver a keystroke to the field armed by an earlier click. No frame geometry
+// and no point are consulted: a video refresh must not invalidate typing, and a
+// frame-derived target could land on a different window after a close/reopen.
+RdMacResult rd_mac_key(uint32_t wid,int32_t pid,const char *json,void *selectedField) {
+    @autoreleasepool {
+        if (!json || !selectedField) return status(3);
+        if (!AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess()) return status(2);
+        NSDictionary *payload=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:NULL];
+        NSDictionary *action=[payload isKindOfClass:NSDictionary.class] ? payload[@"action"] : nil;
+        if (![action isKindOfClass:NSDictionary.class]) return status(3);
+        NSString *kind=action[@"kind"];
+        BOOL type=[kind isEqual:@"type"], back=[kind isEqual:@"backspace"],
+             move=[kind isEqual:@"move"], moveTo=[kind isEqual:@"move_to"];
+        if (!type && !back && !move && !moveTo) return status(3);
+        NSString *text=type ? action[@"text"] : nil;
+        if (type && (![text isKindOfClass:NSString.class] ||
+                     [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]>4096)) return status(3);
+
+        NSArray *cg=cgRows();
+        NSDictionary *row=findWindow(cg,wid);
+        if (!row || owner(row)!=pid || ![row[(id)kCGWindowIsOnscreen] boolValue] ||
+            [row[(id)kCGWindowSharingState] intValue]==kCGWindowSharingNone) return status(1);
+        id app=axApp(pid);
+        id win=resolveAX(row,cg,axWindowSnapshot(app,pid));
+        if (!win || [axGet(win,kAXModalAttribute) boolValue] ||
+            [axGet(win,CFSTR("AXSheets")) count]) return status(3);
+        id field=(__bridge id)selectedField;
+        if (!axFieldBelongsToWindow(field,win)) return failed(@"输入目标已随窗口变化失效");
+        NSString *role=axGet(field,kAXRoleAttribute);
+        if (![role isEqual:@"AXTextField"] && ![role isEqual:@"AXTextArea"]) return status(3);
+        if (![axGet(field,kAXEnabledAttribute) boolValue]) return status(3);
+        if (!axSettable(field,kAXSelectedTextAttribute) ||
+            !axSettable(field,kAXSelectedTextRangeAttribute)) return status(3);
+        AXUIElementRef el=(__bridge AXUIElementRef)field;
+
+        if (type) {
+            // A single-line field cannot hold a newline. Refuse instead of
+            // returning a success receipt that would be mistaken for a commit.
+            if ([role isEqual:@"AXTextField"] &&
+                [text rangeOfString:@"\n"].location != NSNotFound)
+                return failed(@"单行字段不支持换行");
+            return axStatus(AXUIElementSetAttributeValue(el,kAXSelectedTextAttribute,(__bridge CFStringRef)text));
+        }
+
+        id selected=axGet(field,kAXSelectedTextRangeAttribute);
+        if (!selected || CFGetTypeID((__bridge CFTypeRef)selected)!=AXValueGetTypeID())
+            return failed(@"无法读取远端光标位置");
+        CFRange range;
+        if (!AXValueGetValue((__bridge AXValueRef)selected,kAXValueCFRangeType,&range) || range.location<0)
+            return failed(@"无法读取远端光标位置");
+
+        if (back && range.length==0) {
+            if (!axGraphemeBefore(field,range.location,&range)) return failed(@"无法确定删除边界");
+        } else if (move) {
+            NSNumber *d=action[@"delta"];
+            if (![d isKindOfClass:NSNumber.class]) return status(3);
+            long step=d.longValue;
+            if (step < -2048 || step > 2048) return status(3);
+            CFIndex caret=0;
+            if (!axCaretMove(field,range.location,(int)step,&caret)) return failed(@"无法移动远端光标");
+            range=CFRangeMake(caret,0);
+        } else if (moveTo) {
+            NSString *edge=action[@"edge"];
+            NSString *value=axGet(field,kAXValueAttribute);
+            if (![edge isKindOfClass:NSString.class] || ![value isKindOfClass:NSString.class]) return status(3);
+            CFIndex caret=[edge isEqual:@"start"] ? 0 : (CFIndex)value.length;
+            range=CFRangeMake(caret,0);
+        }
+        AXValueRef v=AXValueCreate(kAXValueCFRangeType,&range);
+        if (!v) return status(3);
+        AXError e=AXUIElementSetAttributeValue(el,kAXSelectedTextRangeAttribute,v);
+        CFRelease(v);
+        if (e!=kAXErrorSuccess) return axStatus(e);
+        if (back) return axStatus(AXUIElementSetAttributeValue(el,kAXSelectedTextAttribute,CFSTR("")));
+        return status(0);
+    }
+}
 void rd_mac_release_field(void *field) { if (field) CFRelease(field); }
+
+static int hidToMacKeyCode(int hid) {
+    static const int letters[26] = {
+        0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46,
+        45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6
+    };
+    static const int digits[10] = { 18, 19, 20, 21, 23, 22, 26, 28, 25, 29 };
+    static const int punct[18] = {
+        36, 53, 51, 48, 49, 27, 24, 33, 30, 42, 42, 41, 39, 50, 43, 47, 44, 57
+    };
+    static const int fkeys[12] = { 122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111 };
+    if (hid >= 4 && hid <= 29) return letters[hid - 4];
+    if (hid >= 30 && hid <= 39) return digits[hid - 30];
+    if (hid >= 40 && hid <= 57) return punct[hid - 40];
+    if (hid >= 58 && hid <= 69) return fkeys[hid - 58];
+    switch (hid) {
+    case 73: return 114; case 74: return 115; case 75: return 116; case 76: return 117;
+    case 77: return 119; case 78: return 121; case 79: return 124; case 80: return 123;
+    case 81: return 125; case 82: return 126; case 83: return 71;  case 84: return 75;
+    case 85: return 67;  case 86: return 78;  case 87: return 69;  case 88: return 76;
+    case 89: return 83;  case 90: return 84;  case 91: return 85;  case 92: return 86;
+    case 93: return 87;  case 94: return 88;  case 95: return 89;  case 96: return 91;
+    case 97: return 92;  case 98: return 82;  case 99: return 65;  case 100: return 10;
+    case 103: return 81; case 104: return 105; case 105: return 107; case 106: return 113;
+    case 107: return 106; case 108: return 64; case 109: return 79; case 110: return 80;
+    case 111: return 90; case 127: return 74; case 128: return 72; case 129: return 73;
+    case 133: return 95; case 135: return 94; case 137: return 93; case 144: return 104;
+    case 145: return 102;
+    case 224: return 59; case 225: return 56; case 226: return 58; case 227: return 55;
+    case 228: return 62; case 229: return 60; case 230: return 61; case 231: return 54;
+    default: return -1;
+    }
+}
+
+static CGEventFlags cgFlagsFromMask(unsigned int mask) {
+    CGEventFlags flags = 0;
+    if (mask & 1u) flags |= kCGEventFlagMaskShift;
+    if (mask & 2u) flags |= kCGEventFlagMaskControl;
+    if (mask & 4u) flags |= kCGEventFlagMaskAlternate;
+    if (mask & 8u) flags |= kCGEventFlagMaskCommand;
+    return flags;
+}
+
+static void postMarkedEvent(CGEventRef ev) {
+    if (!ev) return;
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, 0x5244494eLL);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+// This is the native foreground route, not the opt-in AX background route.
+static BOOL isVisibleShareableTarget(NSDictionary *row, pid_t pid) {
+    NSNumber *sharing = row[(id)kCGWindowSharingState];
+    return row && owner(row) == pid && [row[(id)kCGWindowIsOnscreen] boolValue] &&
+           [sharing isKindOfClass:NSNumber.class] && sharing.intValue != kCGWindowSharingNone;
+}
+
+static BOOL exactTargetIsAtPoint(CGWindowID wid, pid_t pid, CGPoint point) {
+    // WindowServer returns the on-screen list from front to back. A sibling
+    // window, menu or other visible overlay is not the leased window.
+    NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID));
+    for (NSDictionary *row in rows) {
+        NSNumber *alpha = row[(id)kCGWindowAlpha];
+        if (alpha && alpha.doubleValue <= 0.0) continue;
+        if (!CGRectContainsPoint(rectFor(row), point)) continue;
+        return windowID(row) == wid && isVisibleShareableTarget(row, pid);
+    }
+    return NO;
+}
+
+static NSDictionary *ensureTargetWindowFocused(CGWindowID wid, pid_t pid, NSArray *cg, NSDictionary *row) {
+    id app = axApp(pid);
+    id win = app ? resolveAX(row, cg, axWindowSnapshot(app, pid)) : nil;
+    // PID alone is not sufficient: a sibling window can contain other data.
+    if (!win) return nil;
+
+    BOOL minimized = [axGet(win, kAXMinimizedAttribute) boolValue];
+    pid_t front = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (!minimized && front == pid && [axGet(app, kAXFocusedWindowAttribute) isEqual:win] &&
+        isVisibleShareableTarget(row, pid)) {
+        return row;
+    }
+    AXUIElementRef ax = (__bridge AXUIElementRef)win;
+    if (minimized)
+        AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute, kCFBooleanFalse);
+    if (front != pid) {
+        NSRunningApplication *running =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [running activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+    }
+
+    BOOL attemptedRaise = NO;
+    double deadline = NSProcessInfo.processInfo.systemUptime + 0.15;
+    for (int i = 0; i < 16 && NSProcessInfo.processInfo.systemUptime < deadline; ++i) {
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
+            if (!attemptedRaise) {
+                // Activating an application can select its default window.
+                // Raise only the previously verified target after activation.
+                AXUIElementPerformAction(ax, kAXRaiseAction);
+                if (axSettable(win, kAXMainAttribute))
+                    AXUIElementSetAttributeValue(ax, kAXMainAttribute, kCFBooleanTrue);
+                if (axSettable(win, kAXFocusedAttribute))
+                    AXUIElementSetAttributeValue(ax, kAXFocusedAttribute, kCFBooleanTrue);
+                attemptedRaise = YES;
+            }
+            if ([axGet(app, kAXFocusedWindowAttribute) isEqual:win]) {
+                NSDictionary *fresh = findWindow(cgRows(), wid);
+                if (isVisibleShareableTarget(fresh, pid) &&
+                    NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid)
+                    return fresh;
+            }
+        }
+        [NSThread sleepForTimeInterval:0.01];
+    }
+    return nil;
+}
+
+// Fixed messages only. Never emit input data, coordinates, window IDs,
+// application names or session material into the unified system log.
+typedef enum {
+    RdTraceHostPermission, RdTraceClickReceived, RdTraceTextReceived,
+    RdTraceKeyReceived, RdTraceFocusFailed, RdTraceClickObscured, RdTraceCount
+} RdInputTrace;
+
+static void traceMacInput(RdInputTrace phase) {
+    static _Atomic uint64_t recent[RdTraceCount];
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t last = atomic_load_explicit(&recent[phase], memory_order_relaxed);
+    if ((last && (now <= last || now - last < 1000000000ULL)) ||
+        !atomic_compare_exchange_strong_explicit(&recent[phase], &last, now,
+                                                 memory_order_relaxed,
+                                                 memory_order_relaxed))
+        return;
+    static os_log_t logger;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        logger = os_log_create("tech.zmns.kiteclef", "seamless-input");
+    });
+    switch (phase) {
+        case RdTraceHostPermission: os_log(logger, "input rejected: system permission missing"); break;
+        case RdTraceClickReceived: os_log(logger, "click reached host input"); break;
+        case RdTraceTextReceived: os_log(logger, "text event reached host input"); break;
+        case RdTraceKeyReceived: os_log(logger, "key event reached host input"); break;
+        case RdTraceFocusFailed: os_log(logger, "input rejected: target focus unconfirmed"); break;
+        case RdTraceClickObscured: os_log(logger, "click rejected: target did not own hit point"); break;
+        case RdTraceCount: break;
+    }
+}
+
+RdMacResult rd_mac_window_input(uint32_t wid, int32_t pid, const char *json) {
+    @autoreleasepool {
+        if (!json) return status(3);
+        if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) {
+            traceMacInput(RdTraceHostPermission);
+            return status(2);
+        }
+        NSDictionary *event = [NSJSONSerialization
+            JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)]
+                       options:0
+                         error:NULL];
+        if (![event isKindOfClass:NSDictionary.class]) return status(3);
+        NSString *kind = event[@"kind"];
+        if (![kind isKindOfClass:NSString.class]) return status(3);
+
+        NSArray *cg = cgRows();
+        NSDictionary *row = findWindow(cg, wid);
+        if (!row || owner(row) != pid ||
+            [row[(id)kCGWindowSharingState] intValue] == kCGWindowSharingNone) {
+            return status(1);
+        }
+
+        BOOL isMouseDown = [kind isEqualToString:@"mouse_down"];
+        BOOL isMouseUp = [kind isEqualToString:@"mouse_up"];
+        BOOL isMouseDrag = [kind isEqualToString:@"mouse_drag"];
+        BOOL isMouseMove = [kind isEqualToString:@"mouse_move"];
+        BOOL isScroll = [kind isEqualToString:@"scroll"];
+        BOOL isKey = [kind isEqualToString:@"key"];
+        BOOL isText = [kind isEqualToString:@"text"];
+        if (!isMouseDown && !isMouseUp && !isMouseDrag && !isMouseMove && !isScroll && !isKey && !isText) {
+            return status(3);
+        }
+
+        if (isMouseDown || isText || (isKey && [event[@"down"] boolValue])) {
+            traceMacInput(isMouseDown ? RdTraceClickReceived :
+                          (isText ? RdTraceTextReceived : RdTraceKeyReceived));
+            row = ensureTargetWindowFocused(wid, pid, cg, row);
+            if (!row) {
+                traceMacInput(RdTraceFocusFailed);
+                return failed(@"Selected window did not receive focus");
+            }
+        }
+
+        CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (!source) return failed(@"Cannot create CGEventSource");
+
+        if (isMouseDown || isMouseUp || isMouseDrag || isMouseMove || isScroll) {
+            CGRect live = rectFor(row);
+            if (live.size.width < 1 || live.size.height < 1) {
+                CFRelease(source);
+                return status(1);
+            }
+            double nx = fmax(0.0, fmin(1.0, [event[@"nx"] doubleValue]));
+            double ny = fmax(0.0, fmin(1.0, [event[@"ny"] doubleValue]));
+            double maxX = live.size.width > 1.0 ? live.size.width - 1.0 : 0.0;
+            double maxY = live.size.height > 1.0 ? live.size.height - 1.0 : 0.0;
+            CGPoint pt = CGPointMake(live.origin.x + nx * maxX, live.origin.y + ny * maxY);
+            if (isMouseDown &&
+                (!exactTargetIsAtPoint(wid, pid, pt) ||
+                 NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid)) {
+                CFRelease(source);
+                traceMacInput(RdTraceClickObscured);
+                return failed(@"Selected window is not at the click point");
+            }
+
+            if (isScroll) {
+                CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+                postMarkedEvent(move);
+                BOOL precise = [event[@"precise"] boolValue];
+                int32_t dy = (int32_t)llround([event[@"dy"] doubleValue]);
+                int32_t dx = (int32_t)llround([event[@"dx"] doubleValue]);
+                CGEventRef wheel = CGEventCreateScrollWheelEvent(
+                    source, precise ? kCGScrollEventUnitPixel : kCGScrollEventUnitLine, 2, dy, dx);
+                postMarkedEvent(wheel);
+            } else if (isMouseMove) {
+                CGEventRef move = CGEventCreateMouseEvent(source, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+                postMarkedEvent(move);
+            } else {
+                NSString *btn = event[@"button"];
+                CGMouseButton button = kCGMouseButtonLeft;
+                CGEventType evType = kCGEventLeftMouseDown;
+                if ([btn isEqualToString:@"right"]) {
+                    button = kCGMouseButtonRight;
+                    evType = isMouseDown ? kCGEventRightMouseDown
+                           : isMouseDrag ? kCGEventRightMouseDragged
+                                         : kCGEventRightMouseUp;
+                } else if ([btn isEqualToString:@"middle"]) {
+                    button = kCGMouseButtonCenter;
+                    evType = isMouseDown ? kCGEventOtherMouseDown
+                           : isMouseDrag ? kCGEventOtherMouseDragged
+                                         : kCGEventOtherMouseUp;
+                } else {
+                    button = kCGMouseButtonLeft;
+                    evType = isMouseDown ? kCGEventLeftMouseDown
+                           : isMouseDrag ? kCGEventLeftMouseDragged
+                                         : kCGEventLeftMouseUp;
+                }
+                CGEventRef ev = CGEventCreateMouseEvent(source, evType, pt, button);
+                if (ev && (isMouseDown || isMouseUp)) {
+                    int64_t clicks = [event[@"clicks"] longLongValue];
+                    if (clicks < 1) clicks = 1;
+                    CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clicks);
+                }
+                postMarkedEvent(ev);
+            }
+            CFRelease(source);
+            return status(0);
+        }
+
+        if (isKey) {
+            int hid = [event[@"hid"] intValue];
+            int code = hidToMacKeyCode(hid);
+            if (code < 0) {
+                CFRelease(source);
+                return status(3);
+            }
+            BOOL down = [event[@"down"] boolValue];
+            unsigned int mods = [event[@"modifiers"] unsignedIntValue];
+            CGEventRef ev = CGEventCreateKeyboardEvent(source, (CGKeyCode)code, down);
+            if (ev) {
+                if (hid >= 224 && hid <= 231) {
+                    CGEventSetType(ev, kCGEventFlagsChanged);
+                }
+                CGEventSetFlags(ev, cgFlagsFromMask(mods));
+            }
+            postMarkedEvent(ev);
+            CFRelease(source);
+            return status(0);
+        }
+
+        if (isText) {
+            NSString *text = event[@"text"];
+            if (![text isKindOfClass:NSString.class] || !text.length) {
+                CFRelease(source);
+                return status(3);
+            }
+            NSUInteger total = text.length;
+            NSUInteger offset = 0;
+            UniChar buf[16];
+            while (offset < total) {
+                NSUInteger chunk = MIN((NSUInteger)16, total - offset);
+                [text getCharacters:buf range:NSMakeRange(offset, chunk)];
+                CGEventRef down = CGEventCreateKeyboardEvent(source, 0, true);
+                if (down) {
+                    CGEventSetFlags(down, 0);
+                    CGEventKeyboardSetUnicodeString(down, chunk, buf);
+                }
+                postMarkedEvent(down);
+                CGEventRef up = CGEventCreateKeyboardEvent(source, 0, false);
+                if (up) {
+                    CGEventSetFlags(up, 0);
+                    CGEventKeyboardSetUnicodeString(up, chunk, buf);
+                }
+                postMarkedEvent(up);
+                offset += chunk;
+            }
+            CFRelease(source);
+            return status(0);
+        }
+
+        CFRelease(source);
+        return status(3);
+    }
+}
 
 static RdMacResult control(CGWindowID wid, pid_t expectedPid, int op, int64_t a, int64_t b) {
     if (!AXIsProcessTrusted())
@@ -555,6 +1072,13 @@ static RdMacResult startCapture(CGWindowID wid, pid_t expectedPid, void **handle
     if (!isfinite(width) || !isfinite(height) || width < 1 || height < 1 || width > 16384 ||
         height > 16384 || width * height > 64 * 1024 * 1024)
         return failed(@"Invalid single-window capture dimensions");
+    // Cap ultra-large 4K/5K Retina windows below the JPEG transport pixel budget
+    // so maximizing a window on a high-DPI display never drops the attachment.
+    if (width * height > 8.0 * 1024.0 * 1024.0) {
+        double shrink = sqrt((8.0 * 1024.0 * 1024.0) / (width * height));
+        width = fmax(1.0, floor(width * shrink));
+        height = fmax(1.0, floor(height * shrink));
+    }
     SCStreamConfiguration *c = [SCStreamConfiguration new];
     c.width = (size_t)width;
     c.height = (size_t)height;
@@ -691,3 +1215,49 @@ RdMacResult rd_mac_window(int32_t op, uint32_t wid, int32_t pid, int64_t a, int6
     }
 }
 void rd_mac_free(void *bytes) { free(bytes); }
+
+// Best-effort Dock tile badge, not a notification or unread-message API.
+// Never read status on an unmatched tile or access Notification Center.
+int32_t rd_mac_dock_count(uint32_t pid, const char *expected) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted() || !expected || !pid) return -1;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        NSString *bundle = [NSString stringWithUTF8String:expected];
+        NSURL *target = app.bundleURL.URLByStandardizingPath;
+        if (!bundle.length || ![app.bundleIdentifier isEqualToString:bundle] || !target.isFileURL)
+            return -1;
+        NSRunningApplication *dock = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
+        if (!dock) return -1;
+        id root = axApp(dock.processIdentifier);
+        if (!root) return -1;
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)root, 0.04f);
+        const double deadline = NSProcessInfo.processInfo.systemUptime + 0.16;
+        NSArray *lists = axGet(root, kAXChildrenAttribute);
+        if (![lists isKindOfClass:NSArray.class] || lists.count > 8) return -1;
+        for (id list in lists) {
+            if (NSProcessInfo.processInfo.systemUptime > deadline) return -1;
+            if (![axGet(list, kAXRoleAttribute) isEqual:@"AXList"]) continue;
+            NSArray *tiles = axGet(list, kAXChildrenAttribute);
+            if (![tiles isKindOfClass:NSArray.class] || tiles.count > 128) return -1;
+            for (id tile in tiles) {
+                if (NSProcessInfo.processInfo.systemUptime > deadline) return -1;
+                id value = axGet(tile, kAXURLAttribute);
+                if (![value isKindOfClass:NSURL.class] ||
+                    ![[value URLByStandardizingPath] isEqual:target])
+                    continue;
+                id label = axGet(tile, CFSTR("AXStatusLabel"));
+                if (![label isKindOfClass:NSString.class] ||
+                    [label length] == 0 || [label length] > 5)
+                    return -1;
+                unsigned count = 0;
+                for (NSUInteger i = 0; i < [label length]; i++) {
+                    unichar c = [label characterAtIndex:i];
+                    if (c < '0' || c > '9') return -1;
+                    count = count * 10 + c - '0';
+                }
+                return (int32_t)count;
+            }
+        }
+        return -1;
+    }
+}

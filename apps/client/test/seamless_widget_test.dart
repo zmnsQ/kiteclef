@@ -8,6 +8,62 @@ import 'package:remote_desktop/state/desk_controller.dart';
 import 'package:remote_desktop/ui/desktop_tools.dart' show extensionFor;
 
 void main() {
+  test('dedicated seamless requests optional mouse and keyboard control', () {
+    expect(capabilityScopes['seamless'], {'seamless', 'input'});
+    expect(extensionFor('seamless'), 'rd.seamless.v1');
+  });
+
+  testWidgets('direct input is not advertised when host cannot post events', (
+    t,
+  ) async {
+    bool? direct = false;
+    final bus = StreamController<NodeEvent>.broadcast(sync: true);
+    addTearDown(bus.close);
+    Future<Obj> rpc(String method, [Obj params = const {}]) async {
+      if (method != 'seamless.status') fail(method);
+      return {
+        'enabled': true,
+        'control': true,
+        if (direct != null) 'direct_input': direct,
+        'input_permission': direct != false,
+        'windows': [
+          {'window_id': 'w', 'title': '工作文档'},
+        ],
+        'attached': [
+          {'window_id': 'w', 'lease': 3},
+        ],
+      };
+    }
+
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SeamlessWorkspace(
+            sid: 's',
+            host: false,
+            mayControl: true,
+            events: bus.stream,
+            rpc: rpc,
+            requestPermission: (_) async {},
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('请在被控端检查辅助功能及输入权限'), findsOneWidget);
+    expect(find.textContaining('可直接点击与输入操作'), findsNothing);
+
+    direct = true;
+    await t.tap(find.byTooltip('刷新窗口'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('可直接点击与输入操作'), findsOneWidget);
+
+    direct = null; // Compatibility with a host that only reports control.
+    await t.tap(find.byTooltip('刷新窗口'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('可直接点击与输入操作'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
   testWidgets(
     'background text requires host capability and the currently attached window grant',
     (t) async {

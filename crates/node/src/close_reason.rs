@@ -46,8 +46,13 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 pub(super) fn peer_reason(kind: &str, reason: Option<&str>) -> &'static str {
-    if kind == "session.reject" && reason == Some("unsupported") {
-        return "unsupported";
+    if kind == "session.reject" {
+        match reason {
+            Some("unsupported") => return "unsupported",
+            Some("occupied") => return "occupied",
+            Some("expired") => return "expired",
+            _ => {}
+        }
     }
     if kind == "session.close" {
         match reason {
@@ -107,6 +112,12 @@ mod tests {
         );
         assert_eq!(
             peer_reason("session.reject", Some("declined")),
+            "peer closed or declined"
+        );
+        assert_eq!(peer_reason("session.reject", Some("occupied")), "occupied");
+        assert_eq!(peer_reason("session.reject", Some("expired")), "expired");
+        assert_eq!(
+            peer_reason("session.close", Some("occupied")),
             "peer closed or declined"
         );
     }

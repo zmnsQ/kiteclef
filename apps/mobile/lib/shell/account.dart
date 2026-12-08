@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import '../core/native/native_bridge.dart';
+import '../core/native/device_name.dart';
 import '../core/protocol/mobile_client.dart';
 import '../session/rtc_session.dart';
 import 'incoming_policy.dart';
@@ -56,6 +57,7 @@ class Account extends ChangeNotifier {
   Json? loginChallenge;
   String _pendingEmail = '', _pendingName = '', _pendingServer = '';
   bool _deviceRegistered = false;
+  final _androidNameUpdate = LegacyAndroidNameUpdate();
   Future<void>? _resuming;
 
   String _key(Uri endpoint, String owner) =>
@@ -93,8 +95,8 @@ class Account extends ChangeNotifier {
     final room = session;
     if (room?.host == true &&
         !room!.ended &&
-        (next == IncomingMode.disabled || room.awaitingCapture)) {
-      unawaited(room.finish('本机已关闭屏幕共享'));
+        (next == IncomingMode.disabled || room.waitingForApproval)) {
+      unawaited(room.finish('本机已关闭接收'));
     }
     notifyListeners();
     try {
@@ -344,6 +346,7 @@ class Account extends ChangeNotifier {
     api = client;
     _accountNamespace = ns;
     _deviceRegistered = false;
+    _androidNameUpdate.pending = null;
     try {
       client.onTokensChanged = (t) {
         if (api != client) return;
@@ -460,20 +463,36 @@ class Account extends ChangeNotifier {
       await owner.ensureFreshTokens();
       if (api != owner) return;
       if (!_deviceRegistered) {
-        await owner.ensureDevice(
+        if (Platform.isAndroid && isGenericAndroidName(name)) {
+          final systemName = await readAndroidDeviceName();
+          if (api != owner) return;
+          if (systemName != null) name = systemName;
+        }
+        final own = await owner.ensureDevice(
           identity!,
           name: name,
           platform: Platform.isAndroid ? 'android' : 'ios',
         );
         if (api != owner) return;
-        _deviceRegistered = true;
+        if (Platform.isAndroid && own['platform'] == 'android') {
+          _androidNameUpdate.stage(own['display_name'] as String?, name);
+        }
       }
+      final legacyAndroidName = _androidNameUpdate.pending;
       await refresh();
       if (api != owner) return;
-      final s = await owner.openSignals(identity!);
+      final device = identity!;
+      final s = await owner.openSignals(
+        device,
+        legacyAndroidName: legacyAndroidName,
+      );
       if (api != owner) {
         await s.close();
         return;
+      }
+      _deviceRegistered = true;
+      if (legacyAndroidName != null) {
+        unawaited(_confirmAndroidLabel(owner, device, legacyAndroidName));
       }
       _retry?.cancel();
       socket = s;
@@ -541,6 +560,27 @@ class Account extends ChangeNotifier {
   void _scheduleRetry() {
     _retry?.cancel();
     if (identity != null) _retry = Timer(const Duration(seconds: 8), reconnect);
+  }
+
+  Future<void> _confirmAndroidLabel(
+    MobileClient owner,
+    DeviceIdentity device,
+    String attemptedName,
+  ) async {
+    try {
+      final registered = await owner.getDevice(device.id);
+      if (api == owner &&
+          identical(identity, device) &&
+          _androidNameUpdate.confirm(
+            attemptedName,
+            registered['display_name'] as String?,
+          )) {
+        await refresh();
+      }
+    } catch (_) {
+      // Display metadata never prevents connection or clears an unconfirmed
+      // upgrade. The next regular reconnect can safely try it again.
+    }
   }
 
   Future<void> refresh() async {
@@ -650,6 +690,7 @@ class Account extends ChangeNotifier {
           peerName: d['display_name'],
           peerPlatform: d['platform'],
           accepted: access.scopes,
+          screenExpected: access.captureScreen,
         );
       } catch (e) {
         if (s == socket && !canceled.isCompleted && session?.sid != f['sid']) {
@@ -862,6 +903,7 @@ class Account extends ChangeNotifier {
     socket = null;
     _accountNamespace = null;
     _deviceRegistered = connecting = refreshing = online = false;
+    _androidNameUpdate.pending = null;
     incomingMode = IncomingMode.disabled;
     savingIncomingMode = false;
     _policyRevision++;

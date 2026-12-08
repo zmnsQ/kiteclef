@@ -7,6 +7,7 @@ class _ToolDesk extends DeskController {
     : super(initial: owner.config);
   final DeskController owner;
   final String boundPeer, kind;
+  bool get isViewerWorkspace => kind == DeskController._viewerKind;
 
   void syncOwner() {
     identity = owner.identity;
@@ -21,6 +22,19 @@ class _ToolDesk extends DeskController {
 
   @override
   String? paired(String device) => owner.paired(device);
+
+  @override
+  DeskController deviceTool(String peer, String capability) {
+    // The owner routes RPC events by SID. A nested tool under a viewer would
+    // not be registered with it, and must never establish a new transport.
+    if (_disposed ||
+        !isViewerWorkspace ||
+        peer != boundPeer ||
+        owner._tools[(boundPeer, kind)] != this) {
+      throw const RpcFailure('FORBIDDEN', '工作区与设备或会话用途不匹配');
+    }
+    return owner.deviceTool(peer, capability);
+  }
 
   @override
   void _claimPending(String id) => owner._claimPending(id);
@@ -49,11 +63,16 @@ class _ToolDesk extends DeskController {
     if (_disposed ||
         !owner.signedIn ||
         owner._tools[(boundPeer, kind)] != this) {
-      throw const RpcFailure('CLOSED', '工具会话已结束');
+      throw const RpcFailure('CLOSED', '工作区已结束');
     }
     if (method == 'connect' || method == 'approve') {
-      if (params['peer_id'] != boundPeer || params['capability'] != kind) {
-        throw const RpcFailure('FORBIDDEN', '工具与设备不匹配');
+      if (params['peer_id'] != boundPeer ||
+          (isViewerWorkspace
+              ? method != 'connect' ||
+                    params['capability'] != null ||
+                    params['preview_only'] != true
+              : params['capability'] != kind)) {
+        throw const RpcFailure('FORBIDDEN', '工作区与设备或会话用途不匹配');
       }
     } else if (params['sid'] != null &&
         params['sid'] != sid &&

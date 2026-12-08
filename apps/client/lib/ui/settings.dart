@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../rpc/node_rpc_client.dart';
 import '../state/desk_controller.dart';
+import '../state/session_diagnostics.dart';
 import '../state/tray_bridge.dart';
 import '../state/update_checker.dart';
 import 'trusted_devices.dart';
@@ -613,22 +614,8 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
           group('本机访问', Icons.phonelink_lock_outlined, [
             ListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('同账号设备连接时'),
-              subtitle: const Text('其他账号使用协助码时，每次都需要你允许。'),
-              trailing: DropdownButton<String>(
-                key: const Key('incoming-approval-policy'),
-                value: d.sameAccountApproval,
-                items: const [
-                  DropdownMenuItem(value: 'auto', child: Text('自动允许')),
-                  DropdownMenuItem(value: 'ask', child: Text('每次询问')),
-                ],
-                onChanged: d.changingIncoming
-                    ? null
-                    : (v) => action(
-                        context,
-                        () => d.setIncomingPolicy(approval: v!),
-                      ),
-              ),
+              title: const Text('同账号设备直接连接'),
+              subtitle: const Text('仅开放本机允许的功能。其他账号使用协助码时仍需确认。'),
             ),
             if (d.gamepadAuto case final bool automatic)
               SwitchListTile.adaptive(
@@ -662,15 +649,14 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                           ),
                         ),
                 ),
-            if (d.sameAccountApproval == 'auto')
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('自动连接时允许的操作'),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: d.changingIncoming
-                    ? null
-                    : () => action(context, editAutoScopes),
-              ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('自动连接时允许的操作'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: d.changingIncoming
+                  ? null
+                  : () => action(context, editAutoScopes),
+            ),
           ]),
           const SizedBox(height: 16),
         ],
@@ -926,6 +912,33 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                     title: const Text('自定义 CA'),
                     subtitle: SelectableText(d.config.ca),
                   ),
+                ListTile(
+                  title: const Text('复制远程诊断日志'),
+                  subtitle: const Text('复现后复制。仅保留本次运行的状态、耗时和错误分类，不含输入内容。'),
+                  trailing: const Icon(Icons.copy_outlined),
+                  onTap: () async {
+                    final trace = SessionDiagnostics.local;
+                    if (trace.length == 0) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('暂无远程连接记录')),
+                      );
+                      return;
+                    }
+                    try {
+                      await Clipboard.setData(ClipboardData(text: trace.export()));
+                    } on PlatformException {
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('复制失败，请重试')),
+                      );
+                      return;
+                    }
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已复制远程诊断日志')),
+                    );
+                  },
+                ),
                 ListTile(
                   title: const Text('节点运行记录'),
                   subtitle: SelectableText(

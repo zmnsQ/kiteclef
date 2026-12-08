@@ -99,6 +99,7 @@ class MainActivity : FlutterActivity(), InputManager.InputDeviceListener {
                     }
                 }
             }
+            "deviceDisplayName" -> reply.success(readAndroidDisplayName(contentResolver))
             "documentsPath" -> reply.success(documents.absolutePath)
             "pickFile" -> {
                 check(picker == null) { "文件选择器已打开" }

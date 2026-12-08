@@ -27,19 +27,25 @@ class SessionClipboard {
       !_disposed &&
           d.ready &&
           d.clipboardSync &&
+          d.clipboardAutoIsolated &&
           (d.canSend('clipboard') || d.canReceive('clipboard'))
       ? '${d.sid}/${d.canSend('clipboard')}/${d.canReceive('clipboard')}'
       : null;
-  void _changed() {
+  String? _trackScope() {
     final scope = _current;
     if (_scopeKey != scope) {
       _scopeKey = scope;
       _initialized = false;
       _last = null;
-      if (scope == null) {
-        _seen = d.clips.where((v) => v['inbound'] == true).firstOrNull;
-      }
     }
+    if (scope == null) {
+      _seen = d.clips.where((v) => v['inbound'] == true).firstOrNull;
+    }
+    return scope;
+  }
+
+  void _changed() {
+    final scope = _trackScope();
     if (scope != null &&
         (!_initialized ||
             !identical(
@@ -51,7 +57,7 @@ class SessionClipboard {
   }
 
   Future<void> _sync() async {
-    final scope = _current;
+    final scope = _trackScope();
     if (_busy || scope == null) return;
     _busy = true;
     try {

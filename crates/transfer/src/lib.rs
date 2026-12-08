@@ -227,6 +227,47 @@ impl FileReceiver {
         Ok(())
     }
 
+    /// Read a bounded immutable copy from the already-open receiver. An
+    /// application handoff must separately check the signed commit, file
+    /// grant and exact app window. This does not deliver or commit the file.
+    pub fn verified_app_snapshot(&mut self, max_bytes: usize) -> Result<Box<[u8]>> {
+        const MAX_APP_SNAPSHOT: usize = 32 * 1024 * 1024;
+        let limit = max_bytes.min(MAX_APP_SNAPSHOT) as u64;
+        if self.offer.size > limit {
+            return Err(TransferError::FileTooLarge {
+                size: limit,
+                received: self.offer.size,
+            });
+        }
+        if self.received != self.offer.size {
+            return Err(TransferError::SizeMismatch {
+                expected: self.offer.size,
+                actual: self.received,
+            });
+        }
+        self.file.flush()?;
+        let original = self.file.stream_position()?;
+        let result = (|| {
+            self.file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::with_capacity(self.offer.size as usize);
+            (&mut self.file)
+                .take(self.offer.size + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != self.offer.size {
+                return Err(TransferError::SizeMismatch {
+                    expected: self.offer.size,
+                    actual: bytes.len() as u64,
+                });
+            }
+            if !sha256_bytes(&bytes).eq_ignore_ascii_case(&self.offer.sha256) {
+                return Err(TransferError::Sha256Mismatch);
+            }
+            Ok(bytes.into_boxed_slice())
+        })();
+        self.file.seek(SeekFrom::Start(original))?;
+        result
+    }
+
     pub fn commit(mut self) -> Result<FileResult> {
         self.file.flush()?;
         if self.received != self.offer.size {

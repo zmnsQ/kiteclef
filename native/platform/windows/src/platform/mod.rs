@@ -115,6 +115,8 @@ pub fn run() -> Result<()> {
         println!("{}", audio::devices()?);
     } else if has("--audio") || has("--microphone") {
         audio::capture(has("--microphone"))?
+    } else if has("--prepare-usb-export") {
+        println!("{}", peripherals::prepare_usb_export()?);
     } else if has("--usbip-state") {
         println!("{}", peripherals::usbip_state()?);
     } else if has("--mute") {

@@ -100,6 +100,20 @@ foreach(node IN ITEMS rd-host rd-viewer rd-platform rd-gamepad-win rd-seamless-w
   install(PROGRAMS "${RD_TARGET}/${RD_RUST_TARGET}/${RD_PROFILE}/${node}.exe" DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
 endforeach()
 
+# Release and Profile bundles must run on a machine with no external FFmpeg.
+# Inputs are verified build-machine files; nothing is fetched at install time.
+set(RD_WIN_FFMPEG_EXE "$ENV{RD_WIN_FFMPEG_EXE}" CACHE FILEPATH "Approved standalone Windows FFmpeg executable")
+set(RD_WIN_FFMPEG_SHA256 "$ENV{RD_WIN_FFMPEG_SHA256}" CACHE STRING "Approved SHA-256 of the FFmpeg executable")
+set(RD_WIN_FFMPEG_NOTICES "$ENV{RD_WIN_FFMPEG_NOTICES}" CACHE PATH "Notices and source/build information for the approved FFmpeg")
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(RD_FLUTTER_TARGET STREQUAL "windows-arm64")
+  set(RD_WIN_FFMPEG_ARCH "arm64")
+else()
+  set(RD_WIN_FFMPEG_ARCH "x64")
+endif()
+configure_file("stage_encoder_install.cmake.in" "${CMAKE_CURRENT_BINARY_DIR}/stage_encoder_install.cmake" @ONLY)
+install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/stage_encoder_install.cmake" COMPONENT Runtime)
+
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)
 

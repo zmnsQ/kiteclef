@@ -79,7 +79,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 510));
       await tester.pump();
       expect(find.textContaining('已连接，仍在等待第一帧'), findsNothing);
-      await tester.tap(find.byKey(const Key('hud-toggle')));
+      await tester.tap(find.byKey(const Key('session-open-controls')));
       await tester.pump(const Duration(milliseconds: 220));
       expect(calls, contains('stats'));
       expect(find.text('Relay'), findsOneWidget);

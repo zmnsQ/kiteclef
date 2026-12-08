@@ -572,19 +572,38 @@ class MobileClient {
   }
 
   Future<Json> revokeKey(String id) => _call('revokeKey', id: id);
-  Future<Json> issueSocketTicket(DeviceIdentity identity) async {
-    final c = await createChallenge(identity.id, 'socket');
-    return _call(
-      'issueSocketTicket',
-      id: identity.id,
-      body: {
-        'challenge_id': c['challenge_id'],
-        'proof': await identity.prove({
-          'challenge': c,
-          'public_key': identity.publicKey,
-        }),
-      },
-    );
+  Future<Json> issueSocketTicket(
+    DeviceIdentity identity, {
+    String? legacyAndroidName,
+  }) async {
+    Future<Json> issue(String? upgrade) async {
+      final c = await createChallenge(identity.id, 'socket');
+      final metadata = <String, dynamic>{
+        if (upgrade != null) 'legacy_android_name': upgrade,
+      };
+      return _call(
+        'issueSocketTicket',
+        id: identity.id,
+        body: {
+          'challenge_id': c['challenge_id'],
+          ...metadata,
+          'proof': await identity.prove({
+            'challenge': c,
+            'public_key': identity.publicKey,
+            ...metadata,
+          }),
+        },
+      );
+    }
+
+    try {
+      return await issue(legacyAndroidName);
+    } on ProtocolException catch (e) {
+      // Older servers reject the optional field before checking the proof.
+      // Retry the original ticket request, with a fresh challenge, only then.
+      if (legacyAndroidName == null || e.code != 'INVALID_MESSAGE') rethrow;
+      return issue(null);
+    }
   }
 
   Future<Json> getAcl(String id) => _call('getAcl', id: id);
@@ -660,9 +679,13 @@ class MobileClient {
   Future<SignalConnection> openSignals(
     DeviceIdentity identity, {
     String? region,
+    String? legacyAndroidName,
   }) async {
     final version = _sessionVersion;
-    final ticket = await issueSocketTicket(identity);
+    final ticket = await issueSocketTicket(
+      identity,
+      legacyAndroidName: legacyAndroidName,
+    );
     final url = server
         .resolve('signal')
         .replace(

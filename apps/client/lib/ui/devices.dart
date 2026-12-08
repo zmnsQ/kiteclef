@@ -825,7 +825,9 @@ Future<void> showPair(
   }
   final DeskController target;
   try {
-    target = capability == null ? d : d.deviceTool(peer, capability);
+    target = capability == null
+        ? d.viewerWorkspace(peer)
+        : d.deviceTool(peer, capability);
   } on RpcFailure catch (e) {
     message(context, userActionError(e), kind: NoticeKind.error);
     return;
@@ -838,6 +840,13 @@ Future<void> showPair(
       await openDedicatedTool(context, target, peer, capability);
       return;
     }
+    if (capability == null &&
+        !identical(target, d) &&
+        target.peer == peer &&
+        target.sid != null) {
+      await openViewerWorkspace(context, target);
+      return;
+    }
     message(context, '请先完成当前连接或审批。', kind: NoticeKind.warning);
     return;
   }
@@ -845,7 +854,7 @@ Future<void> showPair(
       ? Set<String>.from(grant['scopes'] as List)
       : capability != null
       ? capabilityScopes[capability]!
-      : const {'watch', 'usb', 'gaming'}.contains(tool)
+      : const {'watch', 'gaming'}.contains(tool)
       ? {'view'}
       : {'view', 'audio', 'input'};
   target.openFilesOnConnect = false;
@@ -861,6 +870,28 @@ Future<void> showPair(
       fallback: false,
       grantId: grant?['grant_id'] as String?,
       capability: capability,
+      confirmHandoff: capability == null && !mobile && grant == null &&
+              requested.contains('input')
+          ? () async {
+              if (!context.mounted) return false;
+              return await showDialog<bool>(
+                context: context,
+                builder: (dialog) => AlertDialog(
+                  title: const Text('接管远程桌面？'),
+                  content: const Text('另一台设备正在控制这台电脑。确认后会断开原连接；取消不会影响原连接。'),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('取消')),
+                    FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('确认接管')),
+                  ],
+                ),
+              ) == true;
+            }
+          : null,
+      onHandoffStarted: () async {
+        if (!identical(target, d) && context.mounted) {
+          unawaited(openViewerWorkspace(context, target));
+        }
+      },
     );
     if (capability != null &&
         target.sessionCapability == capability &&
@@ -879,6 +910,9 @@ Future<void> showPair(
       );
     }
     await connecting;
+    if (capability == null && !identical(target, d) && context.mounted) {
+      unawaited(openViewerWorkspace(context, target));
+    }
     if (grant != null && d.authenticated) {
       AssistanceState.of(d)
           .record(device['display_name'] as String? ?? '远程设备', incoming: false);

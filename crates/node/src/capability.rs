@@ -10,6 +10,7 @@ pub(super) enum Capability {
     Ports,
     Seamless,
     Terminal,
+    Usb,
 }
 impl Capability {
     pub fn defaults() -> Vec<Self> {
@@ -21,6 +22,7 @@ impl Capability {
             Self::Ports => vec!["ports"],
             Self::Terminal => vec!["terminal"],
             Self::Seamless => vec!["seamless"],
+            Self::Usb => vec!["usb"],
         }
         .into_iter()
         .map(str::to_owned)
@@ -28,7 +30,7 @@ impl Capability {
     }
     pub fn from_scopes(scopes: &[String]) -> Result<Option<Self>> {
         let has = |s| scopes.iter().any(|x| x == s);
-        if has("view") && !has("ports") {
+        if has("view") && !has("ports") && !has("usb") {
             return Ok(None);
         }
         if !scopes.is_empty()
@@ -44,6 +46,10 @@ impl Capability {
             [s] if s == "terminal" => Ok(Some(Self::Terminal)),
             [s] if s == "ports" => Ok(Some(Self::Ports)),
             [s] if s == "seamless" => Ok(Some(Self::Seamless)),
+            [a, b] if (a == "seamless" && b == "input") || (a == "input" && b == "seamless") => {
+                Ok(Some(Self::Seamless))
+            }
+            [s] if s == "usb" => Ok(Some(Self::Usb)),
             _ => bail!("FORBIDDEN: invalid dedicated session scopes"),
         }
     }
@@ -53,6 +59,7 @@ impl Capability {
             Self::Ports => "ports",
             Self::Terminal => "rd.term.v1",
             Self::Seamless => "rd.seamless.v1",
+            Self::Usb => "usb",
         }
     }
 }
@@ -81,6 +88,8 @@ pub(super) struct Resources {
     pub ports: Vec<PortGrant>,
     pub apps: Option<Vec<String>>,
     pub background_apps: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub badge_apps: Vec<String>,
 }
 impl GrantStore {
     pub fn new(local_path: &std::path::Path, peer: uuid::Uuid, key: &str) -> Self {
@@ -112,6 +121,7 @@ impl GrantStore {
         patch(&mut value)?;
         anyhow::ensure!(
             value.background_apps.len() <= 32
+                && value.badge_apps.len() <= 32
                 && value.ports.len() <= 32
                 && value.apps.as_ref().is_none_or(|a| a.len() <= 32),
             "INVALID_MESSAGE: resource limit"
@@ -132,6 +142,7 @@ impl GrantStore {
         for apps in [
             value.apps.as_deref().unwrap_or_default(),
             value.background_apps.as_slice(),
+            value.badge_apps.as_slice(),
         ] {
             for (i, a) in apps.iter().enumerate() {
                 anyhow::ensure!(
@@ -161,9 +172,10 @@ mod tests {
     #[test]
     fn each_tool_accepts_only_its_own_signed_scopes() {
         assert!(!Capability::defaults().contains(&Capability::Terminal));
+        assert!(!Capability::defaults().contains(&Capability::Usb));
         for tool in Capability::defaults()
             .into_iter()
-            .chain([Capability::Terminal])
+            .chain([Capability::Terminal, Capability::Usb])
         {
             assert_eq!(Capability::from_scopes(&tool.scopes()).unwrap(), Some(tool));
         }
@@ -171,10 +183,21 @@ mod tests {
             Capability::from_scopes(&["file.read".into()]).unwrap(),
             Some(Capability::Files)
         );
+        assert_eq!(
+            Capability::from_scopes(&["seamless".into()]).unwrap(),
+            Some(Capability::Seamless)
+        );
+        assert_eq!(
+            Capability::from_scopes(&["input".into(), "seamless".into()]).unwrap(),
+            Some(Capability::Seamless)
+        );
         for scopes in [
             vec![],
             vec!["terminal", "ports"],
             vec!["ports", "view"],
+            vec!["usb", "view"],
+            vec!["usb", "input"],
+            vec!["usb", "ports"],
             vec!["seamless", "file.write"],
         ] {
             assert!(Capability::from_scopes(

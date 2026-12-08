@@ -307,26 +307,37 @@ export function bindInput(
     // Normal touch pointerup also releases capture. Keep the other finger alive.
     if (points.has(e.pointerId) || e.pointerId === mousePointer) release();
   });
-  window.addEventListener("blur", release);
-  window.addEventListener("pagehide", release);
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) release();
-  });
   const key = (usage, down) => emit("key", { usage, down });
-  for (const type of ["keydown", "keyup"])
-    window.addEventListener(type, (e) => {
-      if (!session() || e.isComposing || e.keyCode === 229 || !e.code) return;
-      if (e.target !== field && e.target.closest?.("button,input,textarea"))
-        return;
-      const u = usage(e.code);
-      if (!u) return;
-      e.preventDefault();
-      if (type === "keydown" && !e.repeat) {
-        keys.add(u);
-        key(u, true);
-      }
-      if (type === "keyup" && keys.delete(u)) key(u, false);
-    });
+  const onKey = (e) => {
+    if (!session() || e.isComposing || e.keyCode === 229 || !e.code) return;
+    if (e.target !== field && e.target.closest?.("button,input,textarea"))
+      return;
+    const u = usage(e.code);
+    if (!u) return;
+    e.preventDefault();
+    if (e.type === "keydown" && !e.repeat) {
+      keys.add(u);
+      key(u, true);
+    }
+    if (e.type === "keyup" && keys.delete(u)) key(u, false);
+  };
+  const blurEvents = ["blur", "pagehide"], keyEvents = ["keydown", "keyup"];
+  let boundDoc;
+  const onVisibility = () => { if (boundDoc.hidden) release(); };
+  function setDocument(next) {
+    if (boundDoc === next) return;
+    if (boundDoc) {
+      release();
+      for (const event of blurEvents) (boundDoc.defaultView ?? window).removeEventListener(event, release);
+      for (const event of keyEvents) (boundDoc.defaultView ?? window).removeEventListener(event, onKey);
+      boundDoc.removeEventListener("visibilitychange", onVisibility);
+    }
+    boundDoc = next;
+    for (const event of blurEvents) (boundDoc.defaultView ?? window).addEventListener(event, release);
+    for (const event of keyEvents) (boundDoc.defaultView ?? window).addEventListener(event, onKey);
+    boundDoc.addEventListener("visibilitychange", onVisibility);
+  }
+  setDocument(video.ownerDocument ?? document);
   video.addEventListener("blur", () => {
     if (keys.size || mouseButtons.size || points.size) release();
   });
@@ -372,5 +383,5 @@ export function bindInput(
       if (current && session() === current && grant === epoch) typeText();
     });
   };
-  return { release, setMode };
+  return { release, setMode, setDocument };
 }

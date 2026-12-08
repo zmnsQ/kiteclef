@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../rpc/node_rpc_client.dart';
@@ -9,6 +11,7 @@ import 'device_access.dart';
 import 'session_tool.dart';
 import 'terminal.dart';
 import 'seamless.dart';
+import 'windows_seamless_picker.dart';
 
 String extensionFor(String tool) =>
     tool == 'terminal' ? 'rd.term.v1' : 'rd.seamless.v1';
@@ -63,6 +66,15 @@ Future<void> openDesktopTool(
   }
   if (!d.sessionExtensions.contains(extensionFor(tool))) {
     message(context, '对方节点未提供$name', kind: NoticeKind.warning);
+    return;
+  }
+  if (Platform.isWindows && tool == 'seamless' && !d.isSessionHost) {
+    if (peer != null &&
+        !await WindowsSeamlessPicker.open(d, peer: peer, title: name) &&
+        context.mounted &&
+        d.sid == sid) {
+      message(context, '无法打开独立融合桌面窗口。', kind: NoticeKind.warning);
+    }
     return;
   }
   await showSessionTool(context, d, name, (_) => desktopToolBody(d, sid, tool));

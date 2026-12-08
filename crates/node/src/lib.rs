@@ -9,6 +9,7 @@ mod diagnostics;
 mod display_control;
 mod features;
 mod guest;
+mod handoff;
 mod office;
 mod pairings;
 mod permissions;
@@ -85,6 +86,7 @@ struct Login {
     control: ControlClient,
     stun: Vec<String>,
     invite_ttl_seconds: i64,
+    desktop_handoff: bool,
     id: Uuid,
     key: DeviceKeypair,
     wire: mpsc::Sender<Value>,
@@ -126,8 +128,21 @@ struct Pending {
     peer_key: String,
     deadline: tokio::time::Instant,
 }
+const MAX_DESKTOP_VIEWERS: usize = 4;
+
+fn desktop_viewer_slot(active: impl Iterator<Item = (Role, Uuid)>, peer: Uuid) -> bool {
+    for (index, (role, connected)) in active.enumerate() {
+        if role != Role::Viewer || connected == peer || index + 1 >= MAX_DESKTOP_VIEWERS {
+            return false;
+        }
+    }
+    true
+}
+
 struct Active {
+    native_viewer: bool,
     capability: Option<Capability>,
+    background: std::sync::Arc<std::sync::atomic::AtomicBool>,
     role: Role,
     sid: Uuid,
     peer: Uuid,
@@ -138,6 +153,9 @@ struct Active {
     cmd: mpsc::Sender<Request>,
     task: JoinHandle<()>,
     capture_done: mpsc::Receiver<()>,
+    invite_hash: Arc<std::sync::OnceLock<String>>,
+    handoff_offer: bool,
+    account_desktop: bool,
 }
 impl Drop for Active {
     fn drop(&mut self) {
@@ -148,6 +166,7 @@ struct Node {
     mode: NodeMode,
     policy: device::IncomingPolicy,
     local_signals: std::collections::VecDeque<Uuid>,
+    handoff_offers: handoff::Offers,
     login: Option<Login>,
     ws: Option<JoinHandle<()>>,
     pending_login: Option<auth::PendingLogin>,
@@ -176,6 +195,7 @@ impl Node {
             mode,
             policy: device::IncomingPolicy::fixed(false),
             local_signals: Default::default(),
+            handoff_offers: Default::default(),
             login: None,
             ws: None,
             pending_login: None,
@@ -407,6 +427,7 @@ impl Node {
             control: c,
             stun,
             invite_ttl_seconds,
+            desktop_handoff: instance["desktop_handoff_v1"] == true,
             id: me,
             key,
             wire,
@@ -421,6 +442,7 @@ impl Node {
         if guest || self.mode == NodeMode::Bidirectional {
             result["mode"] = json!(if guest { "guest" } else { "bidirectional" });
             result["incoming_enabled"] = json!(self.policy.enabled);
+            result["desktop_viewers_max"] = json!(if guest { 0 } else { MAX_DESKTOP_VIEWERS });
             result["same_account_approval"] = json!(self.policy.same_account_approval);
             result["gamepad_auto"] = json!(self.policy.gamepad_auto);
             result["account_capabilities"] = json!(self.policy.account_capabilities);
@@ -480,6 +502,9 @@ impl Node {
             );
         }
         let peer = id(p, "peer_id")?;
+        let background = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            host && p["background"].as_bool().unwrap_or(false),
+        ));
         let device = login.control.get_device(peer).await?;
         // Existing mobile transcripts validate a one-minute invitation even on
         // an instance that advertises a longer desktop approval window.
@@ -529,7 +554,7 @@ impl Node {
             "INVALID_MESSAGE: mismatched session intent"
         );
         ensure!(
-            self.slot_free(capability, approval_sid),
+            self.slot_free(capability, peer, approval_sid, role),
             "CONFLICT: a session for this tool or desktop is already open"
         );
         if let Some(tool) = capability {
@@ -551,6 +576,13 @@ impl Node {
         }
 
         let grant_id = p.get("grant_id").map(|_| id(p, "grant_id")).transpose()?;
+        let handoff_nonce = p.get("handoff_nonce").map(|_| id(p, "handoff_nonce")).transpose()?;
+        let handoff_offer = !host && login.desktop_handoff && !has_grant
+            && device.account_id == login.account && capability.is_none()
+            && scopes.iter().any(|s| s == "input")
+            && p["desktop_handoff"] == true
+            && matches!(device.platform.as_str(), "macos" | "windows" | "linux");
+        ensure!(handoff_nonce.is_none() || handoff_offer, "FORBIDDEN: desktop handoff unavailable");
         let invite = if host {
             let pending = self
                 .pending
@@ -595,9 +627,22 @@ impl Node {
         self.remember_local_signal(relay_reply.id);
         let epoch = login.epoch;
         let (capture_owner, capture_done) = mpsc::channel(1);
+        // One process-wide native video/audio endpoint can only belong to
+        // one viewer. Other viewers use their own bounded preview and PCM.
+        let native_viewer = !host
+            && capability.is_none()
+            && !p["preview_only"].as_bool().unwrap_or(false)
+            && !self.active.values().any(|a| a.native_viewer);
+        let invite_hash = Arc::new(std::sync::OnceLock::new());
+        let account_desktop = capability.is_none() && !login.guest && !has_grant
+            && device.account_id == login.account;
         let ctx = session::Peer::new(
             session::Options {
                 capture_owner,
+                invite_hash: invite_hash.clone(),
+                handoff_offer,
+                handoff_nonce,
+                native_viewer,
                 capability,
                 sid,
                 peer,
@@ -608,6 +653,7 @@ impl Node {
                 login,
                 host,
                 scopes,
+                background: background.clone(),
                 source: self.source.clone(),
                 os_input: host && self.os_input,
                 grant_id,
@@ -626,7 +672,9 @@ impl Node {
         self.active.insert(
             sid,
             Active {
+                native_viewer,
                 capability,
+                background,
                 role,
                 sid,
                 peer,
@@ -636,17 +684,50 @@ impl Node {
                 relay_reply,
                 cmd,
                 capture_done,
+                invite_hash,
+                handoff_offer,
+                account_desktop,
                 task,
             },
         );
         Ok(json!({"sid":sid,"role":role.name(),"capability":capability}))
     }
-    fn slot_free(&self, kind: Option<Capability>, approving: Option<Uuid>) -> bool {
-        !self.active.values().any(|a| a.capability == kind)
-            && !self
-                .pending
-                .iter()
-                .any(|(sid, p)| Some(*sid) != approving && p.capability == kind)
+    fn slot_free(
+        &self,
+        kind: Option<Capability>,
+        peer: Uuid,
+        approving: Option<Uuid>,
+        role: Role,
+    ) -> bool {
+        let active = self.active.values().filter(|a| a.capability == kind);
+        let pending = self
+            .pending
+            .iter()
+            .filter(|(sid, p)| Some(**sid) != approving && p.capability == kind);
+        if kind.is_none() {
+            // Sending OS input to another machine while this node accepts
+            // remote OS input would bypass the existing host/viewer boundary.
+            if role == Role::Host {
+                return active.count() == 0 && pending.count() == 0;
+            }
+            if pending.count() != 0 {
+                return false;
+            }
+            desktop_viewer_slot(active.map(|a| (a.role, a.peer)), peer)
+        } else if kind == Some(Capability::Usb) {
+            // The USB feature owns resources per signed session. Bound the
+            // number of concurrent USB sessions on a single node.
+            const MAX_USB_SESSIONS: usize = 4;
+            let peers = active.map(|a| a.peer).chain(pending.map(|(_, p)| p.peer));
+            for (index, connected) in peers.enumerate() {
+                if connected == peer || index + 1 >= MAX_USB_SESSIONS {
+                    return false;
+                }
+            }
+            true
+        } else {
+            active.count() == 0 && pending.count() == 0
+        }
     }
     async fn end(&mut self, reason: &str) {
         self.end_with_detail(reason, reason).await;
@@ -657,17 +738,26 @@ impl Node {
         }
     }
     async fn end_one(&mut self, sid: Uuid, reason: &str, detail: &str) {
+        self.end_one_with_offer(sid, reason, detail, None).await;
+    }
+    async fn end_one_with_offer(
+        &mut self, sid: Uuid, reason: &str, detail: &str, handoff_nonce: Option<Uuid>,
+    ) {
+        if self.active.get(&sid).is_some_and(|a| a.role == Role::Host && a.capability.is_none()) {
+            self.handoff_offers.clear();
+        }
         if let Some(mut a) = self.active.remove(&sid) {
             a.task.abort();
             let _ = (&mut a.task).await;
             // Native window workers and helper reapers may outlive task cancellation.
             // Their final sender drops only after the operating-system cleanup completes.
             let _ = a.capture_done.recv().await;
-            event(
-                "session.closed",
-                json!({"sid":sid,"generation":1,"role":a.role.name(),"capability":a.capability,
-                        "reason":reason,"detail":detail,"keys":[],"buttons":[]}),
-            );
+            let mut result = json!({"sid":sid,"generation":1,"role":a.role.name(),"capability":a.capability,
+                        "reason":reason,"detail":detail,"keys":[],"buttons":[]});
+            if let Some(nonce) = handoff_nonce {
+                result["handoff_nonce"] = json!(nonce);
+            }
+            event("session.closed", result);
         }
     }
     fn clear_one(&mut self, sid: Uuid, reason: &str) -> Option<Pending> {
@@ -782,8 +872,64 @@ impl Node {
         if self.active.contains_key(&sid) || self.pending.contains_key(&sid) {
             return Ok(());
         }
-        if !self.slot_free(capability, None) {
-            return self.reject(&login, &frame, "declined").await;
+        let nonce = frame["payload"].get("handoff_nonce").map(|_| id(&frame["payload"], "handoff_nonce")).transpose()?;
+        let slot_free = self.slot_free(capability, peer.device_id, None, Role::Host);
+        if !slot_free || nonce.is_some() {
+            let permitted = login.desktop_handoff && capability.is_none()
+                && same_account && !has_grant && !login.guest
+                && peer.presence == "online"
+                && matches!(peer.platform.as_str(), "macos" | "windows" | "linux")
+                && frame["payload"]["desktop_handoff"] == true
+                && frame["payload"]["mode"] == "builtin.rtc"
+                && requested.iter().any(|scope| scope == "input")
+                && self.policy.automatic(same_account, has_grant, &requested)
+                    .is_some_and(|scopes| scopes.iter().any(|scope| scope == "input"));
+            let current = self.active.values().find(|active| {
+                active.account_desktop && active.role == Role::Host
+            }).map(|a| (a.sid, a.peer));
+            if !permitted {
+                return self.reject(&login, &frame, "declined").await;
+            }
+            let Some((old, previous)) = current else {
+                let reason = if nonce.is_some() { "expired" } else { "declined" };
+                return self.reject(&login, &frame, reason).await;
+            };
+            if previous == peer.device_id {
+                return self.reject(&login, &frame, "declined").await;
+            }
+            if self.pending.values().any(|p| p.capability.is_none()) {
+                return self.reject(&login, &frame, "declined").await;
+            }
+            let binding = handoff::Binding {
+                current: old.to_string(), requester: peer.device_id.to_string(),
+                key_version: peer.key_version, public_key: peer.public_key.clone(),
+                scopes: requested.iter().cloned().collect(),
+            };
+            if let Some(nonce) = nonce {
+                if !self.handoff_offers.consume(&nonce.to_string(), &binding, std::time::Instant::now()) {
+                    return self.reject(&login, &frame, "expired").await;
+                }
+                let hevc = cfg!(any(windows, target_os = "macos")) && self.source == "screen";
+                let compatible = frame["payload"]["formats"].as_array().is_some_and(|offered| {
+                    rd_media::desktop::legacy_formats_for(hevc).iter().any(|format| offered.contains(format))
+                });
+                if !compatible || (self.source == "screen" && rd_media::preflight_screen().await.is_err()) {
+                    return self.reject(&login, &frame, "unsupported").await;
+                }
+                if session::until(&frame["payload"], 5 * 60).is_err() {
+                    return self.reject(&login, &frame, "expired").await;
+                }
+                // No competing invite is processed while this exact old host slot is closed.
+                self.stop_one(old, "handoff").await?;
+            } else {
+                let nonce = Uuid::new_v4();
+                if !self.handoff_offers.issue(nonce.to_string(), binding, std::time::Instant::now()) {
+                    return self.reject(&login, &frame, "declined").await;
+                }
+                return self.send_local(&login, json!({"sid":sid,"to":frame["from"],
+                    "type":"session.reject","payload":{"invite_hash":rd_identity::frame_hash(&frame)?,
+                        "reason":"occupied","handoff_nonce":nonce}})).await;
+            }
         }
         if let Some(tool) = capability {
             if !same_account
@@ -824,14 +970,22 @@ impl Node {
             },
         );
         let automatic = if capability.is_some() {
-            (self.policy.same_account_approval == device::Approval::Auto).then(|| requested.clone())
+            self.policy.automatic_tool(&requested)
         } else {
             self.policy.automatic(same_account, has_grant, &requested)
         };
+        if same_account && !has_grant && automatic.is_none() {
+            // The legacy bundled terminal/window format requires screen capture.
+            // It cannot be upgraded to unattended access: use a dedicated tool.
+            if let Some(pending) = self.pending.remove(&sid) {
+                self.reject(&login, &pending.frame, "unsupported").await?;
+            }
+            return Ok(());
+        }
         if let Some(scopes) = automatic {
             // start() validates capture before accepting. The live session opens an
             // OS input lease and degrades to view-only if that lease is denied.
-            let options = json!({"sid":sid,"peer_id":peer.device_id,"pinned_key":peer.public_key,"scopes":scopes});
+            let options = json!({"sid":sid,"peer_id":peer.device_id,"pinned_key":peer.public_key,"scopes":scopes,"background":capability.is_some() && self.policy.tool_background()});
             match self.start(&options, Role::Host).await {
                 Ok(_) => {
                     notice["approval_policy"] = json!("auto");
@@ -1020,7 +1174,13 @@ impl Node {
                                 verify_frame(&f, &a.public)?;
                                 let reason =
                                     close_reason::peer_reason(typ, f["payload"]["reason"].as_str());
-                                self.end_one(a.sid, reason, &format!("peer sent {typ} ({reason})"))
+                                let handoff_nonce = if a.handoff_offer && a.role == Role::Viewer
+                                    && typ == "session.reject" && reason == "occupied"
+                                    && a.invite_hash.get().is_some_and(|h| f["payload"]["invite_hash"].as_str() == Some(h.as_str()))
+                                {
+                                    id(&f["payload"], "handoff_nonce").ok()
+                                } else { None };
+                                self.end_one_with_offer(a.sid, reason, &format!("peer sent {typ} ({reason})"), handoff_nonce)
                                     .await;
                             }
                         }
@@ -1215,7 +1375,8 @@ impl Node {
                 ensure!(
                     p.get("ports").is_some()
                         || p.get("apps").is_some()
-                        || p.get("background_apps").is_some(),
+                        || p.get("background_apps").is_some()
+                        || p.get("badge_apps").is_some(),
                     "INVALID_MESSAGE: missing resource list"
                 );
                 let updated = store.edit(|r| {
@@ -1225,6 +1386,9 @@ impl Node {
                     if let Some(apps) = p.get("background_apps") {
                         r.background_apps = serde_json::from_value(apps.clone())?;
                     }
+                    if let Some(apps) = p.get("badge_apps") {
+                        r.badge_apps = serde_json::from_value(apps.clone())?;
+                    }
                     if let Some(apps) = p.get("apps") {
                         r.apps = serde_json::from_value(apps.clone())?;
                     }
@@ -1233,7 +1397,7 @@ impl Node {
                 let changed = |kind| match kind {
                     Some(Capability::Ports) => p.get("ports").is_some(),
                     Some(Capability::Seamless) => {
-                        p.get("apps").is_some() || p.get("background_apps").is_some()
+                        p.get("apps").is_some() || p.get("background_apps").is_some() || p.get("badge_apps").is_some()
                     }
                     _ => false,
                 };
@@ -1279,6 +1443,16 @@ impl Node {
                     login.gamepad_auto.send_replace(updated.gamepad_auto);
                 }
                 self.policy = updated;
+                let background = self.policy.tool_background();
+                for active in self
+                    .active
+                    .values()
+                    .filter(|a| a.role == Role::Host && a.capability == Some(Capability::Seamless))
+                {
+                    active
+                        .background
+                        .store(background, std::sync::atomic::Ordering::Release);
+                }
                 let allowed = |kind: Option<Capability>| {
                     self.policy.enabled
                         && kind.is_none_or(|tool| self.policy.account_capabilities.contains(&tool))
@@ -1660,9 +1834,10 @@ mod session_routes_tests {
             Some(Capability::Ports),
             Some(Capability::Seamless),
             Some(Capability::Terminal),
+            Some(Capability::Usb),
         ] {
             let sid = Uuid::new_v4();
-            assert!(node.slot_free(kind, None));
+            assert!(node.slot_free(kind, peer, None, Role::Host));
             node.pending.insert(
                 sid,
                 Pending {
@@ -1677,9 +1852,35 @@ mod session_routes_tests {
                     },
                 },
             );
-            assert!(!node.slot_free(kind, None));
-            assert!(node.slot_free(kind, Some(sid)));
+            assert!(!node.slot_free(kind, peer, None, Role::Host));
+            assert!(node.slot_free(kind, peer, Some(sid), Role::Host));
             sessions.push((kind, sid));
+        }
+        let second = Uuid::new_v4();
+        assert!(node.slot_free(Some(Capability::Usb), second, None, Role::Host));
+        assert!(!node.slot_free(Some(Capability::Ports), second, None, Role::Host));
+        let usb = Some(Capability::Usb);
+        let mut extra = Vec::new();
+        for _ in 0..3 {
+            let other = Uuid::new_v4();
+            let sid = Uuid::new_v4();
+            assert!(node.slot_free(usb, other, None, Role::Host));
+            node.pending.insert(
+                sid,
+                Pending {
+                    capability: usb,
+                    peer: other,
+                    frame: json!({"sid":sid}),
+                    peer_key: String::new(),
+                    deadline: now + Duration::from_secs(30),
+                },
+            );
+            extra.push((sid, other));
+        }
+        assert!(!node.slot_free(usb, Uuid::new_v4(), None, Role::Host));
+        assert!(node.slot_free(usb, extra[0].1, Some(extra[0].0), Role::Host));
+        for (sid, _) in extra {
+            node.pending.remove(&sid);
         }
         node.expire_pending();
         assert_eq!(node.pending.len(), sessions.len() - 1);
@@ -1690,4 +1891,36 @@ mod session_routes_tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_viewers_are_bounded_by_peer_and_never_overlap_host_access() {
+    let peers = [
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    for count in 0..MAX_DESKTOP_VIEWERS {
+        assert!(desktop_viewer_slot(
+            peers[..count].iter().map(|peer| (Role::Viewer, *peer)),
+            peers[count]
+        ));
+    }
+    assert!(!desktop_viewer_slot(
+        peers[..MAX_DESKTOP_VIEWERS]
+            .iter()
+            .map(|peer| (Role::Viewer, *peer)),
+        peers[MAX_DESKTOP_VIEWERS]
+    ));
+    assert!(!desktop_viewer_slot(
+        [(Role::Host, peers[0])].into_iter(),
+        peers[1]
+    ));
+    assert!(!desktop_viewer_slot(
+        [(Role::Viewer, peers[0])].into_iter(),
+        peers[0]
+    ));
 }

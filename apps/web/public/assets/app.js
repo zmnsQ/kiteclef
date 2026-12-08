@@ -5,7 +5,11 @@ import { Registration } from "./registration.js";
 import { Session } from "./session.js";
 import { bindInput } from "./input.js";
 
-const $ = (id) => document.getElementById(id);
+import { createRemoteWindow } from "./remote-window.js";
+
+const remote = document.getElementById("remote");
+const $ = (id) => document.getElementById(id) ??
+  (id === "remote" ? remote : remote.querySelector("#" + id));
 const el = (tag, text, cls) => {
   const n = document.createElement(tag);
   if (text) n.textContent = text;
@@ -54,7 +58,7 @@ $("dismiss").onclick = () => {
   updateInstall();
 };
 function page(name) {
-  if (name !== "remote") leaveImmersive();
+  if (name !== "remote") { remoteWindow.restore(); leaveImmersive(); }
   setTools(false);
   $("hudDetails").open = false;
   $("remoteNotice").textContent = "";
@@ -119,7 +123,7 @@ function showContact(point) {
     cursor.style.top = (point.y - box.top) + "px";
   }
 }
-const {release, setMode} = bindInput($("video"), $("typing"), () => current, note, {onContact: showContact});
+const {release, setMode, setDocument} = bindInput($("video"), $("typing"), () => current, note, {onContact: showContact});
 function chooseMode(mode, remember = true) {
   setMode(mode);
   $("modeDirect").setAttribute("aria-pressed", String(mode === "direct"));
@@ -156,6 +160,7 @@ async function connect(device, grant) {
     hud();
     permissions(false);
     $("sound").disabled = true;
+    setFloatingEnabled(false);
     $("sound").textContent = "开启声音";
     $("stage").textContent = "等待对端授权";
     $("stage").hidden = false;
@@ -187,6 +192,7 @@ async function connect(device, grant) {
         if (current !== s) return;
         $("stage").hidden = true;
         $("sound").disabled = !grants.includes("audio");
+        setFloatingEnabled(true);
         permissions(input);
       },
       permissions,
@@ -194,6 +200,7 @@ async function connect(device, grant) {
       end: (text) => {
         if (current !== s) return;
         current = null;
+        remoteWindow.restore();
         release();
         hud();
         permissions(false);
@@ -254,11 +261,13 @@ async function refresh() {
     top.append(art, status);
     const copy = el("div", null, "deviceText"),
       title = el("div"),
-      btn = el("button", online ? "连接" : "离线");
+      btn = el("button", online ? "连接" : "离线", "connect-device");
     title.append(el("small", platform), el("h2", d.display_name));
     btn.disabled = !online;
     btn.onclick = guarded(() => connect(d));
-    copy.append(title, btn);
+    const actions = el("div", null, "device-actions");
+    actions.append(btn);
+    copy.append(title, actions);
     card.append(top, copy);
     return card;
   });
@@ -374,7 +383,7 @@ function setAuthMode(register) {
   signup = register ? new Registration(new Api(), resendDeadlines) : null;
   sendingCode = false;
   $("authTitle").textContent = register ? "注册筝序" : "登录筝序";
-  $("submit").textContent = register ? "创建账号" : "登录";
+  $("submitLabel").textContent = register ? "创建账号" : "登录";
   $("switchAuth").textContent = register ? "已有账号，返回登录" : "注册新账号";
   loginForm.elements.password.autocomplete = register
     ? "new-password"
@@ -523,7 +532,6 @@ $("keyboard").onclick = () => {
   else t.blur();
 };
 // Keep the video inline: input and disconnect must share the fullscreen element.
-const remote = $("remote");
 function fullscreenOwner() {
   return document.fullscreenElement || document.webkitFullscreenElement;
 }
@@ -556,12 +564,64 @@ for (const event of ["fullscreenchange", "webkitfullscreenchange"]) {
 $("fullscreen").onclick = () => {
   setTools(false);
   if (remote.classList.contains("immersive")) return leaveImmersive();
+  enterImmersive();
+};
+function enterImmersive() {
   showImmersive(true);
   const request = remote.requestFullscreen || remote.webkitRequestFullscreen;
   if (request) {
     try { Promise.resolve(request.call(remote)).catch(() => {}); } catch {}
   }
-};
+}
+function setFloatingEnabled(value) {
+  $("detachWindow").disabled = !value;
+  $("pictureWindow").disabled = !value;
+}
+const remoteWindow = createRemoteWindow(window, remote, {
+  usable: () => Boolean(current?.active && !current.ended && !remote.hidden),
+  beforeMove: () => {
+    release();
+    const field = $("typing");
+    field.blur();
+    field.hidden = true;
+    setTools(false);
+    leaveImmersive();
+  },
+  moved: (owner, mode, focus) => {
+    const detached = Boolean(mode);
+    const video = $("video");
+    remote.classList.toggle("detached", detached);
+    setDocument(owner);
+    $("returnWindow").hidden = !detached;
+    $("detachedSession").hidden = !detached;
+    $("fullscreen").hidden = detached;
+    $("detachWindow").hidden = detached;
+    $("pictureWindow").hidden = detached || !window.documentPictureInPicture?.requestWindow;
+    const session = current;
+    if (session?.active && video.srcObject && video.paused) {
+      void video.play().catch(() => {
+        if (current !== session || video.muted || video.ownerDocument !== owner) return;
+        video.muted = true;
+        $("sound").textContent = "开启声音";
+        void video.play().catch(() => {});
+      });
+    }
+    if (focus && current?.active) {
+      if (!detached && matchMedia("(pointer: coarse)").matches) showImmersive(true);
+      $(detached ? "returnWindow" : "toolsToggle").focus();
+    }
+  },
+  failed: note,
+  fallback: () => {
+    setTools(false);
+    enterImmersive();
+    note("浏览器未打开分离窗口，已切到本页全屏，仍可操作远程画面。");
+  },
+});
+$("pictureWindow").hidden = !window.documentPictureInPicture?.requestWindow;
+$("pictureWindow").onclick = () => void remoteWindow.start("pip");
+$("detachWindow").onclick = () => void remoteWindow.start("popup");
+$("returnWindow").onclick = $("restoreWindow").onclick = () => remoteWindow.restore({ focus: true });
 $("video").addEventListener("playing", () => {
   if (current?.active) $("stage").hidden = true;
 });
@@ -823,6 +883,7 @@ sessionEvents?.addEventListener("message", ({ data }) => {
   }
 });
 window.addEventListener("pagehide", () => {
+  remoteWindow.restore();
   clearTimeout(renewalTimer);
   const old = signals;
   signals = null;

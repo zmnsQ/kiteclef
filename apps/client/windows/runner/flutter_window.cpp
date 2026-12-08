@@ -8,6 +8,7 @@
 #include "flutter/generated_plugin_registrant.h"
 #include "incoming_panel.h"
 #include "tray_icon.h"
+#include "usb_tool_windows.h"
 #include "win_audio.h"
 
 namespace {
@@ -82,6 +83,7 @@ bool FlutterWindow::OnCreate() {
   incoming_panel_ = std::make_unique<IncomingPanel>(
       flutter_controller_->engine()->messenger(), GetHandle());
   tray_ = std::make_unique<TrayIcon>(flutter_controller_->engine()->messenger(), GetHandle());
+  usb_tool_windows_ = std::make_unique<UsbToolWindows>(flutter_controller_->engine()->messenger());
   using Value = flutter::EncodableValue;
   using Map = flutter::EncodableMap;
   RegisterProcessSecurity(flutter_controller_->engine()->messenger());
@@ -148,6 +150,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  usb_tool_windows_.reset();
   tray_.reset();
   incoming_panel_.reset();
   win_audio_.reset();

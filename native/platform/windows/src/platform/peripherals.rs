@@ -22,3 +22,23 @@ pub fn usbip_state() -> Result<Value> {
     );
     rd_platform::peripherals::usbip_state(&output.stdout)
 }
+
+/// Explicit local administrator setup. The app's inventory/offer paths only verify
+/// this policy, and the preparation command never selects or binds a USB device.
+pub fn prepare_usb_export() -> Result<Value> {
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").context("missing SystemRoot")?)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = format!(
+        "$env:PSModulePath=Join-Path $PSHOME 'Modules'; & {{ {} }} -Configure",
+        include_str!("../../../../../crates/usbip/src/windows/export-firewall.ps1")
+    );
+    let output = Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "USB export preparation failed (run as Administrator): {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(json!({"port":3240,"remote_clients_blocked":true}))
+}

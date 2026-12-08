@@ -10,7 +10,10 @@ if [[ "$profile" == release ]]; then args+=(--release); swift_flags+=(-O); fi
 cd "$root"
 dest="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
 slices="$DERIVED_FILE_DIR/kiteclef-helpers"
-mkdir -p "$dest" "$slices"
+resources="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Resources"
+mkdir -p "$dest" "$slices" "$resources"
+install -m 644 "$PROJECT_DIR/ThirdParty/usbipd-mac/LICENSE" \
+  "$resources/usbipd-mac-LICENSE"
 native="$(uname -m)"
 archs=(${ARCHS:-$native})
 for arch in "${archs[@]}"; do
@@ -33,8 +36,10 @@ for arch in "${archs[@]}"; do
   done
   xcrun clang -fobjc-arc -Wall -Wextra -Werror -target "$arch-apple-macos13.0" -framework Foundation -framework CoreGraphics -framework ColorSync crates/media/macos/MirrorDisplay.m -o "$slice/rd-mirror-helper"
   xcrun swiftc "${swift_flags[@]}" -target "$arch-apple-macos13.0" crates/media/macos/Capture.swift -o "$slice/rd-screen-helper"
+  swift build --package-path "$PROJECT_DIR/ThirdParty/usbipd-mac" --target USBIPDCLI --configuration release --triple "$arch-apple-macos12.0" --scratch-path "$DERIVED_FILE_DIR/usbipd-$arch"
+  install -m 755 "$DERIVED_FILE_DIR/usbipd-$arch/out/Products/Release/usbipd" "$slice/usbipd"
 done
-for helper in rd-viewer rd-host rd-screen-helper rd-mirror-helper rd-seamless-window; do
+for helper in rd-viewer rd-host rd-screen-helper rd-mirror-helper rd-seamless-window usbipd; do
   inputs=()
   for arch in "${archs[@]}"; do inputs+=("$slices/$arch/$helper"); done
   if [[ ${#inputs[@]} == 1 ]]; then

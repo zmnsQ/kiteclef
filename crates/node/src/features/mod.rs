@@ -3,7 +3,7 @@
 use anyhow::{anyhow, Context, Result};
 use rd_rtc::RtcEngine;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -85,6 +85,8 @@ struct FeatureContext {
     peer_key_version: u32,
     persistent_peer: bool,
     account_capability: bool,
+    pub background: Arc<AtomicBool>,
+    capability: Option<crate::capability::Capability>,
     pad_reports: bool,
     gamepad_auto: watch::Receiver<bool>,
     resources: Option<crate::capability::GrantStore>,
@@ -176,6 +178,8 @@ impl Features {
                 pad_reports: grants.pad_reports,
                 gamepad_auto: opts.login.gamepad_auto.subscribe(),
                 account_capability: opts.persistent_peer && opts.capability.is_some(),
+                background: opts.background.clone(),
+                capability: opts.capability,
                 resources: opts
                     .login
                     .incoming_file

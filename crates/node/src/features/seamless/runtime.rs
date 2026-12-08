@@ -5,13 +5,12 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use rd_seamless::{protocol::FrameHeader, Binding, Command, ControlError};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::atomic::Ordering,
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    process::{Child, ChildStdin, ChildStdout},
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{timeout, Instant},
@@ -27,10 +26,17 @@ pub(super) fn reason(e: &ControlError) -> String {
             "FORBIDDEN: 被控端尚未授权窗口操作，或系统尚未授予屏幕录制与辅助功能权限"
         }
         ControlError::WindowGone | ControlError::StaleLease => "CONFLICT: 窗口已关闭或停止共享",
+        ControlError::StaleSelection => "CONFLICT: 请在窗口中重新点选文本框",
         ControlError::StaleFrame | ControlError::OutsideWindow => {
             "CONFLICT: 画面已变化，请在窗口内容区重试"
         }
         ControlError::Unsupported => "CAPABILITY_UNAVAILABLE: 选中的窗口或控件不支持此操作",
+        ControlError::Backend { message } if message == "Selected window did not receive focus" => {
+            "CAPABILITY_UNAVAILABLE: 目标窗口未获得焦点，请在被控端激活后重试"
+        }
+        ControlError::Backend { message } if message == "Selected window is not at the click point" => {
+            "CONFLICT: 点击位置不属于目标窗口，请确认窗口未被遮挡"
+        }
         ControlError::Backend { .. } => "CAPABILITY_UNAVAILABLE: 系统未能访问选中的窗口",
         _ => "INVALID_MESSAGE: 窗口操作无效",
     }
@@ -70,44 +76,10 @@ async fn send(out: &mut (impl AsyncWrite + Unpin), meta: &Value, bytes: &[u8]) -
     timeout(Duration::from_secs(8), out.write_all(&packed)).await??;
     Ok(())
 }
-struct Surface {
-    child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
-}
-impl Surface {
-    fn open() -> Result<Self> {
-        let path = std::env::current_exe()?.with_file_name(format!(
-            "rd-seamless-window{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-        let mut child = tokio::process::Command::new(path)
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .context("CAPABILITY_UNAVAILABLE: 未找到本机独立窗口组件")?;
-        Ok(Self {
-            input: child.stdin.take().unwrap(),
-            output: child.stdout.take().unwrap(),
-            child,
-        })
-    }
-    async fn call(&mut self, msg: Value, payload: &[u8]) -> Result<Value> {
-        ensure!(
-            self.child.try_wait()?.is_none(),
-            "CAPABILITY_UNAVAILABLE: 本机独立窗口已退出"
-        );
-        send(&mut self.input, &msg, payload).await?;
-        let reply = timeout(Duration::from_secs(5), read_record(&mut self.output)).await??;
-        ensure!(reply.bytes.is_empty(), "invalid native response");
-        reply
-            .meta
-            .get("ok")
-            .cloned()
-            .context("CAPABILITY_UNAVAILABLE: 本机无法显示或操作该窗口")
-    }
-}
+#[path = "surface_identity.rs"]
+mod surface_identity;
+use surface_identity::Surface;
+
 fn empty() -> Value {
     json!({"enabled":false,"control":false,"allow_launch":false,"apps":[],"windows":[],"reason":null,"epoch":""})
 }
@@ -116,27 +88,66 @@ struct OpenWindow {
     selected: Option<Value>,
     frames: u64,
     local: Value,
+    initial_origin: Option<(i64, i64)>,
 }
 struct Pending {
     cmd: Command,
     reply: Option<oneshot::Sender<Result<Value>>>,
     sent: Instant,
 }
+fn peer_direct_input(status: &Value) -> bool {
+    // Older peers only publish control. An explicit false from a newer
+    // host must not be overridden by the legacy flag.
+    status["direct_input"]
+        .as_bool()
+        .unwrap_or(status["control"] == true)
+}
+
+fn is_explicit_input(cmd: &Command) -> bool {
+    use rd_seamless::WindowInput;
+    matches!(
+        cmd,
+        Command::Input {
+            event: WindowInput::MouseDown { .. }
+                | WindowInput::Scroll { .. }
+                | WindowInput::Key { down: true, .. }
+                | WindowInput::Text { .. },
+            ..
+        }
+    )
+}
+
 struct Viewer {
+    peer: uuid::Uuid,
     status: Value,
     native: Option<Surface>,
     open: BTreeMap<String, OpenWindow>,
     calls: HashMap<u64, Pending>,
+    // Ordered commands waiting for an in-flight slot. Input is never dropped
+    // when the transport is busy; it is replayed in arrival order.
+    waiting: VecDeque<Command>,
+    // At most one unsent size per live window, independent of pointer traffic.
+    resizes: BTreeMap<String, (u64, u32, u32)>,
+    // Keystrokes are only valid for the selection generation produced by a
+    // confirmed click. A failed click invalidates its own generation instead of
+    // falling back to the previously armed field.
+    armed: HashMap<(String, u64), u64>,
+    rejected: HashSet<(String, u64, u64)>,
     seq: u64,
     dirty: bool,
 }
 impl Viewer {
     fn new() -> Self {
         Self {
+            peer: uuid::Uuid::nil(),
             status: empty(),
             native: None,
             open: BTreeMap::new(),
             calls: HashMap::new(),
+            waiting: VecDeque::new(),
+            resizes: BTreeMap::new(),
+            armed: HashMap::new(),
+            rejected: HashSet::new(),
             seq: 0,
             dirty: false,
         }
@@ -151,7 +162,7 @@ impl Viewer {
                 "viewport": w.local["viewport"]
             });
             entry["background_actions"]=self.status["windows"].as_array().and_then(|rows|rows.iter().find(|r|r["window_id"]==w.binding.window_id)).map(|r|r["background_actions"].clone()).unwrap_or_else(||json!([]));
-            for field in ["remote_focused", "local_foreground"] {
+            for field in ["remote_focused", "local_foreground", "native_app_identity"] {
                 if let Some(value) = w.local.get(field) {
                     entry[field] = value.clone();
                 }
@@ -160,9 +171,52 @@ impl Viewer {
         }).collect();
         result
     }
+    /// Replay queued input in arrival order as in-flight slots free up.
+    async fn flush_waiting(&mut self, out: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+        while self.calls.len() < 24 {
+            let Some(cmd) = self.waiting.pop_front() else {
+                break;
+            };
+            self.request(out, cmd, None).await?;
+        }
+        Ok(())
+    }
+    fn queue_resize(&mut self, window: String, lease: u64, w: u32, h: u32) {
+        if self.open.get(&window).is_some_and(|entry| entry.binding.lease == lease) {
+            self.resizes.insert(window, (lease, w, h));
+        }
+    }
+    async fn flush_resizes(&mut self, out: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+        while self.calls.len() < 24 {
+            let Some((window_id, (lease, w, h))) = self.resizes.pop_first() else { break };
+            self.request(out, Command::Resize { window_id, lease, w, h }, None).await?;
+        }
+        Ok(())
+    }
+    fn queue_overflow(&mut self, ctx: &FeatureContext) {
+        let reason = json!("输入积压过多，后续输入未发送");
+        if self.status["reason"] != reason {
+            self.status["reason"] = reason;
+            notify(ctx);
+        }
+    }
+    fn arm_selection(&mut self, window: &str, lease: u64, seq: u64) {
+        self.armed.insert((window.to_owned(), lease), seq);
+        self.rejected.remove(&(window.to_owned(), lease, seq));
+    }
+    fn reject_selection(&mut self, window: &str, lease: u64, seq: u64) {
+        self.rejected.insert((window.to_owned(), lease, seq));
+        if self.armed.get(&(window.to_owned(), lease)) == Some(&seq) {
+            self.armed.remove(&(window.to_owned(), lease));
+        }
+    }
     fn reset(&mut self) {
         self.open.clear();
         self.native = None;
+        self.waiting.clear();
+        self.resizes.clear();
+        self.armed.clear();
+        self.rejected.clear();
         for (_, c) in self.calls.drain() {
             if let Some(reply) = c.reply {
                 let _ = reply.send(Err(anyhow!("CONFLICT: 共享授权已变更")));
@@ -170,6 +224,15 @@ impl Viewer {
         }
     }
     async fn remove(&mut self, id: &str) {
+        self.resizes.remove(id);
+        // A closed window must not leave queued input that could be delivered
+        // after it reopens under a new lease.
+        self.waiting.retain(|c| match c {
+            Command::Key { window_id, .. } | Command::Input { window_id, .. } => window_id != id,
+            Command::Background { frame, .. } => frame.window_id != id,
+            _ => true,
+        });
+        self.armed.retain(|(window, _), _| window != id);
         if let Some(w) = self.open.remove(id) {
             if let Some(n) = self.native.as_mut() {
                 let _ = n
@@ -207,15 +270,34 @@ impl Viewer {
                 let previous = self.status["windows"]
                     .as_array()
                     .and_then(|ws| ws.iter().find(|w| w["window_id"] == id));
-                if previous != Some(info) {
+                let visual_changed = previous.is_none_or(|prev| {
+                    prev["title"] != info["title"]
+                        || prev["dock_badge"] != info["dock_badge"]
+                        || prev["state"] != info["state"]
+                        || prev["bounds"]["w"] != info["bounds"]["w"]
+                        || prev["bounds"]["h"] != info["bounds"]["h"]
+                });
+                if visual_changed {
                     if let Some(n) = self.native.as_mut() {
                         let win = self.open.get_mut(&id).expect("attached window");
-                        win.local = n
+                        let mut patched = info.clone();
+                        if let (Some((ox, oy)), Some(bounds)) =
+                            (win.initial_origin, patched["bounds"].as_object_mut())
+                        {
+                            bounds.insert("x".into(), json!(ox));
+                            bounds.insert("y".into(), json!(oy));
+                        }
+                        // A dead local helper must not abort other app workers.
+                        // The next poll detaches only its affected leases.
+                        if let Ok(local) = n
                             .call(
-                                json!({"op":"update","window":info,"binding":win.binding}),
+                                json!({"op":"update","window":patched,"binding":win.binding}),
                                 &[],
                             )
-                            .await?;
+                            .await
+                        {
+                            win.local = local;
+                        }
                     }
                 }
             } else {
@@ -237,7 +319,7 @@ impl Viewer {
                 if !self.open.contains_key(window_id) {
                     ensure!(self.open.len() < 4, "too many windows");
                     if self.native.is_none() {
-                        self.native = Some(Surface::open()?);
+                        self.native = Some(Surface::new(self.peer));
                     }
                     let local = self
                         .native
@@ -248,6 +330,9 @@ impl Viewer {
                             &[],
                         )
                         .await?;
+                    let initial_origin = result["window"]["bounds"]["x"]
+                        .as_i64()
+                        .zip(result["window"]["bounds"]["y"].as_i64());
                     self.open.insert(
                         window_id.clone(),
                         OpenWindow {
@@ -255,6 +340,7 @@ impl Viewer {
                             selected: None,
                             frames: 0,
                             local,
+                            initial_origin,
                         },
                     );
                     self.dirty = true;
@@ -289,12 +375,16 @@ impl Viewer {
             .native
             .as_mut()
             .context("window renderer unavailable")?;
-        win.local = native
+        match native
             .call(
                 json!({"op":"frame","binding":win.binding,"header":header}),
                 &r.bytes,
             )
-            .await?;
+            .await
+        {
+            Ok(local) => win.local = local,
+            Err(_) => return Ok(()), // local worker reports affected leases on poll
+        }
         win.frames += 1;
         if win.frames == 1 {
             self.dirty = true;
@@ -357,6 +447,7 @@ impl Viewer {
         op: &str,
         point: Option<Value>,
         text: &Value,
+        seq: u64,
     ) -> Result<Command> {
         ensure!(
             self.can_act(id, op),
@@ -397,6 +488,7 @@ impl Viewer {
             window.selected = Some(selection.clone());
         }
         selection["action"] = action;
+        selection["seq"] = json!(seq);
         parse_command("seamless.window.background", &selection)
     }
     async fn action_rpc(&mut self, method: &str, p: &Value) -> Result<Command> {
@@ -416,6 +508,7 @@ impl Viewer {
             method.rsplit('.').next().unwrap_or(""),
             point,
             &p["text"],
+            0, // management-menu actions do not arm keyboard selections
         )
     }
     async fn local_result(&mut self, method: &str, p: &Value) -> Result<Value> {
@@ -463,13 +556,6 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
     } else {
         "view"
     };
-    let background_apps = ctx
-        .resources
-        .as_ref()
-        .map(|r| r.read())
-        .transpose()?
-        .map(|r| r.background_apps.into_iter().collect())
-        .unwrap_or_default();
     let host = ctx
         .host
         .then(|| {
@@ -477,15 +563,19 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                 ctx.grants.clone(),
                 ctx.input_epoch.clone(),
                 view_scope,
-                background_apps,
+                ctx.background.clone(),
                 ctx.capture_owner.clone(),
             )
         })
         .transpose()?;
     let mut viewer = Viewer::new();
+    viewer.peer = ctx.peer;
     let mut local = empty();
     if let (Some(worker), Some(store)) = (&host, &ctx.resources) {
-        let apps = store.read()?.apps;
+        let resources = store.read()?;
+        let apps = resources.apps;
+        #[cfg(target_os = "macos")]
+        worker.configure_badges(resources.badge_apps).await?;
         if apps.as_ref().is_none_or(|list| !list.is_empty()) {
             let restore = async {
                 let Some(apps) = apps else {
@@ -503,9 +593,11 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                     })
                     .map(|a| a["id"].clone())
                     .collect();
+                let want_control = allowed(&ctx.grants, "input")
+                    && inventory["input_permission"] == true;
                 worker
                     .share(
-                        json!({"window_ids":[],"app_ids":ids,"control":false,"allow_launch":false}),
+                        json!({"window_ids":[],"app_ids":ids,"control":want_control,"allow_launch":false}),
                     )
                     .await
             }
@@ -527,7 +619,7 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
     loop {
         let attached =
             !viewer.open.is_empty() || local["bindings"].as_object().is_some_and(|b| !b.is_empty());
-        let period = Duration::from_millis(if attached { 33 } else { 110 });
+        let period = Duration::from_millis(if attached { 16 } else { 110 });
         if timer.period() != period {
             timer = tokio::time::interval(period);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -637,7 +729,24 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                                     viewer.request(&mut out,Command::Detach(binding),None).await?;
                                 }
                             }
-                            if let Some(reply)=p.reply{let _=reply.send(result);}else if result.is_err(){viewer.status["reason"]=json!("被控端未能执行窗口操作");viewer.dirty=true;}
+                            if let Some(reply) = p.reply {
+                                let _ = reply.send(result);
+                            } else if let Err(err) = result {
+                                let text = err.to_string();
+                                if is_explicit_input(&p.cmd) || !matches!(p.cmd, Command::Input { .. } | Command::Focus(_)) || text.starts_with("FORBIDDEN:") {
+                                    viewer.status["reason"] = json!(if text.starts_with("FORBIDDEN:") {
+                                        text.trim_start_matches("FORBIDDEN:").trim().to_owned()
+                                    } else {
+                                        text.strip_prefix("CAPABILITY_UNAVAILABLE: ")
+                                            .or_else(|| text.strip_prefix("CONFLICT: "))
+                                            .unwrap_or("被控端未能执行窗口操作").to_owned()
+                                    });
+                                    viewer.dirty = true;
+                                }
+                            } else if is_explicit_input(&p.cmd) && !viewer.status["reason"].is_null() {
+                                viewer.status["reason"] = Value::Null;
+                                viewer.dirty = true;
+                            }
                         }
                     }
                     _=>bail!("unexpected window packet")
@@ -657,34 +766,165 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
                     viewer.calls.retain(|_,c|c.sent.elapsed()<Duration::from_secs(12));
                     if let Some(n)=viewer.native.as_mut(){
                         let updates=n.call(json!({"op":"poll"}),&[]).await?;
+                        let failed:Vec<Binding>=serde_json::from_value(updates["native_failed"].clone())?;
+                        for binding in failed {
+                            if viewer.open.get(&binding.window_id).is_some_and(|w| w.binding == binding) {
+                                viewer.remove(&binding.window_id).await;
+                                viewer.status["reason"] = json!("本机应用窗口组件已退出，可重新打开该窗口");
+                                viewer.dirty = true;
+                                viewer.request(&mut out,Command::Detach(binding),None).await?;
+                            }
+                        }
                         let intents:Vec<Command>=serde_json::from_value(updates["intents"].clone())?;
-                        for point in updates["content_presses"].as_array().into_iter().flatten(){
-                            let Some(id)=point["frame"]["window_id"].as_str() else{continue};
-                            let Some(lease)=point["frame"]["lease"].as_u64() else{continue};
-                            if viewer.calls.len()<24 && allowed(&ctx.grants,view_scope) {
-                                let op=if point.get("scroll").is_some() {"scroll"} else {"press"};
-                                match viewer.background(id,lease,op,Some(point.clone()),&Value::Null) {
-                                    Ok(c)=>viewer.request(&mut out,c,None).await?,
-                                    Err(e)=>{
-                                        let reason=json!(e.to_string());
-                                        if viewer.status["reason"]!=reason {
-                                            viewer.status["reason"]=reason;
+                        // Clicks and keystrokes share one arrival-ordered stream.
+                        // A keystroke is only replayed for the selection generation
+                        // confirmed by its own click; a failed click invalidates
+                        // that generation instead of falling back to an older field.
+                        for item in updates["content_events"].as_array().into_iter().flatten(){
+                            if item["kind"]=="overflow" {
+                                let reason=json!("输入队列已满，部分输入未发送");
+                                if viewer.status["reason"]!=reason {
+                                    viewer.status["reason"]=reason; notify(&ctx);
+                                }
+                                continue;
+                            }
+                            if !allowed(&ctx.grants,view_scope) {continue;}
+                            if item["kind"] == "input" {
+                                let Some(id) = item["window_id"].as_str() else { continue };
+                                let Some(lease) = item["lease"].as_u64() else { continue };
+                                if !peer_direct_input(&viewer.status) || !allowed(&ctx.grants, "input") {
+                                    let kind = item["event"]["kind"].as_str().unwrap_or("");
+                                    if matches!(kind, "mouse_down" | "scroll" | "key" | "text") {
+                                        let reason = json!(if viewer.status["input_permission"] == false {
+                                            "当前无法直接操作，请在被控端检查辅助功能及输入权限"
+                                        } else {
+                                            "当前为仅观看模式，被控端未开启窗口控制"
+                                        });
+                                        if viewer.status["reason"] != reason {
+                                            viewer.status["reason"] = reason;
                                             notify(&ctx);
                                         }
                                     }
+                                    continue;
                                 }
+                                let Ok(event) = serde_json::from_value::<rd_seamless::WindowInput>(item["event"].clone()) else { continue };
+                                let cmd = Command::Input {
+                                    window_id: id.to_owned(),
+                                    lease,
+                                    event,
+                                };
+                                let coalesced = if let Some(back) = viewer.waiting.back_mut() {
+                                    let same_motion = match (&cmd, &*back) {
+                                        (
+                                            Command::Input {
+                                                window_id: w1,
+                                                lease: l1,
+                                                event: rd_seamless::WindowInput::MouseMove { .. },
+                                            },
+                                            Command::Input {
+                                                window_id: w2,
+                                                lease: l2,
+                                                event: rd_seamless::WindowInput::MouseMove { .. },
+                                            },
+                                        ) => w1 == w2 && l1 == l2,
+                                        (
+                                            Command::Input {
+                                                window_id: w1,
+                                                lease: l1,
+                                                event: rd_seamless::WindowInput::MouseDrag { button: b1, .. },
+                                            },
+                                            Command::Input {
+                                                window_id: w2,
+                                                lease: l2,
+                                                event: rd_seamless::WindowInput::MouseDrag { button: b2, .. },
+                                            },
+                                        ) => w1 == w2 && l1 == l2 && b1 == b2,
+                                        _ => false,
+                                    };
+                                    if same_motion {
+                                        *back = cmd.clone();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if !coalesced {
+                                    if viewer.waiting.len() < 256 {
+                                        viewer.waiting.push_back(cmd);
+                                    } else {
+                                        viewer.queue_overflow(&ctx);
+                                    }
+                                }
+                                continue;
                             }
+                            if item.get("frame").is_some() {
+                                let Some(id)=item["frame"]["window_id"].as_str() else{continue};
+                                let Some(lease)=item["frame"]["lease"].as_u64() else{continue};
+                                let seq=item["seq"].as_u64().unwrap_or(0);
+                                let op=if item.get("scroll").is_some() {"scroll"} else {"press"};
+                                match viewer.background(id,lease,op,Some(item.clone()),&Value::Null,seq) {
+                                    Ok(c)=>{
+                                        if op=="press" { viewer.arm_selection(id,lease,seq); }
+                                        if viewer.waiting.len()<256 { viewer.waiting.push_back(c); }
+                                        else { viewer.queue_overflow(&ctx); }
+                                    }
+                                    Err(e)=>{
+                                        viewer.reject_selection(id,lease,seq);
+                                        let reason=json!(e.to_string());
+                                        if viewer.status["reason"]!=reason {
+                                            viewer.status["reason"]=reason; notify(&ctx);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            let Some(id)=item["window_id"].as_str() else{continue};
+                            let Some(lease)=item["lease"].as_u64() else{continue};
+                            let seq=item["seq"].as_u64().unwrap_or(0);
+                            if viewer.rejected.contains(&(id.to_owned(),lease,seq)) {continue;}
+                            let op=item["action"]["kind"].as_str().unwrap_or("type");
+                            if !viewer.can_act(id,op) {continue;}
+                            let Ok(action)=serde_json::from_value::<rd_seamless::KeyAction>(item["action"].clone()) else{continue};
+                            let Ok(cmd)=parse_command("seamless.window.key",
+                                &json!({"window_id":id,"lease":lease,"seq":seq,"action":action})) else{continue};
+                            // Enqueue in user order: click A, key, click B, key.
+                            // The host revalidates the generation on every key, so a
+                            // late reply never reorders or drops an earlier keystroke.
+                            if viewer.waiting.len()<256 { viewer.waiting.push_back(cmd); }
+                            else { viewer.queue_overflow(&ctx); }
                         }
+                        // Close/detach wins over queued input: replay only after
+                        // lifecycle commands are submitted.
                         for intent in intents{
                             let command=match intent{
-                                Command::Close(b)=>Command::Detach(b),
+                                Command::Close(b)=>{
+                                    viewer.resizes.remove(&b.window_id);
+                                    Command::Detach(b)
+                                },
+                                // Let users place local seamless windows freely on their
+                                // own desktop without fighting remote display coordinates.
+                                Command::Move { .. } => continue,
                                 c if viewer.status["control"]==true && allowed(&ctx.grants,"input")=>c,
                                 _=>continue
                             };
-                            if matches!(command, Command::Detach(_)) || viewer.calls.len()<24 {
-                                viewer.request(&mut out, command, None).await?;
+                            match command {
+                                Command::Resize { window_id, lease, w, h } => {
+                                    viewer.queue_resize(window_id, lease, w, h);
+                                }
+                                c if matches!(c, Command::Detach(_)) || viewer.calls.len()<24 => {
+                                    viewer.request(&mut out, c, None).await?;
+                                }
+                                _ => {}
                             }
                         }
+                        if viewer.status["control"] == true && allowed(&ctx.grants, "input") {
+                            viewer.flush_resizes(&mut out).await?;
+                        } else {
+                            viewer.resizes.clear();
+                        }
+                        viewer.flush_waiting(&mut out).await?;
                     }
                 }
             }
@@ -695,6 +935,264 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        cell::RefCell,
+        io::Cursor,
+        pin::Pin,
+        rc::Rc,
+        task::{Context, Poll},
+    };
+
+    #[test]
+    fn fusion_backend_feedback_is_specific_without_exporting_raw_errors() {
+        let report = |message: &str| reason(&ControlError::Backend { message: message.into() });
+        assert_eq!(
+            report("Selected window did not receive focus"),
+            "CAPABILITY_UNAVAILABLE: 目标窗口未获得焦点，请在被控端激活后重试",
+        );
+        assert_eq!(
+            report("Selected window is not at the click point"),
+            "CONFLICT: 点击位置不属于目标窗口，请确认窗口未被遮挡",
+        );
+        assert_eq!(
+            report("private window title or path"),
+            "CAPABILITY_UNAVAILABLE: 系统未能访问选中的窗口",
+        );
+    }
+
+    #[test]
+    fn post_event_denial_wins_over_legacy_control_for_direct_input() {
+        assert!(!peer_direct_input(
+            &json!({"control": true, "direct_input": false})
+        ));
+        assert!(peer_direct_input(&json!({"control": true})));
+        assert!(peer_direct_input(
+            &json!({"control": true, "direct_input": true})
+        ));
+        assert!(!peer_direct_input(&json!({"control": false})));
+    }
+
+    #[test]
+    fn pointer_motion_cannot_clear_a_failed_click_or_key() {
+        use rd_seamless::WindowInput;
+        let command = |event| Command::Input {
+            window_id: "w".into(),
+            lease: 1,
+            event,
+        };
+        assert!(!is_explicit_input(&command(WindowInput::MouseMove {
+            nx: 0.5,
+            ny: 0.5
+        })));
+        assert!(!is_explicit_input(&command(WindowInput::Key {
+            hid: 4,
+            down: false,
+            modifiers: 0
+        })));
+        assert!(is_explicit_input(&command(WindowInput::Key {
+            hid: 4,
+            down: true,
+            modifiers: 0
+        })));
+        assert!(is_explicit_input(&command(WindowInput::Text {
+            text: "测试".into()
+        })));
+    }
+
+    // Records are actually framed and decoded, not written to a sink, so the
+    // test observes the exact command order a peer would receive.
+    #[derive(Clone, Default)]
+    struct RecordingSink(Rc<RefCell<Vec<u8>>>);
+    impl tokio::io::AsyncWrite for RecordingSink {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+    fn decoded_methods(sink: &RecordingSink) -> Vec<String> {
+        use rd_seamless::surface_io::read_record;
+        let bytes = sink.0.borrow();
+        let mut cursor = Cursor::new(&*bytes);
+        let mut out = Vec::new();
+        while let Ok((meta, _)) = read_record(&mut cursor) {
+            if let Some(m) = meta["command"]["method"].as_str() {
+                out.push(m.to_owned());
+            }
+        }
+        out
+    }
+    fn key_cmd(window: &str, seq: u64) -> Command {
+        Command::Key {
+            window_id: window.into(),
+            lease: 1,
+            seq,
+            action: rd_seamless::KeyAction::Type {
+                text: format!("{window}{seq}"),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_input_never_drops_and_replays_in_order() {
+        let mut viewer = Viewer::new();
+        let out = RecordingSink::default();
+        for i in 0..30 {
+            viewer.waiting.push_back(key_cmd(&i.to_string(), i));
+        }
+        viewer.flush_waiting(&mut out.clone()).await.unwrap();
+        assert_eq!(viewer.calls.len(), 24);
+        assert_eq!(viewer.waiting.len(), 6, "a busy link must queue, not drop");
+        let serials: Vec<u64> = viewer.calls.keys().copied().collect();
+        for serial in serials.into_iter().take(6) {
+            viewer.calls.remove(&serial);
+        }
+        viewer.flush_waiting(&mut out.clone()).await.unwrap();
+        assert!(viewer.waiting.is_empty(), "all 30 events were replayed");
+        assert_eq!(viewer.calls.len(), 24, "queue refilled as slots freed");
+        let methods = decoded_methods(&out);
+        assert_eq!(methods.len(), 30);
+        assert!(methods.iter().all(|m| m == "seamless.window.key"));
+
+        // Overload spans two windows and several rounds without reordering.
+        let mut viewer = Viewer::new();
+        let out = RecordingSink::default();
+        for seq in 0..20 {
+            viewer.waiting.push_back(key_cmd("A", seq));
+            viewer.waiting.push_back(key_cmd("B", seq));
+        }
+        for _ in 0..3 {
+            viewer.flush_waiting(&mut out.clone()).await.unwrap();
+            let serials: Vec<u64> = viewer.calls.keys().copied().collect();
+            for serial in serials.into_iter().take(8) {
+                viewer.calls.remove(&serial);
+            }
+        }
+        viewer.flush_waiting(&mut out.clone()).await.unwrap();
+        let bytes = out.0.borrow();
+        let mut cursor = Cursor::new(&*bytes);
+        let mut texts = Vec::new();
+        while let Ok((meta, _)) = rd_seamless::surface_io::read_record(&mut cursor) {
+            if let Some(t) = meta["command"]["params"]["action"]["text"].as_str() {
+                texts.push(t.to_owned());
+            }
+        }
+        drop(bytes);
+        assert_eq!(texts.len(), 40);
+        let expected: Vec<String> = (0..20)
+            .flat_map(|i| vec![format!("A{i}"), format!("B{i}")])
+            .collect();
+        assert_eq!(
+            texts, expected,
+            "cross-window order preserved across rounds"
+        );
+    }
+
+    #[tokio::test]
+    async fn click_a_type_click_b_type_preserves_both_fields() {
+        let mut viewer = Viewer::new();
+        let out = RecordingSink::default();
+        // Commands built with the same parser the runtime uses, enqueued in the
+        // user's event order: click A, type 甲, click B, type 乙. A delayed host
+        // reply must not reorder or drop either keystroke.
+        let frame = |window: &str| FrameHeader {
+            window_id: window.into(),
+            lease: 1,
+            geometry: 1,
+            width: 100,
+            height: 100,
+        };
+        let click = |window: &str, seq: u64| {
+            parse_command(
+                "seamless.window.background",
+                &json!({
+                    "frame": frame(window),
+                    "viewport": {"x":0,"y":0,"w":100,"h":100},
+                    "x":10,"y":10,"seq":seq,"action":{"kind":"press"}
+                }),
+            )
+            .unwrap()
+        };
+        let key = |window: &str, seq: u64, text: &str| {
+            parse_command(
+                "seamless.window.key",
+                &json!({
+                    "window_id":window,"lease":1,"seq":seq,
+                    "action":{"kind":"type","text":text}
+                }),
+            )
+            .unwrap()
+        };
+        viewer.waiting.push_back(click("A", 1));
+        viewer.waiting.push_back(key("A", 1, "甲"));
+        viewer.waiting.push_back(click("B", 2));
+        viewer.waiting.push_back(key("B", 2, "乙"));
+        viewer.flush_waiting(&mut out.clone()).await.unwrap();
+
+        let bytes = out.0.borrow();
+        let mut cursor = Cursor::new(&*bytes);
+        let mut rows = Vec::new();
+        while let Ok((meta, _)) = rd_seamless::surface_io::read_record(&mut cursor) {
+            rows.push((
+                meta["command"]["method"].as_str().unwrap_or("").to_owned(),
+                meta["command"]["params"]["seq"].as_u64().unwrap_or(0),
+                meta["command"]["params"]["action"]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+            ));
+        }
+        drop(bytes);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].0, "seamless.window.background");
+        assert_eq!(rows[1].0, "seamless.window.key");
+        assert_eq!(rows[2].0, "seamless.window.background");
+        assert_eq!(rows[3].0, "seamless.window.key");
+        assert_eq!((rows[1].1, rows[1].2.as_str()), (1, "甲"));
+        assert_eq!((rows[3].1, rows[3].2.as_str()), (2, "乙"));
+    }
+
+    #[tokio::test]
+    async fn close_discards_pending_input_for_that_binding() {
+        let mut viewer = Viewer::new();
+        let out = RecordingSink::default();
+        viewer.waiting.push_back(key_cmd("A", 1));
+        viewer.waiting.push_back(key_cmd("B", 1));
+        viewer.armed.insert(("A".into(), 1), 7);
+        viewer.armed.insert(("B".into(), 1), 9);
+        viewer.remove("A").await;
+        assert_eq!(
+            viewer.waiting.len(),
+            1,
+            "closed window's queued keys are dropped"
+        );
+        assert!(!viewer.armed.contains_key(&("A".into(), 1)));
+        assert!(viewer.armed.contains_key(&("B".into(), 1)));
+        viewer.flush_waiting(&mut out.clone()).await.unwrap();
+        let bytes = out.0.borrow();
+        let mut cursor = Cursor::new(&*bytes);
+        let mut texts = Vec::new();
+        while let Ok((meta, _)) = rd_seamless::surface_io::read_record(&mut cursor) {
+            if let Some(t) = meta["command"]["params"]["action"]["text"].as_str() {
+                texts.push(t.to_owned());
+            }
+        }
+        drop(bytes);
+        assert_eq!(
+            texts,
+            vec!["B1"],
+            "only the surviving window receives input"
+        );
+    }
 
     #[tokio::test]
     async fn detach_can_follow_a_full_input_queue() {
@@ -722,6 +1220,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn final_edge_resize_waits_for_capacity_and_stale_lease_cannot_replace_it() {
+        let mut viewer = Viewer::new();
+        let out = RecordingSink::default();
+        let id = "A";
+        viewer.open.insert(
+            id.into(),
+            OpenWindow {
+                binding: Binding { window_id: id.into(), lease: 2 },
+                selected: None, frames: 1, local: Value::Null, initial_origin: None,
+            },
+        );
+        for i in 0..24 {
+            viewer.request(&mut out.clone(), key_cmd("B", i), None).await.unwrap();
+        }
+        viewer.queue_resize(id.into(), 2, 450, 300);
+        viewer.queue_resize(id.into(), 2, 490, 340);
+        viewer.queue_resize(id.into(), 1, 999, 999);
+        viewer.flush_resizes(&mut out.clone()).await.unwrap();
+        assert_eq!(viewer.resizes.get(id), Some(&(2, 490, 340)));
+        assert_eq!(decoded_methods(&out).len(), 24);
+
+        viewer.calls.remove(&1);
+        viewer.flush_resizes(&mut out.clone()).await.unwrap();
+        assert!(viewer.resizes.is_empty());
+        let bytes = out.0.borrow();
+        let mut cursor = Cursor::new(&*bytes);
+        for _ in 0..24 {
+            rd_seamless::surface_io::read_record(&mut cursor).unwrap();
+        }
+        let (meta, _) = rd_seamless::surface_io::read_record(&mut cursor).unwrap();
+        assert_eq!(meta["command"], json!({"method":"seamless.window.resize",
+            "params":{"window_id":"A","lease":2,"w":490,"h":340}}));
+        drop(bytes);
+        viewer.queue_resize(id.into(), 2, 510, 350);
+        viewer.remove(id).await;
+        assert!(viewer.resizes.is_empty());
+    }
+
     #[test]
     fn native_scroll_uses_current_frame_and_advertised_action() {
         let mut viewer = Viewer::new();
@@ -737,23 +1274,24 @@ mod tests {
                 selected: None,
                 frames: 1,
                 local: json!({"header":frame,"viewport":viewport}),
+                initial_origin: None,
             },
         );
         let point = json!({"frame":frame,"viewport":viewport,"x":30,"y":40,"scroll":[0.5,-3]});
         assert!(viewer
-            .background("sample", 2, "scroll", Some(point.clone()), &Value::Null)
+            .background("sample", 2, "scroll", Some(point.clone()), &Value::Null, 0)
             .is_err());
         viewer.status = json!({"background_actions":{"supported":true,"accessibility":true},
             "windows":[{"window_id":"sample","background_actions":["scroll"]}]});
         let command = viewer
-            .background("sample", 2, "scroll", Some(point.clone()), &Value::Null)
+            .background("sample", 2, "scroll", Some(point.clone()), &Value::Null, 0)
             .unwrap();
         let action = &serde_json::to_value(command).unwrap()["params"]["action"];
         assert_eq!(action, &json!({"kind":"scroll","dx":0.5,"dy":-3.0}));
         let mut stale = point;
         stale["frame"]["geometry"] = json!(2);
         assert!(viewer
-            .background("sample", 2, "scroll", Some(stale), &Value::Null)
+            .background("sample", 2, "scroll", Some(stale), &Value::Null, 0)
             .is_err());
     }
 }

@@ -108,7 +108,6 @@ impl IncomingPolicy {
         (self.enabled
             && same_account
             && !has_grant
-            && self.same_account_approval == Approval::Auto
             && requested.iter().any(|s| s == "view")
             && !requested
                 .iter()
@@ -117,6 +116,26 @@ impl IncomingPolicy {
             requested
                 .iter()
                 .filter(|s| self.auto_scopes.contains(*s))
+                .cloned()
+                .collect()
+        })
+    }
+    /// The saved device policy decides whether same-account window operations
+    /// may use background (accessibility) control. This is separate from the
+    /// session's generic input scope.
+    pub fn tool_background(&self) -> bool {
+        self.enabled && self.auto_scopes.iter().any(|s| s == "input")
+    }
+    /// Dedicated tools are same-account only and follow the zero-prompt rule.
+    /// Only the optional input scope follows the device's auto-scope policy;
+    /// read-only and disabled settings stay authoritative.
+    pub fn automatic_tool(&self, requested: &[String]) -> Option<Vec<String>> {
+        self.enabled.then(|| {
+            requested
+                .iter()
+                .filter(|s| {
+                    s.as_str() != "input" || self.auto_scopes.iter().any(|a| a == "input")
+                })
                 .cloned()
                 .collect()
         })
@@ -240,6 +259,41 @@ mod tests {
         (id, key.public_key_b64())
     }
     #[test]
+    fn tool_input_follows_auto_scopes() {
+        let mut policy = IncomingPolicy::default();
+        let requested = vec!["seamless".to_string(), "input".to_string()];
+        assert_eq!(policy.automatic_tool(&requested).unwrap(), requested);
+        policy.same_account_approval = Approval::Ask;
+        assert_eq!(policy.automatic_tool(&requested).unwrap(), requested);
+        policy.same_account_approval = Approval::Auto;
+        policy.auto_scopes.retain(|s| s != "input");
+        assert_eq!(
+            policy.automatic_tool(&requested).unwrap(),
+            vec!["seamless".to_string()]
+        );
+        assert_eq!(
+            policy
+                .automatic_tool(&["file.read".into(), "file.write".into()])
+                .unwrap(),
+            vec!["file.read".to_string(), "file.write".to_string()]
+        );
+    }
+    #[test]
+    fn same_account_auto_ignores_saved_ask_and_tool_background_follows_auto_scopes() {
+        let mut policy = IncomingPolicy::default();
+        policy.same_account_approval = Approval::Ask;
+        let requested = vec!["view".to_string(), "input".to_string()];
+        assert_eq!(policy.automatic(true, false, &requested).unwrap(), requested);
+        assert!(policy.tool_background());
+        policy.auto_scopes.retain(|s| s != "input");
+        assert_eq!(
+            policy.automatic(true, false, &requested).unwrap(),
+            vec!["view".to_string()]
+        );
+        assert!(policy.automatic(false, false, &requested).is_none());
+        assert!(!policy.tool_background());
+    }
+    #[test]
     fn incoming_default_saved_choice_and_scope() {
         let dir = tempfile::tempdir().unwrap();
         let account = Uuid::new_v4();
@@ -299,7 +353,11 @@ mod tests {
             &json!({"same_account_approval":"ask","auto_scopes":["view","file.read"]}),
         )
         .unwrap();
-        assert!(manual.automatic(true, false, &requested).is_none());
+        // Saved Ask is legacy; same-account allowed scopes now auto-approve.
+        assert_eq!(
+            manual.automatic(true, false, &requested).unwrap(),
+            ["view", "file.read"]
+        );
         assert!(update_incoming(&path, &json!({"auto_scopes":["file.read"]})).is_err());
         assert!(update_incoming(&path, &json!({"auto_scopes":["view","invented"]})).is_err());
         assert!(update_incoming(&path, &json!({"same_account":true})).is_err());

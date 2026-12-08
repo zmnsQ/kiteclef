@@ -29,6 +29,10 @@ Future<void> showDeviceAccess(
       .whereType<String>()
       .toSet();
   final background = {...oldBackground};
+  final oldBadges = (saved['badge_apps'] as List? ?? const [])
+      .whereType<String>()
+      .toSet();
+  final badges = {...oldBadges};
   Obj? catalog;
   if (hasBackground) {
     try {
@@ -43,6 +47,11 @@ Future<void> showDeviceAccess(
       support is Map &&
       support['supported'] == true &&
       support['accessibility'] == true;
+  final badgeSupport = catalog?['dock_badges'];
+  final badgesAvailable =
+      badgeSupport is Map &&
+      badgeSupport['supported'] == true &&
+      badgeSupport['accessibility'] == true;
   final appNames = {
     for (final item in (catalog?['apps'] as List? ?? const []).whereType<Obj>())
       if (item['identifier'] is String && item['name'] is String)
@@ -51,6 +60,9 @@ Future<void> showDeviceAccess(
   bool backgroundChanged() =>
       background.length != oldBackground.length ||
       !background.containsAll(oldBackground);
+
+  bool badgesChanged() =>
+      badges.length != oldBadges.length || !badges.containsAll(oldBadges);
 
   await showDialog<void>(
     context: context,
@@ -162,6 +174,39 @@ Future<void> showDeviceAccess(
                               }),
                       ),
                   ],
+                  if (badgeSupport is Map &&
+                          badgeSupport['supported'] == true ||
+                      oldBadges.isNotEmpty) ...[
+                    const Divider(),
+                    const ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text('共享应用 Dock 角标'),
+                      subtitle: Text('仅显示选中应用的数字，不共享通知内容，也不会开启应用共享。'),
+                    ),
+                    if (mode != 'selected') const Text('仅“仅已授权应用的窗口”模式下共享角标。'),
+                    if (!badgesAvailable) const Text('当前系统不提供角标读取；已保存的设置仍可取消。'),
+                    for (final id in {...apps, ...oldBadges})
+                      CheckboxListTile(
+                        key: ValueKey('dock-badge:$id'),
+                        title: Text(appNames[id] ?? id),
+                        value: badges.contains(id),
+                        onChanged:
+                            saving ||
+                                (!badges.contains(id) &&
+                                    (!badgesAvailable ||
+                                        mode != 'selected' ||
+                                        !apps.contains(id) ||
+                                        removeApps.contains(id)))
+                            ? null
+                            : (checked) => set(() {
+                                if (checked == true) {
+                                  badges.add(id);
+                                } else {
+                                  badges.remove(id);
+                                }
+                              }),
+                      ),
+                  ],
                   if (error != null)
                     Text(error!, style: const TextStyle(color: danger)),
                 ],
@@ -176,7 +221,8 @@ Future<void> showDeviceAccess(
             if (removePorts.isNotEmpty ||
                 removeApps.isNotEmpty ||
                 mode != savedMode ||
-                backgroundChanged())
+                backgroundChanged() ||
+                badgesChanged())
               FilledButton(
                 onPressed: saving
                     ? null
@@ -204,6 +250,17 @@ Future<void> showDeviceAccess(
                           );
                           await d.call('account.tools.set', {
                             'peer_id': peer,
+                            if (badgesChanged())
+                              'badge_apps': {
+                                ...(latest['badge_apps'] as List? ?? const [])
+                                    .whereType<String>()
+                                    .where(
+                                      (id) =>
+                                          !oldBadges.contains(id) ||
+                                          badges.contains(id),
+                                    ),
+                                ...badges.difference(oldBadges),
+                              }.toList(),
                             if (backgroundChanged())
                               'background_apps': {
                                 ...(latest['background_apps'] as List? ??
@@ -248,7 +305,7 @@ Future<void> showDeviceAccess(
                         }
                       },
                 child: Text(
-                  mode == savedMode && !backgroundChanged()
+                  mode == savedMode && !backgroundChanged() && !badgesChanged()
                       ? '撤销所选授权'
                       : '保存共享设置',
                 ),

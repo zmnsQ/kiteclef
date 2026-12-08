@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
+import 'android_glass.dart';
 import 'flat_art.dart' show FlatCover, FlatIllustration, KiteMark;
 
 /// Kiteclef "Modern Airy Flat" tokens, shared with the desktop client.
@@ -93,11 +94,13 @@ class Panel extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     padding: padding,
-    decoration: BoxDecoration(
-      color: Colors.white,
-      borderRadius: BorderRadius.circular(22),
-      border: Border.all(color: hairline),
-    ),
+    decoration: androidGlassEnabled
+        ? null
+        : BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: hairline),
+          ),
     child: Material(type: MaterialType.transparency, child: child),
   );
 }
@@ -108,15 +111,20 @@ class Glyph extends StatelessWidget {
   final Color color;
   final double size;
   @override
-  Widget build(BuildContext context) => Container(
-    width: size,
-    height: size,
-    decoration: BoxDecoration(
-      color: color.withValues(alpha: .1),
-      borderRadius: BorderRadius.circular(size * .32),
-    ),
-    child: Icon(icon, color: color, size: size * .50),
-  );
+  Widget build(BuildContext context) => androidGlassEnabled
+      ? SizedBox.square(
+          dimension: size,
+          child: Icon(icon, color: glassMuted, size: size * .52),
+        )
+      : Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: .1),
+            borderRadius: BorderRadius.circular(size * .32),
+          ),
+          child: Icon(icon, color: color, size: size * .50),
+        );
 }
 
 class StatusPill extends StatelessWidget {
@@ -124,60 +132,75 @@ class StatusPill extends StatelessWidget {
   final String text;
   final bool online;
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-    decoration: BoxDecoration(
-      color: online ? const Color(0xffecfdf3) : Colors.white,
-      borderRadius: BorderRadius.circular(20),
-      border: Border.all(
-        color: online ? const Color(0xffabefc6) : hairline,
-      ),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        TweenAnimationBuilder<double>(
-          key: ValueKey(online),
-          tween: Tween(begin: 0, end: 1),
-          duration: online && !MediaQuery.disableAnimationsOf(context)
-              ? const Duration(milliseconds: 2600)
-              : Duration.zero,
-          builder: (_, progress, _) {
-            final glow = math
-                .pow(math.sin(2 * math.pi * progress), 2)
-                .toDouble();
-            return Container(
-              width: 6,
-              height: 6,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: online ? const Color(0xff12a150) : const Color(0xff98a2b3),
-                boxShadow: [
-                  if (online)
-                    BoxShadow(
-                      color: const Color(
-                        0xff12a150,
-                      ).withValues(alpha: .40 - .22 * glow),
-                      blurRadius: 3 + 3 * glow,
-                      spreadRadius: 2 * glow,
-                    ),
-                ],
-              ),
-            );
-          },
-        ),
-        const SizedBox(width: 6),
-        Text(
-          text,
-          style: TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w700,
-            color: online ? success : muted,
+  Widget build(BuildContext context) => androidGlassEnabled
+      ? Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              online ? Icons.check_circle_outline : Icons.remove_circle_outline,
+              size: 15,
+              color: glassMuted,
+            ),
+            const SizedBox(width: 5),
+            Text(text, style: const TextStyle(color: glassMuted, fontSize: 12)),
+          ],
+        )
+      : Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: online ? const Color(0xffecfdf3) : Colors.white,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(
+              color: online ? const Color(0xffabefc6) : hairline,
+            ),
           ),
-        ),
-      ],
-    ),
-  );
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TweenAnimationBuilder<double>(
+                key: ValueKey(online),
+                tween: Tween(begin: 0, end: 1),
+                duration: online && !MediaQuery.disableAnimationsOf(context)
+                    ? const Duration(milliseconds: 2600)
+                    : Duration.zero,
+                builder: (_, progress, _) {
+                  final glow = math
+                      .pow(math.sin(2 * math.pi * progress), 2)
+                      .toDouble();
+                  return Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: online
+                          ? const Color(0xff12a150)
+                          : const Color(0xff98a2b3),
+                      boxShadow: [
+                        if (online)
+                          BoxShadow(
+                            color: const Color(
+                              0xff12a150,
+                            ).withValues(alpha: .40 - .22 * glow),
+                            blurRadius: 3 + 3 * glow,
+                            spreadRadius: 2 * glow,
+                          ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(width: 6),
+              Text(
+                text,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: online ? success : muted,
+                ),
+              ),
+            ],
+          ),
+        );
 }
 
 /// Flat brand art. Historical asset names map onto vector glyphs so callers
@@ -203,6 +226,14 @@ class BrandArtwork extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (name == 'kiteclef_logo_mark_alpha') return KiteMark(size: size);
+    if (androidGlassEnabled) {
+      return ExcludeSemantics(
+        child: SizedBox.square(
+          dimension: size,
+          child: Icon(brandGlyph(name), color: glassMuted, size: size * .58),
+        ),
+      );
+    }
     if (size >= 72) return FlatIllustration(icon: brandGlyph(name), size: size);
     return ExcludeSemantics(
       child: Container(
@@ -234,6 +265,17 @@ class DeviceCover extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (androidGlassEnabled) {
+      return SizedBox(
+        width: double.infinity,
+        height: art == 'assist'
+            ? 136
+            : art == null
+            ? 85
+            : 118,
+        child: child,
+      );
+    }
     final desktop =
         art == null && const {'macos', 'windows', 'linux'}.contains(platform);
     final illustration = switch (art) {
@@ -282,14 +324,16 @@ class DeviceCover extends StatelessWidget {
 }
 
 Widget section(String title, {String? detail}) => Padding(
-  padding: const EdgeInsets.fromLTRB(2, 20, 2, 12),
+  padding: androidGlassEnabled
+      ? const EdgeInsets.fromLTRB(2, 13, 2, 5)
+      : const EdgeInsets.fromLTRB(2, 20, 2, 12),
   child: Row(
     children: [
       Expanded(
         child: Text(
           title,
-          style: const TextStyle(
-            fontSize: 19,
+          style: TextStyle(
+            fontSize: androidGlassEnabled ? 16 : 19,
             fontWeight: FontWeight.w700,
             color: ink,
           ),

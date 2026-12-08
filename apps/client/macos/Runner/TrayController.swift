@@ -92,7 +92,10 @@ final class TrayController: NSObject {
   }
   @objc private func toggleIncoming() { show(); channel.invokeMethod("toggleIncoming", arguments: nil) }
   @objc private func checkUpdates() { show(); channel.invokeMethod("checkUpdates", arguments: nil) }
-  @objc private func quit() { NSApp.terminate(nil) }
+  @objc private func quit() {
+    AppDelegate.isTerminating = true
+    NSApp.terminate(nil)
+  }
 
   deinit {
     channel.setMethodCallHandler(nil)

@@ -95,10 +95,21 @@ fn mpegts_output(cmd: &mut Command) {
         "pipe:1",
     ]);
 }
+const SOFTWARE_H264: &str = "h264_mf_software";
+
+fn software_profile(codec: Codec, width: u32, height: u32, fps: u32) -> bool {
+    codec == Codec::H264 && fps == 30 && matches!((width, height), (320, 180) | (1920, 1080))
+}
+
 fn options(cmd: &mut Command, encoder: &str, fps: u32, bitrate: u32) {
+    let ffmpeg_encoder = if encoder == SOFTWARE_H264 {
+        "h264_mf"
+    } else {
+        encoder
+    };
     cmd.args([
         "-c:v",
-        encoder,
+        ffmpeg_encoder,
         "-b:v",
         &bitrate.to_string(),
         "-bf",
@@ -106,20 +117,60 @@ fn options(cmd: &mut Command, encoder: &str, fps: u32, bitrate: u32) {
         "-g",
         &fps.div_ceil(4).max(15).to_string(),
     ]);
-    if encoder.ends_with("_mf") {
+    if encoder == SOFTWARE_H264 {
+        cmd.args(["-hw_encoding", "0"]);
+    } else if encoder.ends_with("_mf") {
         cmd.args(["-hw_encoding", "1"]);
     }
     if encoder.ends_with("_nvenc") {
         cmd.args(["-tune", "ull"]);
     }
-    if encoder.starts_with("h264") {
-        cmd.args(["-profile:v", "baseline"]);
+    if ffmpeg_encoder.starts_with("h264") {
+        // FFmpeg's Media Foundation wrapper expects the numeric profile ID
+        // (eAVEncH264VProfile_Base), not the vendor encoders' named option.
+        let profile = if ffmpeg_encoder == "h264_mf" {
+            "66"
+        } else {
+            "baseline"
+        };
+        cmd.args(["-profile:v", profile]);
     }
 }
-fn trial(enc: &str, w: u32, h: u32, fps: u32, bitrate: u32, deadline: Instant) -> Option<bool> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Trial {
+    Ready,
+    BudgetExhausted,
+    ToolUnavailable,
+    LaunchFailed,
+    EncoderFailed,
+    TimedOut,
+}
+
+impl Trial {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::BudgetExhausted => "probe_budget_exhausted",
+            Self::ToolUnavailable => "ffmpeg_unavailable",
+            Self::LaunchFailed => "ffmpeg_launch_failed",
+            Self::EncoderFailed => "encoder_process_failed",
+            Self::TimedOut => "encoder_process_timed_out",
+        }
+    }
+
+    fn inventory(self) -> Option<bool> {
+        match self {
+            Self::Ready => Some(true),
+            Self::BudgetExhausted | Self::TimedOut => None,
+            _ => Some(false),
+        }
+    }
+}
+
+fn trial(enc: &str, w: u32, h: u32, fps: u32, bitrate: u32, deadline: Instant) -> Trial {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(4));
     if Instant::now() >= deadline {
-        return None;
+        return Trial::BudgetExhausted;
     }
     let mut c = ffmpeg();
     c.args([
@@ -137,25 +188,65 @@ fn trial(enc: &str, w: u32, h: u32, fps: u32, bitrate: u32, deadline: Instant) -
     ]);
     options(&mut c, enc, fps, bitrate);
     mpegts_output(&mut c);
-    let Ok(mut proc) = c
+    let mut proc = match c
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return Some(false);
+    {
+        Ok(proc) => proc,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Trial::ToolUnavailable,
+        Err(_) => return Trial::LaunchFailed,
     };
+    let mut failure = Trial::TimedOut;
     while Instant::now() < deadline {
         match proc.try_wait() {
-            Ok(Some(s)) => return Some(s.success()),
+            Ok(Some(s)) if s.success() => return Trial::Ready,
+            Ok(Some(_)) => return Trial::EncoderFailed,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => break,
+            Err(_) => {
+                failure = Trial::EncoderFailed;
+                break;
+            }
         }
     }
     let _ = proc.kill();
     let _ = proc.wait();
-    None
+    failure
 }
+
+fn select_encoder(
+    vendor: u64,
+    codec: Codec,
+    w: u32,
+    h: u32,
+    fps: u32,
+    bitrate: u32,
+) -> Result<(Option<String>, Trial, Option<Trial>)> {
+    let can_use_software = software_profile(codec, w, h, fps);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    // Reserve time for software when the negotiated H.264 profile allows it.
+    let hardware_deadline = if can_use_software {
+        deadline - Duration::from_secs(4)
+    } else {
+        deadline
+    };
+    let mut hardware = Trial::BudgetExhausted;
+    for encoder in encoders_for_monitor(vendor, codec)? {
+        let attempt = trial(&encoder, w, h, fps, bitrate, hardware_deadline);
+        if attempt == Trial::BudgetExhausted {
+            break;
+        }
+        hardware = attempt;
+        if hardware == Trial::Ready {
+            return Ok((Some(encoder), hardware, None));
+        }
+    }
+    let software = can_use_software.then(|| trial(SOFTWARE_H264, w, h, fps, bitrate, deadline));
+    let encoder = (software == Some(Trial::Ready)).then(|| SOFTWARE_H264.into());
+    Ok((encoder, hardware, software))
+}
+
 fn validate_profile(w: u32, h: u32, fps: u32, bitrate: u32) -> Result<()> {
     ensure!(
         rates_for(w, h).contains(&fps) && (100_000..=MAX_BITRATE).contains(&bitrate),
@@ -183,17 +274,29 @@ pub fn preflight_with_bitrate(
     let screen = Capture::at_rate(id, profile.map_or(60, |(_, _, fps, _)| fps)).is_ok();
     let mut r = json!({"screen":screen,"codec":codec.name()});
     if let Some((w, h, fps, bitrate)) = profile {
-        let deadline = Instant::now() + Duration::from_secs(12);
-        r["supported"] = json!(
-            screen
-                && display::selected(id).is_ok_and(|o| {
-                    encoders_for_monitor(o.info["vendor_id"].as_u64().unwrap_or(0), codec)
-                        .is_ok_and(|list| {
-                            list.iter()
-                                .any(|enc| trial(enc, w, h, fps, bitrate, deadline) == Some(true))
-                        })
-                })
-        );
+        // Same exact profile trial and backend selection as live capture.
+        let (encoder, hardware, software) = if screen {
+            let monitor = display::selected(id)?;
+            select_encoder(
+                monitor.info["vendor_id"].as_u64().unwrap_or(0),
+                codec,
+                w,
+                h,
+                fps,
+                bitrate,
+            )?
+        } else {
+            (None, Trial::BudgetExhausted, None)
+        };
+        r["supported"] = json!(encoder.is_some());
+        r["encoder_probe"] = json!({
+            "hardware": screen.then(|| hardware.code()),
+            "software": software.map(Trial::code),
+        });
+        if let Some(encoder) = encoder {
+            r["software"] = json!(encoder == SOFTWARE_H264);
+            r["encoder"] = json!(encoder);
+        }
     }
     Ok(r)
 }
@@ -207,7 +310,7 @@ fn probe_backend(api: &str, deadline: Instant) -> Vec<Value> {
                 // other row remains unknown until this exact profile is requested.
                 let hardware =
                     if fps == 60 && [(1920, 1080), (2560, 1440), (3840, 2160)].contains(&(w, h)) {
-                        trial(&encoder, w, h, fps, bitrate_for_rate(w, fps), deadline)
+                        trial(&encoder, w, h, fps, bitrate_for_rate(w, fps), deadline).inventory()
                     } else {
                         None
                     };
@@ -252,8 +355,30 @@ pub fn capabilities() -> Result<Value> {
         formats.extend_from_slice(&mf);
         list.push(json!({"adapter":display::wide(&d.Description),"vendor_id":d.VendorId,"encoder_device":"auto","formats":formats}));
     }
+    let screen = Capture::automatic(None).is_ok();
+    let mut software = Vec::new();
+    let hardware_found = list.iter().any(|adapter| {
+        adapter["formats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|row| row["hardware"] == true)
+    });
+    if screen && !hardware_found {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        for (w, h) in [(320, 180), (1920, 1080)] {
+            let fps = 30;
+            if trial(SOFTWARE_H264, w, h, fps, bitrate_for_rate(w, fps), deadline) == Trial::Ready {
+                software.push(json!({
+                    "codec":"h264","width":w,"height":h,"fps":fps,"depth":8,
+                    "chroma":"420","hdr":false,"encoder":"h264_mf","hardware":false,"software":true,
+                    "probe_status":"tested","throughput_measured":false
+                }));
+            }
+        }
+    }
     Ok(
-        json!({"screen":Capture::automatic(None).is_ok(),"backend":"DXGI/WGC","input":super::input::interactive().is_ok(),"adapters":list}),
+        json!({"screen":screen,"backend":"DXGI/WGC","input":super::input::interactive().is_ok(),"adapters":list,"formats":software}),
     )
 }
 fn encoders_for_monitor(vendor: u64, codec: Codec) -> Result<Vec<String>> {
@@ -294,13 +419,11 @@ pub fn stream(
     let id = target.info["display_id"]
         .as_str()
         .context("missing monitor ID")?;
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let encoder = encoders_for_monitor(vendor, codec)?
-        .into_iter()
-        .find(|s| trial(s, width, height, fps, bitrate, deadline) == Some(true))
+    let encoder = select_encoder(vendor, codec, width, height, fps, bitrate)?
+        .0
         .with_context(|| {
             format!(
-                "no usable hardware {} encoder (check RD_FFMPEG)",
+                "no usable {} encoder for the negotiated profile",
                 codec.name()
             )
         })?;
@@ -396,7 +519,7 @@ pub fn stream(
         }
         let proc = &mut enc.proc;
         if proc.try_wait()?.is_some() {
-            bail!("hardware encoder stopped")
+            bail!("screen encoder stopped")
         }
         proc.stdin.as_mut().unwrap().write_all(bytes)?;
     }
@@ -405,6 +528,45 @@ pub fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn software_h264_is_bounded_and_uses_the_mf_software_flag() {
+        assert!(software_profile(Codec::H264, 1920, 1080, 30));
+        assert!(software_profile(Codec::H264, 320, 180, 30));
+        assert!(!software_profile(Codec::H264, 1920, 1080, 60));
+        assert!(!software_profile(Codec::H264, 3840, 2160, 30));
+        assert!(!software_profile(Codec::Hevc, 1920, 1080, 30));
+        let mut command = Command::new("ffmpeg");
+        options(&mut command, SOFTWARE_H264, 30, 800_000);
+        let flags: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(flags.windows(2).any(|a| a == ["-c:v", "h264_mf"]));
+        assert!(flags.windows(2).any(|a| a == ["-hw_encoding", "0"]));
+        assert!(flags.windows(2).any(|a| a == ["-profile:v", "66"]));
+    }
+
+    #[test]
+    fn only_h264_media_foundation_uses_numeric_baseline() {
+        for (encoder, profile) in [
+            ("h264_mf", Some("66")),
+            (SOFTWARE_H264, Some("66")),
+            ("h264_nvenc", Some("baseline")),
+            ("h264_qsv", Some("baseline")),
+            ("h264_amf", Some("baseline")),
+            ("hevc_mf", None),
+        ] {
+            let mut command = Command::new("ffmpeg");
+            options(&mut command, encoder, 30, 800_000);
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            let profile_arg = args
+                .windows(2)
+                .find(|pair| pair[0] == "-profile:v")
+                .map(|pair| pair[1]);
+            assert_eq!(profile_arg, profile, "{encoder}");
+        }
+    }
+
     #[test]
     fn codec_selection_is_exact_for_every_hardware_candidate() {
         let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();

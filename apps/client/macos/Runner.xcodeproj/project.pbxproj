@@ -338,6 +338,8 @@
                 "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/rd-viewer",
                 "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/rd-screen-helper",
                 "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/rd-mirror-helper",
+                "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/usbipd",
+                "$(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Resources/usbipd-mac-LICENSE",
             );
             runOnlyForDeploymentPostprocessing = 0;
             shellPath = /bin/bash;

@@ -8,7 +8,7 @@ use ::windows::{
         Foundation::*,
         Graphics::Dwm::*,
         System::Threading::*,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
 use std::{
@@ -310,6 +310,146 @@ impl WindowBackend for WinBackend {
         }
         Ok(())
     }
+    fn window_input(
+        &mut self,
+        window: &NativeWindow,
+        event: &crate::protocol::WindowInput,
+    ) -> Result<()> {
+        use crate::protocol::{MouseButton, WindowInput};
+        let hwnd = self.resolve(window.id)?;
+        let _dpi = DpiScope::enter()?;
+        let needs_focus = matches!(
+            event,
+            WindowInput::MouseDown { .. }
+                | WindowInput::Text { .. }
+                | WindowInput::Key { down: true, .. }
+        );
+        if needs_focus {
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = restore(hwnd);
+                }
+                if GetForegroundWindow() != hwnd {
+                    let _ = SetForegroundWindow(hwnd);
+                    // Foreground activation can complete asynchronously. Do not
+                    // post committed input to another window while it catches up.
+                    for _ in 0..10 {
+                        if GetForegroundWindow() == hwnd {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+                if GetForegroundWindow() != hwnd || self.resolve(window.id)? != hwnd {
+                    return Err(BackendError::Failed("selected window did not receive focus".into()));
+                }
+            }
+        }
+        let abs_point = |nx: f64, ny: f64| -> Result<(i32, i32)> {
+            let rect = visual_rect(hwnd)?;
+            let w = (rect.right - rect.left).max(1);
+            let h = (rect.bottom - rect.top).max(1);
+            let px = f64::from(rect.left) + nx.clamp(0.0, 1.0) * f64::from((w - 1).max(0));
+            let py = f64::from(rect.top) + ny.clamp(0.0, 1.0) * f64::from((h - 1).max(0));
+            unsafe {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                if vw <= 1 || vh <= 1 {
+                    return Err(BackendError::Failed("virtual desktop bounds unavailable".into()));
+                }
+                let ax = ((px - f64::from(vx)) * 65535.0 / f64::from(vw - 1))
+                    .round()
+                    .clamp(0.0, 65535.0) as i32;
+                let ay = ((py - f64::from(vy)) * 65535.0 / f64::from(vh - 1))
+                    .round()
+                    .clamp(0.0, 65535.0) as i32;
+                Ok((ax, ay))
+            }
+        };
+        match event {
+            WindowInput::MouseMove { nx, ny } | WindowInput::MouseDrag { nx, ny, .. } => {
+                let (ax, ay) = abs_point(*nx, *ny)?;
+                send_mouse(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ax,
+                    ay,
+                    0,
+                )?;
+            }
+            WindowInput::MouseDown {
+                nx, ny, button, ..
+            } => {
+                let (ax, ay) = abs_point(*nx, *ny)?;
+                let flag = match button {
+                    MouseButton::Left => MOUSEEVENTF_LEFTDOWN,
+                    MouseButton::Right => MOUSEEVENTF_RIGHTDOWN,
+                    MouseButton::Middle => MOUSEEVENTF_MIDDLEDOWN,
+                };
+                send_mouse(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flag,
+                    ax,
+                    ay,
+                    0,
+                )?;
+            }
+            WindowInput::MouseUp {
+                nx, ny, button, ..
+            } => {
+                let (ax, ay) = abs_point(*nx, *ny)?;
+                let flag = match button {
+                    MouseButton::Left => MOUSEEVENTF_LEFTUP,
+                    MouseButton::Right => MOUSEEVENTF_RIGHTUP,
+                    MouseButton::Middle => MOUSEEVENTF_MIDDLEUP,
+                };
+                send_mouse(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flag,
+                    ax,
+                    ay,
+                    0,
+                )?;
+            }
+            WindowInput::Scroll {
+                nx,
+                ny,
+                dx,
+                dy,
+                precise,
+            } => {
+                let (ax, ay) = abs_point(*nx, *ny)?;
+                send_mouse(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    ax,
+                    ay,
+                    0,
+                )?;
+                let scale = if *precise { 5.0 } else { 120.0 };
+                let vy = (dy * scale).round().clamp(-32760.0, 32760.0) as i32;
+                let vx = (-dx * scale).round().clamp(-32760.0, 32760.0) as i32;
+                if vy != 0 {
+                    send_mouse(MOUSEEVENTF_WHEEL, 0, 0, vy as u32)?;
+                }
+                if vx != 0 {
+                    send_mouse(MOUSEEVENTF_HWHEEL, 0, 0, vx as u32)?;
+                }
+            }
+            WindowInput::Key {
+                hid,
+                down,
+                modifiers,
+            } => {
+                send_hid_key(*hid as u8, *down, *modifiers)?;
+            }
+            WindowInput::Text { text } => {
+                for unit in text.encode_utf16() {
+                    send_unicode(unit, true)?;
+                    send_unicode(unit, false)?;
+                }
+            }
+        }
+        Ok(())
+    }
     fn capture(&mut self, id: u64) -> Result<Frame> {
         let hwnd = self.resolve(id)?;
         if unsafe { IsIconic(hwnd).as_bool() } {
@@ -421,4 +561,145 @@ fn position(hwnd: HWND, op: &Operation) -> Result<()> {
         )
     }
     .map_err(win_error)
+}
+
+const REMOTE_INPUT_MARKER: usize = 0x5244_494e;
+
+fn send_input_one(input: INPUT) -> Result<()> {
+    unsafe {
+        if SendInput(&[input], size_of::<INPUT>() as i32) != 1 {
+            return Err(BackendError::PermissionDenied);
+        }
+    }
+    Ok(())
+}
+
+fn send_mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: u32) -> Result<()> {
+    send_input_one(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data,
+                dwExtraInfo: REMOTE_INPUT_MARKER,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    })
+}
+
+fn hid_scan(k: u8) -> Option<(u16, bool)> {
+    let letters = [
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
+        0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+    ];
+    let (code, ext) = match k {
+        4..=29 => (letters[(k - 4) as usize], false),
+        30..=39 => ((k - 28) as u16, false),
+        40..=57 => (
+            [
+                0x1c, 1, 0xe, 0xf, 0x39, 0xc, 0xd, 0x1a, 0x1b, 0x2b, 0x56, 0x27, 0x28, 0x29, 0x33,
+                0x34, 0x35, 0x3a,
+            ][(k - 40) as usize],
+            false,
+        ),
+        58..=67 => (0x3b + u16::from(k - 58), false),
+        68 => (0x57, false),
+        69 => (0x58, false),
+        70 => (0x37, true),
+        71 => (0x46, false),
+        73..=82 => (
+            [0x52, 0x47, 0x49, 0x53, 0x4f, 0x51, 0x4d, 0x4b, 0x50, 0x48][(k - 73) as usize],
+            true,
+        ),
+        83 => (0x45, true),
+        84 => (0x35, true),
+        85..=87 => ([0x37, 0x4a, 0x4e][(k - 85) as usize], false),
+        88 => (0x1c, true),
+        89..=99 => (
+            [
+                0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49, 0x52, 0x53,
+            ][(k - 89) as usize],
+            false,
+        ),
+        100 => (0x56, false),
+        101 => (0x5d, true),
+        103 => (0x59, false),
+        224..=231 => (
+            [0x1d, 0x2a, 0x38, 0x5b, 0x1d, 0x36, 0x38, 0x5c][(k - 224) as usize],
+            matches!(k, 227 | 228 | 230 | 231),
+        ),
+        _ => return None,
+    };
+    Some((code, ext))
+}
+
+fn send_scan(sc: u16, ext: bool, down: bool) -> Result<()> {
+    let mut flags = KEYEVENTF_SCANCODE;
+    if ext {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    send_input_one(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wScan: sc,
+                dwExtraInfo: REMOTE_INPUT_MARKER,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    })
+}
+
+fn send_hid_key(hid: u8, down: bool, modifiers: u8) -> Result<()> {
+    let Some((sc, ext)) = hid_scan(hid) else {
+        return Err(BackendError::Unsupported);
+    };
+    let is_mod = (224..=231).contains(&hid);
+    let mods: [(u8, u16, bool); 4] = [
+        (1, 0x2a, false), // Shift
+        (2, 0x1d, false), // Ctrl
+        (4, 0x38, false), // Alt
+        (8, 0x5b, true),  // Win/Meta
+    ];
+    if down && !is_mod {
+        for (bit, msc, mext) in mods {
+            if modifiers & bit != 0 {
+                let _ = send_scan(msc, mext, true);
+            }
+        }
+    }
+    send_scan(sc, ext, down)?;
+    if !down && !is_mod {
+        for (bit, msc, mext) in mods.into_iter().rev() {
+            if modifiers & bit != 0 {
+                let _ = send_scan(msc, mext, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn send_unicode(code_unit: u16, down: bool) -> Result<()> {
+    let mut flags = KEYEVENTF_UNICODE;
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    send_input_one(INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wScan: code_unit,
+                dwExtraInfo: REMOTE_INPUT_MARKER,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    })
 }

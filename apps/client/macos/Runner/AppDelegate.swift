@@ -26,15 +26,33 @@ enum RunnerMain {
 }
 
 class AppDelegate: FlutterAppDelegate {
+  static var isTerminating = false
+
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if let window = sender.windows.first(where: { $0 is MainFlutterWindow }) {
       window.deminiaturize(nil)
+      NSApp.activate(ignoringOtherApps: true)
       window.makeKeyAndOrderFront(nil)
     }
     return true
   }
 
+  override func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    let reply = super.applicationShouldTerminate(sender)
+    Self.isTerminating = (reply != .terminateCancel)
+    return reply
+  }
+
+  override func applicationWillTerminate(_ notification: Notification) {
+    Self.isTerminating = true
+    super.applicationWillTerminate(notification)
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    if let main = sender.windows.first(where: { $0 is MainFlutterWindow }) as? MainFlutterWindow,
+       main.staysInTray {
+      return false
+    }
     return true
   }
 

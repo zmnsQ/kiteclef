@@ -85,9 +85,25 @@ impl Endpoint {
         body: Option<&Value>,
         authenticated: bool,
     ) -> Result<(StatusCode, Value)> {
+        self.request_keyed(m, path, body, authenticated, None).await
+    }
+    /// Send a request bound to a durable idempotency key. A replay with the
+    /// same key returns the original rotation result instead of consuming the
+    /// refresh credential again.
+    pub async fn request_keyed(
+        &self,
+        m: Method,
+        path: &str,
+        body: Option<&Value>,
+        authenticated: bool,
+        idempotency_key: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
         let mut req = self.http.request(m, format!("{}{path}", self.server));
         if authenticated {
             req = req.bearer_auth(self.control.token().context("login required")?);
+        }
+        if let Some(key) = idempotency_key {
+            req = req.header("Idempotency-Key", key);
         }
         if let Some(p) = body {
             req = req.json(p);

@@ -96,6 +96,18 @@
             }
           }
         },
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+            },
+            "description": "Optional for new clients. Binds a single rotation attempt so a lost response can be replayed with the same tokens; old clients without this header keep the original reuse-detection semantics."
+          }
+        ],
         "requestBody": {
           "required": false,
           "content": {
@@ -1859,6 +1871,11 @@
           "proof": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]{86}$"
+          },
+          "legacy_android_name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
           }
         },
         "required": [
@@ -2533,6 +2550,10 @@
               "$ref": "#/components/schemas/RelayRegion"
             },
             "maxItems": 64
+          },
+          "desktop_handoff_v1": {
+            "type": "boolean",
+            "description": "The signaling service supports signed desktop handoff offers and confirmations."
           },
           "max_invite_ttl_seconds": {
             "type": "integer",

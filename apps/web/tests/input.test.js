@@ -276,3 +276,27 @@ test("regrant sends a motion baseline for the new epoch and never transmits whil
   f.tap(100, 120);
   assert.equal(f.frames.length, length);
 });
+
+test("keyboard events move with the detached surface and held input is cleared on return", (t) => {
+  const f = fixture(t), child = new EventTarget();
+  const childDoc = Object.assign(new EventTarget(), { defaultView: child, hidden: false });
+  function key(target, type, code) {
+    target.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { code }));
+  }
+  key(f.win, "keydown", "KeyA");
+  f.setDocument(childDoc);
+  key(f.win, "keydown", "KeyC");
+  key(child, "keydown", "KeyB");
+  f.setDocument(f.doc);
+  key(child, "keyup", "KeyB");
+  key(f.win, "keydown", "KeyD");
+  key(f.win, "keyup", "KeyD");
+  assert.deepEqual(inputs(f), [
+    ["input.key", { usage: 4, down: true }],
+    ["input.state", { keys: [], buttons: [] }],
+    ["input.key", { usage: 5, down: true }],
+    ["input.state", { keys: [], buttons: [] }],
+    ["input.key", { usage: 7, down: true }],
+    ["input.key", { usage: 7, down: false }],
+  ]);
+});

@@ -7,6 +7,13 @@ import '../state/desk_controller.dart';
 import 'avinput.dart';
 import 'design.dart';
 
+String _usbDriverFailure(Object? reason) {
+  if (reason is String && reason.startsWith('driver_cleanup_failed')) {
+    return '系统未能完成 USB 释放，请检查设备是否仍被目标系统占用。';
+  }
+  return '系统驱动未能挂载 USB，请检查驱动和设备占用后重试。';
+}
+
 class PeripheralsPage extends StatefulWidget {
   const PeripheralsPage(this.d, {super.key});
   final DeskController d;
@@ -129,7 +136,7 @@ class _PeripheralsPageState extends State<PeripheralsPage> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  here ? '本机 USB' : '对端 USB',
+                  here ? '本机 USB · 供对端接入' : '对端 USB · 接入本机',
                   style: const TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w600,
@@ -172,15 +179,27 @@ class _PeripheralsPageState extends State<PeripheralsPage> {
                     : imported || pending
                     ? 'unmount'
                     : 'mount';
+                // This optional local-only driver report is not a peer claim.
+                final bindings = local['export_binding'];
+                final binding = here && id != null && bindings is Map
+                    ? bindings[id]
+                    : null;
                 final enabled =
                     id != null &&
                     connected &&
                     !busy &&
                     (here
-                        ? local['can_export'] == true
-                        : local['can_import'] == true);
-                final state = mount?['state'] == 'attached'
-                    ? '已挂载'
+                        ? offered ||
+                            (local['can_export'] == true &&
+                                binding != 'unavailable')
+                        : imported || pending || local['can_import'] == true);
+                final route = here ? '本机 → 对端' : '对端 → 本机';
+                final state = mount?['state'] == 'detaching'
+                    ? '正在释放 · $route'
+                    : mount?['state'] == 'attached'
+                    ? '已挂载 · $route'
+                    : mount?['state'] == 'negotiating'
+                    ? '正在连接 · $route'
                     : offered
                     ? '已向对方共享'
                     : incoming
@@ -190,7 +209,12 @@ class _PeripheralsPageState extends State<PeripheralsPage> {
                     : pending
                     ? '等待对方允许'
                     : here
-                    ? '本机设备'
+                    ? switch (binding) {
+                        'bound' => '本机已绑定',
+                        'can_bind' => '可由筝序绑定',
+                        'unavailable' => '本机驱动不可绑定',
+                        _ => '本机设备',
+                      }
                     : row['offer'] != null
                     ? '可以挂载'
                     : id == null
@@ -288,9 +312,9 @@ class _PeripheralsPageState extends State<PeripheralsPage> {
                 ),
                 const SizedBox(height: 5),
                 Text(
-                  system == 'macos'
-                      ? '此 Mac 可枚举 USB 设备。当前 macOS 适配器缺少导出和虚拟主控制器驱动，无法挂载 USB。'
-                      : '本机导出驱动${export ? "可用" : "未就绪"} · 挂载驱动${import ? "可用" : "未就绪"}',
+                  system == 'macos' && !export && !import
+                      ? '此 Mac 目前只支持查看设备。本机→对端缺少导出驱动；对端→本机缺少虚拟 USB 控制器。'
+                      : '本机→对端导出${export ? "可用" : "未就绪"} · 对端→本机挂载${import ? "可用" : "未就绪"}',
                   style: const TextStyle(color: muted),
                 ),
                 if (system == 'windows' || system == 'linux')
@@ -330,7 +354,7 @@ class _PeripheralsPageState extends State<PeripheralsPage> {
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
             child: Text(
-              error ?? '系统驱动未能挂载设备，请检查本机驱动后重试。',
+              error ?? _usbDriverFailure(status['last_error']),
               style: const TextStyle(color: danger),
             ),
           ),
@@ -355,7 +379,7 @@ class _PeripheralsPageState extends State<PeripheralsPage> {
                 ),
         ),
         const SizedBox(height: 18),
-        GamepadControls(d),
+        if (d.sessionCapability != 'usb') GamepadControls(d),
       ],
     );
   }

@@ -17,6 +17,10 @@ use tokio::task::JoinSet;
 
 pub(super) struct Options {
     pub capture_owner: mpsc::Sender<()>,
+    pub invite_hash: Arc<std::sync::OnceLock<String>>,
+    pub handoff_offer: bool,
+    pub handoff_nonce: Option<Uuid>,
+    pub native_viewer: bool,
     pub capability: Option<Capability>,
     pub sid: Uuid,
     pub peer: Uuid,
@@ -29,6 +33,7 @@ pub(super) struct Options {
     pub os_input: bool,
     pub grant_id: Option<Uuid>,
     pub scopes: Vec<String>,
+    pub background: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub source: String,
     pub remote_source: String,
     pub root: PathBuf,
@@ -93,7 +98,7 @@ pub(super) async fn probe(p: &Value, host: bool, source: &str, guest: bool) -> R
     } else if source == "synthetic" {
         vec![format()]
     } else {
-        desktop::hardware_formats(&desktop::query(&["--probe"]).await.unwrap_or_default())
+        desktop::probed_formats(&desktop::query(&["--probe"]).await.unwrap_or_default())
     };
     let available = !formats.is_empty();
     if guest {
@@ -221,12 +226,21 @@ impl Peer {
             if let Some(grant) = o.grant_id {
                 p["grant_id"] = json!(grant);
             }
+            if o.handoff_offer {
+                p["desktop_handoff"] = json!(true);
+                if let Some(nonce) = o.handoff_nonce {
+                    p["handoff_nonce"] = json!(nonce);
+                }
+            }
         }
         let mut f = json!({"v":1,"id":Uuid::new_v4(),"sid":o.sid,"generation":1,"from":o.login.id,"to":o.peer,"key_version":o.login.key_version,"type":t,"payload":p});
         o.login.key.sign_frame(&mut f)?;
         #[cfg(feature = "interop-tests")]
         if fault("tamper") && t == "rtc.offer" {
             f["payload"]["sdp"] = json!(format!("{}a=x:modified\r\n", val(&f["payload"], "sdp")?));
+        }
+        if t == "session.invite" {
+            let _ = o.invite_hash.set(frame_hash(&f)?);
         }
         o.login.wire.send(f.clone()).await?;
         Ok(f)
@@ -344,7 +358,7 @@ impl Peer {
         let hevc = if self.opts.host {
             cfg!(any(windows, target_os = "macos")) && self.opts.source == "screen"
         } else {
-            rd_media::native_hevc()
+            self.opts.native_viewer && rd_media::native_hevc()
         };
         let tool = self.opts.capability;
         let supported = if tool.is_some() {
@@ -854,7 +868,7 @@ impl Peer {
         let mut legacy_input_notice = false;
         let initial_format;
         if self.opts.host {
-            if self.opts.os_input && office.allowed("input") {
+            if tool.is_none() && self.opts.os_input && office.allowed("input") {
                 let arg = if std::env::var_os("RD_DIAGNOSTIC_OWNER_PID").is_some() {
                     "--input-diagnostic"
                 } else {
@@ -1453,6 +1467,29 @@ impl Peer {
         let (switch, changes) = mpsc::channel(1);
         let (keyframes, requests) = mpsc::channel(1);
         let mut last_pli_count = 0;
+        // HUD snapshots are replaceable metadata. Keep only the newest pending
+        // snapshot and never run its reliable channel write on the session loop.
+        // Losing diagnostics must not delay input or end a healthy media session.
+        let hud_reports = if self.opts.host && office.telemetry_enabled() {
+            let (sender, mut pending) = tokio::sync::watch::channel::<Option<String>>(None);
+            let rtc = pc.clone();
+            tasks.spawn(async move {
+                while pending.changed().await.is_ok() {
+                    let snapshot = pending.borrow_and_update().clone();
+                    if let Some(snapshot) = snapshot {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(150),
+                            rtc.send_text(CTRL, &snapshot),
+                        )
+                        .await;
+                    }
+                }
+                Ok(())
+            });
+            Some(sender)
+        } else {
+            None
+        };
         if self.opts.host && self.opts.source == "screen" {
             let path = pc.path().await.unwrap_or_default();
             office.capture.profile.bitrate =
@@ -1527,6 +1564,7 @@ impl Peer {
                 office.allowed("audio"),
                 started,
                 rd_media::ReceiveVideo {
+                    native_output: self.opts.native_viewer,
                     synthetic: self.opts.remote_source == "synthetic",
                     projection_negotiated: office
                         .extensions
@@ -1609,46 +1647,9 @@ impl Peer {
                     event("session.audio_degraded",json!({"sid":self.opts.sid,"generation":1,"reason":"system_audio_unavailable","detail":detail}));
                 }
                 Some(done)=tasks.join_next() => {done??;bail!("media stream ended")}
-                Some(req)=commands.recv() => {
-                    if crate::features::family(&req.method).is_some() { features.dispatch(req); continue; }
-                    if req.method.starts_with("virtual_display.") && req.params["target"]=="host" && !self.opts.host {
-                        office.submit_display(&pc,req).await;continue;
-                    }
-                    let result=match req.method.as_str() {
-                        m if m.starts_with("virtual_display.")=>{
-                            if req.params.get("target").is_some_and(|v|!matches!(v.as_str(),Some("host"|"local"))) {
-                                Err(anyhow!("INVALID_MESSAGE: invalid display target"))
-                            } else {
-                                self.virtual_display(&mut office,&pc,&switch,m,&req.params,false).await
-                            }
-                        }
-                        "display.select"|"media.profile.set"=>self.configure_capture(&mut office,&pc,&switch,&req.method,&req.params).await,
-                        "stats" => {
-                            stats["path"]=pc.path().await.unwrap_or(Value::Null);
-                            stats["hud"]=office.telemetry.hud(&stats["path"],Instant::now());
-                            Ok(stats.clone())
-                        }
-                        "preview.presented" => {
-                            if let Some(i)=previews.iter().position(|v|Some(*v)==req.params["frame_id"].as_u64()) {
-                                previews.drain(..=i);
-                                self.engine("presented",json!({"frame_id":req.params["frame_id"]}));
-                                Ok(json!({}))
-                            } else {Err(anyhow!("unknown preview frame"))}
-                        }
-                        _ => office.command(&pc,&req.method,&req.params).await
-                    };
-                    let _=req.reply.send(result);
-                }
-                raw=pc.recv_text(CTRL,Duration::from_secs(3600)) => {
-                    office.control(&pc,&raw?,CTRL).await?;
-
-                }
-                raw=pc.recv_text(MOTION,Duration::from_secs(3600)) => office.motion(&raw?).await?,
-                msg=pc.file_message() => {
-                    let (text,raw)=msg?;
-                    if text {office.control(&pc,std::str::from_utf8(&raw)?,FILE).await?;}
-                    else {office.chunk(&pc,&raw).await?;}
-                }
+                // Do not let continually ready input or file channels delay loss
+                // recovery (PLI/FIR) and bitrate adaptation indefinitely. This
+                // branch resets its timer, so it does not replay missed ticks.
                 _=report.tick() => {
                     office.display.expire();
                     stats["path"]=pc.path().await.unwrap_or(Value::Null);
@@ -1665,10 +1666,12 @@ impl Peer {
                     }
                     let now = Instant::now();
                     stats["hud"] = office.telemetry.hud(&stats["path"],now);
-                    if self.opts.host && office.telemetry_enabled() {
-                        let ts = (OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000) as i64;
-                        let frame = office.telemetry.host_frame(self.opts.sid,now,ts);
-                        pc.send_text(CTRL,&frame.to_string()).await?;
+                    if let Some(reports) = &hud_reports {
+                        let snapshot = office.telemetry_enabled().then(|| {
+                            let ts = (OffsetDateTime::now_utc().unix_timestamp_nanos()/1_000_000) as i64;
+                            office.telemetry.host_frame(self.opts.sid,now,ts).to_string()
+                        });
+                        reports.send_replace(snapshot);
                     }
                     if !self.opts.host {
                         if let Some(path) = stats["path"]["badge"].as_str() {
@@ -1723,6 +1726,46 @@ impl Peer {
                         }
                     }
                     report.reset();
+                }
+                Some(req)=commands.recv() => {
+                    if crate::features::family(&req.method).is_some() { features.dispatch(req); continue; }
+                    if req.method.starts_with("virtual_display.") && req.params["target"]=="host" && !self.opts.host {
+                        office.submit_display(&pc,req).await;continue;
+                    }
+                    let result=match req.method.as_str() {
+                        m if m.starts_with("virtual_display.")=>{
+                            if req.params.get("target").is_some_and(|v|!matches!(v.as_str(),Some("host"|"local"))) {
+                                Err(anyhow!("INVALID_MESSAGE: invalid display target"))
+                            } else {
+                                self.virtual_display(&mut office,&pc,&switch,m,&req.params,false).await
+                            }
+                        }
+                        "display.select"|"media.profile.set"=>self.configure_capture(&mut office,&pc,&switch,&req.method,&req.params).await,
+                        "stats" => {
+                            stats["path"]=pc.path().await.unwrap_or(Value::Null);
+                            stats["hud"]=office.telemetry.hud(&stats["path"],Instant::now());
+                            Ok(stats.clone())
+                        }
+                        "preview.presented" => {
+                            if let Some(i)=previews.iter().position(|v|Some(*v)==req.params["frame_id"].as_u64()) {
+                                previews.drain(..=i);
+                                self.engine("presented",json!({"frame_id":req.params["frame_id"]}));
+                                Ok(json!({}))
+                            } else {Err(anyhow!("unknown preview frame"))}
+                        }
+                        _ => office.command(&pc,&req.method,&req.params).await
+                    };
+                    let _=req.reply.send(result);
+                }
+                raw=pc.recv_text(CTRL,Duration::from_secs(3600)) => {
+                    office.control(&pc,&raw?,CTRL).await?;
+
+                }
+                raw=pc.recv_text(MOTION,Duration::from_secs(3600)) => office.motion(&raw?).await?,
+                msg=pc.file_message() => {
+                    let (text,raw)=msg?;
+                    if text {office.control(&pc,std::str::from_utf8(&raw)?,FILE).await?;}
+                    else {office.chunk(&pc,&raw).await?;}
                 }
                 Some(mut m)=media.recv() => {
                     m["sid"]=json!(self.opts.sid);

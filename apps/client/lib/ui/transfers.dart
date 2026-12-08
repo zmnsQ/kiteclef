@@ -76,6 +76,54 @@ Widget sessionFileBrowser(DeskController d, String sid) => FileBrowser(
   },
 );
 
+// Ordinary desktop sessions deliberately do not request file permissions.
+// Start the existing same-account file tool for the same peer, never reroute
+// a file RPC to the viewer SID or request new scopes on that SID.
+Obj? samePeerFileToolDevice(DeskController d) {
+  final peer = d.peer;
+  if (!d.ready ||
+      d.sid == null ||
+      peer == null ||
+      d.isSessionHost ||
+      d.sessionCapability != null ||
+      d.viewingMobile ||
+      !d.signedIn ||
+      d.canSend('file') ||
+      d.canReceive('file')) {
+    return null;
+  }
+  return d.devices.where((device) {
+    return device['device_id'] == peer &&
+        device['device_id'] != d.identity?['device_id'] &&
+        device['revoked'] != true &&
+        device['presence'] == 'online' &&
+        !isMobileShareHost(device['platform'] as String?);
+  }).firstOrNull;
+}
+
+class SessionFileToolButton extends StatelessWidget {
+  const SessionFileToolButton(this.d, {super.key});
+  final DeskController d;
+
+  @override
+  Widget build(BuildContext context) {
+    if (samePeerFileToolDevice(d) == null) return const SizedBox.shrink();
+    final sid = d.sid;
+    final attempt = d.sessionAttempt;
+    return FilledButton.icon(
+      key: const Key('open-session-file-tool'),
+      icon: const Icon(Icons.folder_open_outlined, size: 17),
+      label: const Text('打开文件传输'),
+      onPressed: () async {
+        // A stale button cannot open a tool for a replacement viewer session.
+        if (d.sid != sid || d.sessionAttempt != attempt) return;
+        final device = samePeerFileToolDevice(d);
+        if (device != null) await showPair(context, d, device, forFile: true);
+      },
+    );
+  }
+}
+
 class TransfersPage extends StatelessWidget {
   const TransfersPage(this.d, {super.key});
   final DeskController d;
@@ -165,19 +213,24 @@ class TransfersPage extends StatelessWidget {
     final history = entries
         .where((item) => finished.contains(item.value['state']))
         .toList();
-    Widget button() => FilledButton.icon(
-      key: const Key('transfer-connect'),
-      onPressed: d.sid == null
-          ? () => _chooseDevice(context)
-          : d.ready && d.canSend('file')
-          ? () => _send(context)
-          : null,
-      icon: Icon(
-        d.sid == null ? Icons.devices_rounded : Icons.upload_file_outlined,
-        size: 17,
-      ),
-      label: Text(d.sid == null ? '选择设备传文件' : '发送文件'),
-    );
+    final separateFileTool = samePeerFileToolDevice(d) != null;
+    Widget button() => separateFileTool
+        ? SessionFileToolButton(d)
+        : FilledButton.icon(
+            key: const Key('transfer-connect'),
+            onPressed: d.sid == null
+                ? () => _chooseDevice(context)
+                : d.ready && d.canSend('file')
+                ? () => _send(context)
+                : null,
+            icon: Icon(
+              d.sid == null
+                  ? Icons.devices_rounded
+                  : Icons.upload_file_outlined,
+              size: 17,
+            ),
+            label: Text(d.sid == null ? '选择设备传文件' : '发送文件'),
+          );
     Widget list(String title, List<MapEntry<String, Obj>> items) => ProductCard(
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -228,6 +281,8 @@ class TransfersPage extends StatelessWidget {
                         ? '选择一台在线设备，向对方发送文件。'
                         : d.canSend('file')
                         ? '选择文件后可在此查看传输进度。'
+                        : separateFileTool
+                        ? '文件传输使用独立连接，不会断开当前远程桌面。'
                         : '本次会话未获得文件发送权限。',
                     textAlign: TextAlign.center,
                     style: const TextStyle(color: muted),

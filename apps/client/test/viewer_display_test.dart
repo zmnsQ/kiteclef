@@ -90,7 +90,10 @@ Future<(_DisplayNode, DeskController)> _start(
       'remote_profiles': true,
       if (!legacy) ...{
         'extended_profiles': true,
-        'profile_formats': _DisplayNode.modes,
+        'profile_formats': [
+          ..._DisplayNode.modes,
+          for (final m in _DisplayNode.modes) {...m, 'codec': 'hevc'},
+        ],
         'remote_virtual_display': true,
         'virtual_display_authorized': false,
       },
@@ -171,7 +174,7 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('本场编码 · HEVC (H.265)'), findsOneWidget);
       expect(find.text('1920 × 1080'), findsOneWidget);
-      expect(find.byKey(const Key('viewer-profile-rate')), findsNothing);
+      expect(find.byKey(const Key('viewer-profile-fps')), findsOneWidget);
       await choose(t, '常见尺寸', 2560, 1440);
       expect(n.calls.last.$1, 'media.profile.request');
       expect(n.calls.last.$2, {
@@ -185,7 +188,7 @@ void main() {
       result(n, mode(2560, 1440, 240), sid: 'expired');
       await t.pump();
       expect(find.textContaining('主机已应用'), findsNothing);
-      result(n, mode(2560, 1440, 240));
+      result(n, {...mode(2560, 1440, 240), 'codec': 'hevc'});
       await t.pump();
       expect(find.text('主机已应用 2560 × 1440 · 240 FPS'), findsOneWidget);
       await choose(t, '常见尺寸', 3840, 2160);
@@ -256,6 +259,59 @@ void main() {
       await t.tap(find.text('自动'));
       await t.pumpAndSettle();
       expect(n.calls.last.$2.containsKey('bitrate'), isFalse);
+      await finish(t, d);
+    },
+  );
+
+  testWidgets(
+    'stream FPS stays within the negotiated size and retains manual bitrate',
+    (t) async {
+      final (n, d) = await _start(t);
+      final actual = mode(1920, 1080, 60);
+      n.stream.add(
+        NodeEvent('session.display_capabilities', {
+          'sid': 'session',
+          'generation': 1,
+          'remote_profiles': true,
+          'extended_profiles': true,
+          'bitrate_modes': ['manual', 'auto'],
+          'max_bitrate': 23500000,
+          'profile_formats': [
+            ..._DisplayNode.modes,
+            mode(1800, 1000, 60),
+            {...mode(1920, 1080, 144), 'codec': 'hevc'},
+          ],
+        }),
+      );
+      readyFormat(n, {...actual, 'codec': 'h264'});
+      result(n, {...actual}..remove('codec'), manual: true);
+      await t.pumpAndSettle();
+      await tapKey(t, 'viewer-profile-bitrate');
+      expect(find.text('23.5 Mbps'), findsOneWidget);
+      expect(find.text('30 Mbps'), findsNothing);
+      await t.tapAt(const Offset(5, 5));
+      await t.pumpAndSettle();
+
+      await tapKey(t, 'viewer-profile-fps');
+      expect(find.text('144 FPS'), findsNothing);
+      await t.tap(find.text('30 FPS'));
+      await t.pumpAndSettle();
+      expect(n.calls.last.$2, {
+        'sid': 'session',
+        'generation': 1,
+        'width': 1920,
+        'height': 1080,
+        'fps': 30,
+        'bitrate': 18000000,
+      });
+      expect(find.text('等待主机确认…'), findsOneWidget);
+      expect(find.text('主机已应用 1920 × 1080 · 60 FPS'), findsOneWidget);
+
+      result(n, mode(1920, 1080, 30), manual: true);
+      await t.pumpAndSettle();
+      await choose(t, '其他可用尺寸', 1800, 1000);
+      expect(n.calls.last.$2['width'], 1800);
+      expect(n.calls.last.$2['fps'], 60);
       await finish(t, d);
     },
   );

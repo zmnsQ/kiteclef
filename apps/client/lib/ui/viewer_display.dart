@@ -43,15 +43,21 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
     'dev.remotedesktop/session-window',
   );
   (int, int)? viewerPixels;
-  static const bitrates = [3, 8, 15, 30, 50, 80, 150];
+  static const bitrates = [3, 8, 14, 15, 30, 50, 80, 150];
+
+  String _mbps(int bits) => bits % 1000000 == 0
+      ? '${bits ~/ 1000000} Mbps'
+      : '${bits / 1000000} Mbps';
+  bool get canSetBitrate => d.extendedProfiles && d.manualBitrate;
+  bool _validBitrate(int bits) =>
+      canSetBitrate && bits >= 100000 && bits <= d.maxProfileBitrate;
+
   int screenRead = 0;
   int? get manualBits {
     final bits = d.appliedRemoteProfile?['bitrate'];
-    return d.manualBitrate &&
-            d.appliedBitrateMode == 'manual' &&
+    return d.appliedBitrateMode == 'manual' &&
             bits is int &&
-            bits > 0 &&
-            bits <= d.maxProfileBitrate
+            _validBitrate(bits)
         ? bits
         : null;
   }
@@ -354,7 +360,15 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
 
   List<DisplayMode> get _direct {
     if (!d.remoteProfiles) return const [];
-    final reported = displayModes(d.profileFormats).where((m) => m.width > 320);
+    final codec =
+        d.appliedRemoteProfile?['codec'] ?? d.negotiatedVideoFormat?['codec'];
+    final formats = d.profileFormats;
+    final compatible = d.extendedProfiles && codec is String
+        ? formats
+              ?.where((f) => f['codec'] == codec || f['codec'] == null)
+              .toList()
+        : formats;
+    final reported = displayModes(compatible).where((m) => m.width > 320);
     if (d.extendedProfiles) {
       final screen = d.nativeDisplaySize;
       final width = screen?['width'], height = screen?['height'];
@@ -386,7 +400,8 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
       displayModes([d.negotiatedVideoFormat]).firstOrNull;
 
   Future<void> _applyDirect(DisplayMode mode, int? bits) async {
-    if (!_direct.contains(mode)) return;
+    if (!live || d.awaitingProfile || !_direct.contains(mode)) return;
+    if (bits != null && !_validBitrate(bits)) return;
     await _run(
       () => d.requestProfile(
         d.extendedProfiles
@@ -394,7 +409,7 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
                 'width': mode.width,
                 'height': mode.height,
                 'fps': mode.fps,
-                if (d.manualBitrate && bits != null) 'bitrate': bits,
+                'bitrate': ?bits,
               }
             : {'preset': legacyDisplayPresets[mode]},
       ),
@@ -427,6 +442,25 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
       (5120, 2880),
     ];
     final options = [...direct, ...vdd];
+    final visibleSizes = {...hidpi, ?viewerPixels, ...common};
+    final otherSizes = options
+        .map((m) => (m.width, m.height))
+        .toSet()
+        .where((size) => !visibleSizes.contains(size));
+    final directRates = active == null
+        ? <DisplayMode>[]
+        : direct
+              .where(
+                (m) => m.width == active.width && m.height == active.height,
+              )
+              .toList();
+    final manualRates = <int>{
+      for (final rate in bitrates)
+        if (_validBitrate(rate * 1000000)) rate * 1000000,
+      if (_validBitrate(d.maxProfileBitrate)) d.maxProfileBitrate,
+      ?manualBits,
+    }.toList()..sort();
+
     DisplayMode? best((int, int) size) {
       final directMatch = direct.where(
         (m) => m.width == size.$1 && m.height == size.$2,
@@ -444,8 +478,10 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
     final enabled = live && !busy && !d.awaitingProfile;
     final cbits = d.appliedRemoteProfile?['bitrate'];
     final currentBitrate = d.appliedBitrateMode == 'manual' && cbits is int
-        ? '${cbits / 1000000} Mbps'
-        : '自动';
+        ? _mbps(cbits)
+        : d.appliedBitrateMode == 'auto'
+        ? '自动'
+        : '尚未确认';
     List<PopupMenuEntry<DisplayMode>> group(
       String label,
       Iterable<(int, int)> values,
@@ -484,6 +520,7 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
           ...group('被控端屏幕', hidpi),
           ...group('主控端屏幕', [?viewerPixels]),
           ...group('常见尺寸', common.where((s) => best(s) != null)),
+          if (otherSizes.isNotEmpty) ...group('其他可用尺寸', otherSizes),
         ],
         onSelected: (mode) async {
           if (!live || d.awaitingProfile) return;
@@ -495,7 +532,7 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
         },
         child: ListTile(
           contentPadding: EdgeInsets.zero,
-          title: const Text('分辨率'),
+          title: const Text('串流分辨率'),
           subtitle: Text(
             activeSize == null
                 ? '主机未上报'
@@ -504,32 +541,58 @@ class _ViewerDisplaysState extends State<ViewerDisplays>
           trailing: const Icon(Icons.expand_more),
         ),
       ),
+      PopupMenuButton<DisplayMode>(
+        key: const Key('viewer-profile-fps'),
+        enabled: enabled && directRates.any((mode) => mode != active),
+        tooltip: '选择串流帧率',
+        itemBuilder: (_) => [
+          for (final mode in directRates)
+            PopupMenuItem(
+              value: mode,
+              enabled: mode != active,
+              child: Text('${mode.fps} FPS'),
+            ),
+        ],
+        onSelected: (mode) async {
+          final now = _activeMode;
+          if (now == null ||
+              mode.width != now.width ||
+              mode.height != now.height) {
+            return;
+          }
+          await _applyDirect(mode, manualBits);
+        },
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('串流帧率'),
+          subtitle: Text(active == null ? '主机未上报' : '${active.fps} FPS'),
+          trailing: const Icon(Icons.expand_more),
+        ),
+      ),
       PopupMenuButton<int>(
         key: const Key('viewer-profile-bitrate'),
         enabled:
             enabled &&
-            d.manualBitrate &&
+            canSetBitrate &&
             active != null &&
             direct.contains(active),
         tooltip: '选择串流码率',
         itemBuilder: (_) => [
           const PopupMenuItem(value: 0, child: Text('自动')),
-          for (final rate in bitrates.where(
-            (r) => r * 1000000 <= d.maxProfileBitrate,
-          ))
-            PopupMenuItem(value: rate, child: Text('$rate Mbps')),
+          for (final bits in manualRates)
+            PopupMenuItem(value: bits, child: Text(_mbps(bits))),
         ],
         onSelected: (value) async {
           final mode = _activeMode;
-          if (mode == null || !live || !d.manualBitrate || d.awaitingProfile) {
+          if (mode == null || !canSetBitrate) {
             return;
           }
-          await _applyDirect(mode, value == 0 ? null : value * 1000000);
+          await _applyDirect(mode, value == 0 ? null : value);
         },
         child: ListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('码率'),
-          subtitle: Text(d.manualBitrate ? currentBitrate : '由主机管理'),
+          subtitle: Text(canSetBitrate ? currentBitrate : '由主机管理'),
           trailing: const Icon(Icons.expand_more),
         ),
       ),

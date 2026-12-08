@@ -164,9 +164,10 @@ pub fn formats_for(hevc: bool) -> Vec<Value> {
     formats
 }
 
-/// Only tuples for which the platform actually opened a hardware encoder.
-/// Windows groups the probes by adapter. Unknown/on-demand rows are not evidence.
-pub fn hardware_formats(probe: &Value) -> Vec<Value> {
+/// Only tuples for which the platform actually opened an encoder.
+/// Hardware remains preferred; the bounded Windows H.264 software fallback
+/// must have its own positive trial evidence, never an unknown/on-demand row.
+pub fn probed_formats(probe: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let rowsets = std::iter::once(&probe["formats"]).chain(
         probe["adapters"]
@@ -188,7 +189,12 @@ pub fn hardware_formats(probe: &Value) -> Vec<Value> {
         let (Ok(w), Ok(h), Ok(f)) = (u32::try_from(w), u32::try_from(h), u32::try_from(f)) else {
             continue;
         };
-        if row["hardware"] == true && native_rate(w, h, f) {
+        let software = row["software"] == true
+            && row["probe_status"] == "tested"
+            && codec == "h264"
+            && f == 30
+            && matches!((w, h), (320, 180) | (1920, 1080));
+        if (row["hardware"] == true || software) && native_rate(w, h, f) {
             let format = desktop_format(w, h, f, codec);
             if !out.contains(&format) {
                 out.push(format);
@@ -209,6 +215,25 @@ fn codecs(hevc: bool) -> &'static [&'static str] {
 
 fn desktop_format(width: u32, height: u32, fps: u32, codec: &str) -> Value {
     json!({"width":width,"height":height,"fps":fps,"codec":codec,"depth":8,"chroma":"420","hdr":false})
+}
+fn encoder_preflight_reason(probe: &Value) -> &'static str {
+    if probe["screen"] == false {
+        return "desktop capture could not open";
+    }
+    // Do not forward subprocess stderr, paths, or unrestricted helper strings.
+    let report = &probe["encoder_probe"];
+    let failure = report["software"]
+        .as_str()
+        .or_else(|| report["hardware"].as_str());
+    match failure {
+        Some("ffmpeg_unavailable") => "Windows video encoder executable was not found",
+        Some("ffmpeg_launch_failed") => "Windows video encoder process could not start",
+        Some("encoder_process_failed") => "Windows video encoder rejected the test encode",
+        Some("encoder_process_timed_out" | "probe_budget_exhausted") => {
+            "Windows video encoder did not finish its test in time"
+        }
+        _ => "screen encoder rejected the requested profile",
+    }
 }
 #[derive(Clone, Default, Debug)]
 pub struct CaptureSettings {
@@ -240,7 +265,8 @@ impl CaptureSettings {
             probe["screen"] == true
                 && probe["supported"] == true
                 && (self.profile.codec == "h264" || probe["codec"] == self.profile.codec),
-            "CAPABILITY_UNAVAILABLE: hardware encoder rejected the requested profile"
+            "CAPABILITY_UNAVAILABLE: {}",
+            encoder_preflight_reason(&probe)
         );
         self.display = Some(id);
         Ok(())
@@ -287,12 +313,40 @@ pub struct SwitchCapture {
 mod tests {
     use super::*;
     #[test]
+    fn preflight_explains_missing_windows_dependency_without_printing_raw_data() {
+        assert_eq!(
+            encoder_preflight_reason(&json!({"screen":false})),
+            "desktop capture could not open"
+        );
+        assert_eq!(
+            encoder_preflight_reason(&json!({"screen":true,"encoder_probe":{
+                "hardware":"encoder_process_failed","software":"ffmpeg_unavailable"
+            }})),
+            "Windows video encoder executable was not found"
+        );
+        assert_eq!(
+            encoder_preflight_reason(&json!({"screen":true,"encoder_probe":{
+                "hardware":"encoder_process_failed","software":null
+            }})),
+            "Windows video encoder rejected the test encode"
+        );
+        for evidence in [
+            json!({}),
+            json!({"encoder_probe":{"hardware":"untrusted path"}}),
+        ] {
+            assert_eq!(
+                encoder_preflight_reason(&evidence),
+                "screen encoder rejected the requested profile"
+            );
+        }
+    }
+    #[test]
     fn only_report_encoders_the_hardware_probe_demonstrated() {
         let row = |codec: &str, hw: Value| json!({"width":1920,"height":1080,"fps":60,"codec":codec,"hardware":hw});
         let good = row("hevc", json!(true));
         let probe = json!({"formats":[row("h264",json!(true)),good],
             "adapters":[{"formats":[good,row("av1",json!(true)),row("vp9",json!(true)),row("hevc",Value::Null)]}]});
-        let formats = hardware_formats(&probe);
+        let formats = probed_formats(&probe);
         assert_eq!(
             formats,
             [
@@ -300,10 +354,27 @@ mod tests {
                 desktop_format(1920, 1080, 60, "h264")
             ]
         );
-        assert!(hardware_formats(
+        assert!(probed_formats(
             &json!({"adapters":[{"formats":[row("hevc",json!(false)),row("h264", Value::Null)]}]})
         )
         .is_empty());
+    }
+
+    #[test]
+    fn software_report_is_accepted_only_for_proven_low_rate_avc_modes() {
+        let row = |codec, w, h, fps, state| {
+            json!({"codec":codec,"width":w,"height":h,"fps":fps,
+                "hardware":false,"software":true,"probe_status":state})
+        };
+        assert_eq!(
+            probed_formats(&json!({"formats":[
+                row("h264", 320, 180, 30, "tested"),
+                row("h264", 1920, 1080, 60, "tested"),
+                row("hevc", 1920, 1080, 30, "tested"),
+                row("h264", 1920, 1080, 30, "on_demand")
+            ]})),
+            [desktop_format(320, 180, 30, "h264")]
+        );
     }
 
     #[test]

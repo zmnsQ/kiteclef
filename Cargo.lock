@@ -2398,8 +2398,11 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "image",
+ "rd-transfer",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "uuid",
  "windows 0.61.3",

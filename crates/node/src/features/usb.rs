@@ -1,6 +1,12 @@
 //! An owner offers individual locally exported bus IDs. Only the importing
 //! machine can attach its driver. Neither peer can select a daemon address.
+#[cfg(windows)]
+mod windows;
+#[cfg(target_os = "macos")]
+mod macos;
+
 use super::FeatureContext;
+use crate::capability::Capability;
 use anyhow::{bail, ensure, Context, Result};
 use rd_usbip::{
     link,
@@ -64,6 +70,12 @@ struct Request {
 }
 #[derive(Clone, Serialize)]
 struct Inventory {
+    #[cfg(windows)]
+    #[serde(flatten)]
+    windows: windows::Devices,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    registry_ids: BTreeMap<String, u64>,
     devices: Vec<Device>,
     can_export: bool,
     can_import: bool,
@@ -121,6 +133,10 @@ async fn exported_devices() -> Result<Vec<Device>> {
 async fn inventory() -> Result<Inventory> {
     if fixture_daemon().is_some() {
         return Ok(Inventory {
+            #[cfg(windows)]
+            windows: Default::default(),
+            #[cfg(target_os = "macos")]
+            registry_ids: Default::default(),
             devices: exported_devices().await?,
             can_export: true,
             can_import: true,
@@ -129,8 +145,14 @@ async fn inventory() -> Result<Inventory> {
     }
     let mut inventory = tokio::task::spawn_blocking(|| -> Result<Inventory> {
         let drivers = platform::probe()?;
-        let devices = platform::enumerate()?
-            .into_iter()
+        let rows = platform::enumerate()?;
+        #[cfg(target_os = "macos")]
+        let registry_ids = rows
+            .iter()
+            .take(128)
+            .filter_map(|d| Some((d.bus_id.as_ref()?.to_string(), d.registry_id?)))
+            .collect();
+        let devices = rows.into_iter()
             .take(128)
             .map(|d| Device {
                 name: d
@@ -148,6 +170,10 @@ async fn inventory() -> Result<Inventory> {
             })
             .collect();
         Ok(Inventory {
+            #[cfg(windows)]
+            windows: windows::Devices::read(drivers.host_driver, drivers.host_tool.is_some()),
+            #[cfg(target_os = "macos")]
+            registry_ids,
             devices,
             can_export: drivers.host_driver && drivers.host_tool.is_some(),
             can_import: drivers.client_driver && drivers.client_tool.is_some(),
@@ -184,6 +210,10 @@ enum Message {
 }
 struct Usb {
     local: Inventory,
+    #[cfg(windows)]
+    bindings: BTreeMap<String, windows::Lease>,
+    #[cfg(target_os = "macos")]
+    bindings: BTreeMap<String, macos::Lease>,
     published: bool,
     offers: BTreeMap<String, Device>,
     remote: BTreeMap<String, Device>,
@@ -198,6 +228,7 @@ struct Usb {
     native: BTreeMap<String, (Uuid, Option<oneshot::Sender<()>>)>,
     completion: mpsc::UnboundedSender<(String, Uuid, Result<()>)>,
     reservation: Arc<std::net::TcpListener>,
+    export_daemon: Option<platform::ExportDaemonLease>,
 }
 impl Drop for Usb {
     fn drop(&mut self) {
@@ -212,7 +243,13 @@ impl Usb {
         reservation: Arc<std::net::TcpListener>,
     ) -> Self {
         Self {
+            #[cfg(any(windows, target_os = "macos"))]
+            bindings: Default::default(),
             local: Inventory {
+                #[cfg(windows)]
+                windows: Default::default(),
+                #[cfg(target_os = "macos")]
+                registry_ids: Default::default(),
                 devices: vec![],
                 can_export: false,
                 can_import: false,
@@ -232,6 +269,7 @@ impl Usb {
             native: Default::default(),
             completion,
             reservation,
+            export_daemon: None,
         }
     }
     fn driver_done(&mut self, bus: &str, token: Uuid, result: Result<()>) -> Result<()> {
@@ -304,10 +342,16 @@ impl Usb {
         }
         self.manager.authorize(IMPORT, id, false);
     }
-    fn withdraw(&mut self, id: &BusId) {
+    async fn withdraw(&mut self, id: &BusId) {
         self.offers.remove(id.as_str());
         self.incoming.remove(id.as_str());
         self.manager.authorize(EXPORT, id, false);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(lease) = self.bindings.remove(id.as_str()) {
+            if let Err(e) = lease.release().await {
+                self.last_error = Some(format!("driver_cleanup_failed: {e}"));
+            }
+        }
     }
     fn attach(&mut self, id: &BusId, offer: Uuid) -> Result<()> {
         ensure!(
@@ -357,11 +401,21 @@ impl Usb {
         match method {
             "usb.status" => return Ok(self.status()),
             "usb.refresh" => {
+                if fixture_daemon().is_none() && self.export_daemon.is_none() {
+                    self.export_daemon =
+                        Some(tokio::task::spawn_blocking(platform::acquire_export_daemon).await??);
+                }
                 self.local = inventory().await?;
                 let stale: Vec<_> = self
                     .offers
                     .iter()
                     .filter(|(id, old)| {
+                        #[cfg(target_os = "macos")]
+                        if let Some(lease) = self.bindings.get(*id) {
+                            if self.local.registry_ids.get(*id) != Some(&lease.registry) {
+                                return true;
+                            }
+                        }
                         !self
                             .local
                             .devices
@@ -371,7 +425,7 @@ impl Usb {
                     .map(|(s, _)| s.clone())
                     .collect();
                 for s in stale {
-                    self.withdraw(&s.parse()?);
+                    self.withdraw(&s.parse()?).await;
                 }
                 self.publish(ctx).await?;
             }
@@ -379,7 +433,7 @@ impl Usb {
                 self.published = p["enabled"].as_bool().context("INVALID_MESSAGE: enabled")?;
                 if !self.published {
                     for s in self.offers.keys().cloned().collect::<Vec<_>>() {
-                        self.withdraw(&s.parse()?);
+                        self.withdraw(&s.parse()?).await;
                     }
                     self.incoming.clear();
                 }
@@ -402,13 +456,34 @@ impl Usb {
                             .find(&bus)
                             .context("unknown local device")?
                             .clone();
+                        #[cfg(windows)]
+                        let new_binding =
+                            if fixture_daemon().is_none() && !self.bindings.contains_key(key) {
+                                Some(self.local.windows.acquire(&bus).await?)
+                            } else {
+                                None
+                            };
+                        #[cfg(target_os = "macos")]
+                        let new_binding = if fixture_daemon().is_none() && !self.bindings.contains_key(key) {
+                            let registry = *self.local.registry_ids.get(key)
+                                .context("CONFLICT: USB device identity unavailable; refresh before sharing")?;
+                            let vendor = device.vendor.context("USB vendor ID unavailable")?;
+                            let product = device.product.context("USB product ID unavailable")?;
+                            Some(macos::Lease::acquire(bus.clone(), vendor, product, registry).await?)
+                        } else {
+                            None
+                        };
                         let exported = exported_devices()
                             .await
                             .context("CAPABILITY_UNAVAILABLE: USB/IP daemon unavailable")?;
                         let descriptor=exported.iter().find(|d|d.bus_id==device.bus_id && d.vendor==device.vendor && d.product==device.product).and_then(|d|d.instance)
                             .context("CAPABILITY_UNAVAILABLE: bind this device with the local USB/IP driver first")?;
+                        let known_instance = device.instance == Some(descriptor);
+                        #[cfg(any(windows, target_os = "macos"))]
+                        let known_instance =
+                            known_instance || (device.instance.is_none() && new_binding.is_some());
                         ensure!(
-                            device.instance == Some(descriptor),
+                            known_instance,
                             "CONFLICT: USB device changed; refresh before sharing"
                         );
                         device.instance = Some(descriptor);
@@ -422,10 +497,17 @@ impl Usb {
                         device.response_to = self.incoming.remove(key);
                         self.manager.authorize_device(EXPORT, &bus, descriptor);
                         self.offers.insert(key.into(), device);
-                        self.publish(ctx).await?;
+                        #[cfg(any(windows, target_os = "macos"))]
+                        if let Some(lease) = new_binding {
+                            self.bindings.insert(key.into(), lease);
+                        }
+                        if let Err(e) = self.publish(ctx).await {
+                            self.withdraw(&bus).await;
+                            return Err(e);
+                        }
                     }
                     "usb.unshare" => {
-                        self.withdraw(&bus);
+                        self.withdraw(&bus).await;
                         self.publish(ctx).await?;
                     }
                     "usb.decline" => {
@@ -594,7 +676,7 @@ impl Usb {
             Message::Release { bus, offer } => {
                 let b: BusId = bus.parse()?;
                 if self.offers.get(&bus).and_then(|d| d.offer) == Some(offer) {
-                    self.withdraw(&b);
+                    self.withdraw(&b).await;
                     self.publish(ctx).await?;
                 }
             }
@@ -626,17 +708,26 @@ fn owned_port(listing: &[u8], endpoint: SocketAddr, bus: &BusId) -> Result<Optio
     Ok(owned)
 }
 async fn driver_command(exe: &std::path::Path, args: &[String]) -> Result<Vec<u8>> {
-    let out = timeout(
-        Duration::from_secs(12),
-        tokio::process::Command::new(exe)
-            .args(args)
-            .env("LC_ALL", "C")
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .output(),
-    )
-    .await
-    .context("USB/IP driver timeout")??;
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .args(args)
+        .env("LC_ALL", "C")
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+    #[cfg(target_os = "macos")]
+    command.env("USBIPD_STATE_DIR", platform::mac_usbipd_state_dir()?);
+    let out = timeout(Duration::from_secs(12), command.output())
+        .await
+        .context("USB/IP driver timeout")??;
+    #[cfg(windows)]
+    if !out.status.success() {
+        let detail: String = String::from_utf8_lossy(&out.stderr)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(320)
+            .collect();
+        bail!("USB/IP driver command failed ({}): {detail}", out.status);
+    }
     ensure!(
         out.status.success(),
         "USB/IP driver command failed ({})",
@@ -688,7 +779,17 @@ async fn driver_lease(
     outcome.map(|_| ())
 }
 
+fn required_grant(tool: Option<Capability>) -> &'static str {
+    match tool {
+        Some(Capability::Usb) => "usb",
+        // Keep the original desktop USB behavior. A desktop call may not
+        // continue after losing view, even if it gets unrelated new scopes.
+        _ => "view",
+    }
+}
+
 pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
+    let grant = required_grant(ctx.capability);
     let (reservation, listener) = local_listener_pair()?;
     let endpoint = listener.local_addr()?;
     static SHARED: std::sync::OnceLock<MountManager> = std::sync::OnceLock::new();
@@ -716,7 +817,7 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
     // Inventory is read only when the local UI explicitly opens or refreshes it.
     loop {
         ensure!(
-            ctx.grants.borrow_and_update().iter().any(|s| s == "view"),
+            ctx.grants.borrow_and_update().iter().any(|s| s == grant),
             "session revoked"
         );
         tokio::select! {
@@ -746,6 +847,12 @@ pub(super) async fn run(mut ctx: FeatureContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_uses_the_signed_scope_of_its_session_kind() {
+        assert_eq!(required_grant(Some(Capability::Usb)), "usb");
+        assert_eq!(required_grant(None), "view");
+    }
 
     #[tokio::test]
     async fn cloned_tokio_listener_keeps_idle_accept_nonblocking() {

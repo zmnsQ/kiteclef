@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import '../core/native/device_name.dart';
 import '../core/protocol/mobile_client.dart' show ProtocolException, Json;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'account.dart';
+import 'android_glass.dart';
 import 'design.dart';
 import 'flat_art.dart' show AuthHeroArt;
 import 'login_mfa.dart';
@@ -28,6 +30,23 @@ class _LoginState extends State<LoginPage> {
         : widget.account.name,
   );
   bool register = false, busy = false, visible = false;
+  bool _editedDeviceName = false;
+  Future<void>? _deviceNameRead;
+  @override
+  void initState() {
+    super.initState();
+    if (Platform.isAndroid && isGenericAndroidName(device.text)) {
+      _deviceNameRead = _loadDeviceName();
+    }
+  }
+
+  Future<void> _loadDeviceName() async {
+    final systemName = await readAndroidDeviceName();
+    if (mounted && !_editedDeviceName && systemName != null) {
+      device.text = systemName;
+    }
+  }
+
   late String error = widget.initialError ?? '';
   Json? instance;
   int instanceRequest = 0;
@@ -196,6 +215,7 @@ class _LoginState extends State<LoginPage> {
               const SizedBox(height: 12),
               TextField(
                 controller: device,
+                onChanged: (_) => _editedDeviceName = true,
                 maxLength: 64,
                 decoration: const InputDecoration(
                   labelText: '本机名称',
@@ -244,6 +264,8 @@ class _LoginState extends State<LoginPage> {
     });
     final account = widget.account;
     try {
+      await _deviceNameRead;
+      if (!mounted) return;
       await account.login(
         endpoint: endpoint.text,
         user: user.text,
@@ -297,212 +319,239 @@ class _LoginState extends State<LoginPage> {
   );
 
   Widget credentials(BuildContext context) => Scaffold(
-    body: SafeArea(
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520),
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(22, 18, 22, 24),
-            children: [
-              Row(
-                children: [
-                  const BrandArtwork('kiteclef_logo_mark_alpha', size: 34),
-                  const SizedBox(width: 9),
-                  const Text(
-                    '筝序 · Kiteclef',
-                    style: TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: -.7,
+    body: androidGlassBackdrop(
+      SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: ListView(
+              padding: androidGlassEnabled
+                  ? const EdgeInsets.fromLTRB(16, 8, 16, 16)
+                  : const EdgeInsets.fromLTRB(22, 18, 22, 24),
+              children: [
+                Row(
+                  children: [
+                    BrandArtwork(
+                      'kiteclef_logo_mark_alpha',
+                      size: androidGlassEnabled ? 26 : 34,
+                    ),
+                    const SizedBox(width: 9),
+                    const Text(
+                      '筝序 · Kiteclef',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -.7,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      tooltip: '连接设置',
+                      onPressed: busy ? null : settings,
+                      icon: const Icon(Icons.tune_rounded),
+                    ),
+                  ],
+                ),
+                if (!androidGlassEnabled) ...[
+                  const SizedBox(height: 12),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(20),
+                    child: const AspectRatio(
+                      aspectRatio: 2.05,
+                      child: AuthHeroArt(),
                     ),
                   ),
-                  const Spacer(),
-                  IconButton(
-                    tooltip: '连接设置',
-                    onPressed: busy ? null : settings,
-                    icon: const Icon(Icons.tune_rounded),
-                  ),
                 ],
-              ),
-              const SizedBox(height: 12),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(20),
-                child: AspectRatio(
-                  aspectRatio: 2.05,
-                  child: const AuthHeroArt(),
+                SizedBox(height: androidGlassEnabled ? 9 : 18),
+                Text(
+                  register ? '创建工作空间' : '连接你的设备',
+                  style: TextStyle(
+                    fontSize: androidGlassEnabled ? 22 : 27,
+                    fontWeight: FontWeight.w700,
+                    color: ink,
+                    letterSpacing: -.8,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 18),
-              Text(
-                register ? '创建工作空间' : '连接你的设备',
-                style: const TextStyle(
-                  fontSize: 27,
-                  fontWeight: FontWeight.w700,
-                  color: ink,
-                  letterSpacing: -.8,
+                const SizedBox(height: 3),
+                const Text(
+                  '远程桌面与游戏串流',
+                  style: TextStyle(fontSize: 13, color: muted),
                 ),
-              ),
-              const SizedBox(height: 3),
-              const Text(
-                '远程桌面与游戏串流',
-                style: TextStyle(fontSize: 13, color: muted),
-              ),
-              const SizedBox(height: 14),
-              Panel(
-                AutofillGroup(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      SegmentedButton<bool>(
-                        segments: const [
-                          ButtonSegment(value: false, label: Text('登录')),
-                          ButtonSegment(value: true, label: Text('注册')),
-                        ],
-                        selected: {register},
-                        showSelectedIcon: false,
-                        onSelectionChanged: busy
-                            ? null
-                            : (v) => switchMode(v.single),
-                      ),
-                      const SizedBox(height: 21),
-                      TextField(
-                        controller: user,
-                        onChanged: register
-                            ? (_) => setState(() {
-                                code.clear();
-                                error = codeNotice = '';
-                              })
-                            : null,
-                        enabled: !busy,
-                        autofillHints: const [AutofillHints.username],
-                        keyboardType: TextInputType.emailAddress,
-                        autocorrect: false,
-                        decoration: const InputDecoration(
-                          labelText: '邮箱',
-                          prefixIcon: Icon(Icons.alternate_email_rounded),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      TextField(
-                        controller: pass,
-                        enabled: !busy,
-                        autofillHints: [
-                          register
-                              ? AutofillHints.newPassword
-                              : AutofillHints.password,
-                        ],
-                        obscureText: !visible,
-                        enableSuggestions: false,
-                        autocorrect: false,
-                        onSubmitted: (_) => submit(),
-                        decoration: InputDecoration(
-                          labelText: '密码',
-                          prefixIcon: const Icon(Icons.lock_outline_rounded),
-                          suffixIcon: IconButton(
-                            tooltip: visible ? '隐藏密码' : '显示密码',
-                            icon: Icon(
-                              visible
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                            ),
-                            onPressed: () => setState(() => visible = !visible),
+                const SizedBox(height: 14),
+                Panel(
+                  padding: androidGlassEnabled
+                      ? EdgeInsets.zero
+                      : const EdgeInsets.all(18),
+                  AutofillGroup(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        if (androidGlassEnabled)
+                          AndroidGlassTabs(
+                            key: const Key('android-auth-tabs'),
+                            labels: const ['登录', '注册'],
+                            selected: register ? 1 : 0,
+                            onSelected: busy ? null : (i) => switchMode(i == 1),
+                          )
+                        else
+                          SegmentedButton<bool>(
+                            segments: const [
+                              ButtonSegment(value: false, label: Text('登录')),
+                              ButtonSegment(value: true, label: Text('注册')),
+                            ],
+                            selected: {register},
+                            showSelectedIcon: false,
+                            onSelectionChanged: busy
+                                ? null
+                                : (v) => switchMode(v.single),
                           ),
-                        ),
-                      ),
-                      if (register) ...[
-                        const SizedBox(height: 12),
+                        SizedBox(height: androidGlassEnabled ? 10 : 21),
                         TextField(
-                          controller: invite,
-                          decoration: const InputDecoration(
-                            labelText: '邀请码（如服务端要求）',
-                          ),
-                        ),
-                      ],
-                      if (register && loadingInstance)
-                        const LinearProgressIndicator(),
-                      if (register && !loadingInstance && instance == null)
-                        TextButton(
-                          onPressed: checkRegistration,
-                          child: const Text('重新读取注册设置'),
-                        ),
-                      if (register && requiresCode) ...[
-                        const SizedBox(height: 12),
-                        TextField(
-                          controller: code,
+                          controller: user,
+                          onChanged: register
+                              ? (_) => setState(() {
+                                  code.clear();
+                                  error = codeNotice = '';
+                                })
+                              : null,
                           enabled: !busy,
-                          autofillHints: const [AutofillHints.oneTimeCode],
-                          keyboardType: TextInputType.number,
-                          inputFormatters: [
-                            FilteringTextInputFormatter.digitsOnly,
-                            LengthLimitingTextInputFormatter(6),
+                          autofillHints: const [AutofillHints.username],
+                          keyboardType: TextInputType.emailAddress,
+                          autocorrect: false,
+                          decoration: const InputDecoration(
+                            labelText: '邮箱',
+                            prefixIcon: Icon(Icons.alternate_email_rounded),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: pass,
+                          enabled: !busy,
+                          autofillHints: [
+                            register
+                                ? AutofillHints.newPassword
+                                : AutofillHints.password,
                           ],
+                          obscureText: !visible,
+                          enableSuggestions: false,
+                          autocorrect: false,
+                          onSubmitted: (_) => submit(),
                           decoration: InputDecoration(
-                            labelText: '邮箱验证码',
-                            hintText: '6 位数字',
-                            suffixIcon: TextButton(
-                              onPressed:
-                                  busy ||
-                                      sending.contains(destination) ||
-                                      remaining.containsKey(destination)
-                                  ? null
-                                  : sendCode,
-                              child: Text(
-                                sending.contains(destination)
-                                    ? '发送中…'
-                                    : remaining.containsKey(destination)
-                                    ? '${remaining[destination]} 秒后重发'
-                                    : '获取验证码',
+                            labelText: '密码',
+                            prefixIcon: const Icon(Icons.lock_outline_rounded),
+                            suffixIcon: IconButton(
+                              tooltip: visible ? '隐藏密码' : '显示密码',
+                              icon: Icon(
+                                visible
+                                    ? Icons.visibility_off_outlined
+                                    : Icons.visibility_outlined,
+                              ),
+                              onPressed: () =>
+                                  setState(() => visible = !visible),
+                            ),
+                          ),
+                        ),
+                        if (register) ...[
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: invite,
+                            decoration: const InputDecoration(
+                              labelText: '邀请码（如服务端要求）',
+                            ),
+                          ),
+                        ],
+                        if (register && loadingInstance)
+                          const LinearProgressIndicator(),
+                        if (register && !loadingInstance && instance == null)
+                          TextButton(
+                            onPressed: checkRegistration,
+                            child: const Text('重新读取注册设置'),
+                          ),
+                        if (register && requiresCode) ...[
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: code,
+                            enabled: !busy,
+                            autofillHints: const [AutofillHints.oneTimeCode],
+                            keyboardType: TextInputType.number,
+                            inputFormatters: [
+                              FilteringTextInputFormatter.digitsOnly,
+                              LengthLimitingTextInputFormatter(6),
+                            ],
+                            decoration: InputDecoration(
+                              labelText: '邮箱验证码',
+                              hintText: '6 位数字',
+                              suffixIcon: TextButton(
+                                onPressed:
+                                    busy ||
+                                        sending.contains(destination) ||
+                                        remaining.containsKey(destination)
+                                    ? null
+                                    : sendCode,
+                                child: Text(
+                                  sending.contains(destination)
+                                      ? '发送中…'
+                                      : remaining.containsKey(destination)
+                                      ? '${remaining[destination]} 秒后重发'
+                                      : '获取验证码',
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        if (codeNotice.isNotEmpty)
-                          Semantics(liveRegion: true, child: Text(codeNotice)),
-                      ],
-                      if (error.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 12),
-                          child: Text(
-                            error,
-                            style: const TextStyle(color: accentInk),
+                          if (codeNotice.isNotEmpty)
+                            Semantics(
+                              liveRegion: true,
+                              child: Text(codeNotice),
+                            ),
+                        ],
+                        if (error.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: Text(
+                              error,
+                              style: const TextStyle(color: accentInk),
+                            ),
                           ),
-                        ),
-                      const SizedBox(height: 19),
-                      FilledButton.icon(
-                        onPressed: busy || (register && !registrationReady)
-                            ? null
-                            : submit,
-                        label: Text(
-                          busy
-                              ? '正在连接…'
-                              : register
-                              ? '注册并登录'
-                              : '登录',
-                        ),
-                        icon: busy
-                            ? const SizedBox.square(
-                                dimension: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
+                        const SizedBox(height: 19),
+                        FilledButton.icon(
+                          onPressed: busy || (register && !registrationReady)
+                              ? null
+                              : submit,
+                          label: Text(
+                            busy
+                                ? '正在连接…'
+                                : register
+                                ? '注册并登录'
+                                : '登录',
+                          ),
+                          icon: busy
+                              ? const SizedBox.square(
+                                  dimension: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.arrow_forward_rounded,
+                                  size: 18,
                                 ),
-                              )
-                            : const Icon(Icons.arrow_forward_rounded, size: 18),
-                      ),
-                    ],
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              TextButton.icon(
-                onPressed: busy ? null : settings,
-                icon: const Icon(Icons.dns_outlined, size: 16),
-                label: Text(
-                  Uri.tryParse(endpoint.text)?.host.isNotEmpty == true
-                      ? Uri.parse(endpoint.text).host
-                      : '配置控制服务地址',
+                const SizedBox(height: 16),
+                TextButton.icon(
+                  onPressed: busy ? null : settings,
+                  icon: const Icon(Icons.dns_outlined, size: 16),
+                  label: Text(
+                    Uri.tryParse(endpoint.text)?.host.isNotEmpty == true
+                        ? Uri.parse(endpoint.text).host
+                        : '配置控制服务地址',
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub mod client;
+pub mod drop_gate;
+pub mod drop_handoff;
 mod geometry;
 mod host;
 #[cfg(target_os = "macos")]
@@ -14,8 +16,11 @@ pub mod surface_io;
 pub mod windows;
 
 pub use geometry::{map_point, MappedPoint, Viewport};
-pub use host::{Grants, Host, WindowScope};
-pub use protocol::{Binding, ChangeEvent, Command, ControlError, Reply, Request, Snapshot};
+pub use host::{BackgroundAccess, Grants, Host, WindowScope};
+pub use protocol::{
+    BackgroundAction, Binding, ChangeEvent, Command, ControlError, KeyAction, MouseButton, Reply,
+    Request, Snapshot, WindowInput,
+};
 
 pub const CHANNEL: &str = "rd.seamless.v1";
 pub const VERSION: u8 = 1;
@@ -126,6 +131,24 @@ pub trait WindowBackend {
         _frame: &protocol::FrameHeader,
         _point: MappedPoint,
         _action: &protocol::BackgroundAction,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
+    /// Type into the text field selected by an earlier `background(Press)`.
+    /// The lease is revalidated; no video frame stamp is involved.
+    fn key_in_window(
+        &mut self,
+        _window: &NativeWindow,
+        _lease: u64,
+        _action: &protocol::KeyAction,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported)
+    }
+    /// Direct OS-level mouse/keyboard/IME input targeting a bound window.
+    fn window_input(
+        &mut self,
+        _window: &NativeWindow,
+        _event: &protocol::WindowInput,
     ) -> Result<(), BackendError> {
         Err(BackendError::Unsupported)
     }

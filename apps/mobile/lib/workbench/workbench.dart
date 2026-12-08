@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../shell/android_glass.dart';
+import '../shell/flat_art.dart' show KiteMark;
 import 'editor.dart';
 import 'gamepad.dart';
 import 'layout.dart';
@@ -108,6 +111,8 @@ class _WorkbenchState extends State<StreamWorkbench>
   final activeHid = <int>{};
   LayoutBook book = LayoutBook.initial;
   bool padShown = false, keysShown = false, hud = true, haptics = true;
+  bool showStatus = true;
+  Offset? toolsFraction;
   bool suspended = false, editorOpen = false;
   int practiceCount = 0, localVersion = 0;
   String lastAction = '';
@@ -365,27 +370,34 @@ class _WorkbenchState extends State<StreamWorkbench>
     disabledColor: Colors.white24,
     icon: Icon(icon, size: 19),
   );
-  Widget _glass(Widget child, {double radius = 30}) => ClipRRect(
-    borderRadius: BorderRadius.circular(radius),
-    child: BackdropFilter(
-      filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: const Color(0xb028282c),
-          borderRadius: BorderRadius.circular(radius),
-          border: Border.all(color: Colors.white.withValues(alpha: .16)),
+  Widget _glass(Widget child, {double radius = 30}) {
+    if (androidGlassEnabled) {
+      return AndroidGlassSurface(radius: radius, dark: true, child: child);
+    }
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: const Color(0xb028282c),
+            borderRadius: BorderRadius.circular(radius),
+            border: Border.all(color: Colors.white.withValues(alpha: .16)),
+          ),
+          child: child,
         ),
-        child: child,
       ),
-    ),
-  );
+    );
+  }
 
   Future<void> _settings() async {
     _release();
-    await showModalBottomSheet<void>(
+    final result = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xfff8f5f2),
+      backgroundColor: androidGlassEnabled
+          ? const Color(0xfff8f8fe)
+          : const Color(0xfff8f5f2),
       builder: (context) => ListenableBuilder(
         listenable: settingsChanges,
         builder: (context, _) {
@@ -422,6 +434,52 @@ class _WorkbenchState extends State<StreamWorkbench>
                     ],
                   ),
                   if (!hasSettings) Text(s.ready ? '当前会话仅可观看' : s.status),
+                  if (!widget.practice)
+                    SwitchListTile(
+                      key: const Key('mobile-status-toggle'),
+                      secondary: const Icon(Icons.monitor_heart_outlined),
+                      title: const Text('显示状态栏'),
+                      subtitle: const Text('只显示连接指标，不拦截触控'),
+                      value: showStatus,
+                      onChanged: (value) {
+                        setState(() => showStatus = value);
+                        settingsChanges.value++;
+                      },
+                    ),
+                  if (!widget.practice && inputEnabled) ...[
+                    _OptionRow('触控方式', [
+                      for (final (mode, label) in [
+                        (TouchMode.direct, '直触'),
+                        (TouchMode.pointer, '指针'),
+                        (TouchMode.fps, 'FPS 视角锁定'),
+                      ])
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: touch.mode == mode,
+                          onSelected: (_) {
+                            touch.reset();
+                            setState(() => touch.mode = mode);
+                            _tactile();
+                            settingsChanges.value++;
+                          },
+                        ),
+                    ]),
+                    ListTile(
+                      leading: const Icon(Icons.dashboard_customize_outlined),
+                      title: const Text('编辑键位'),
+                      onTap: () => Navigator.pop(context, 'edit'),
+                    ),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.keyboard_outlined),
+                      title: const Text('虚拟键位'),
+                      value: keysShown,
+                      onChanged: (_) {
+                        _toggleKeys();
+                        settingsChanges.value++;
+                      },
+                    ),
+                  ],
+
                   if (canControl('quality'))
                     _OptionRow('画质', [
                       for (final item in [
@@ -529,6 +587,15 @@ class _WorkbenchState extends State<StreamWorkbench>
                         },
                       ),
                     ),
+                  if (!widget.practice) ...[
+                    const Divider(),
+                    ListTile(
+                      key: const Key('mobile-session-exit'),
+                      leading: const Icon(Icons.call_end_rounded),
+                      title: const Text('退出工作台'),
+                      onTap: () => Navigator.pop(context, 'exit'),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -536,6 +603,17 @@ class _WorkbenchState extends State<StreamWorkbench>
         },
       ),
     );
+    if (!mounted) return;
+    switch (result) {
+      case 'edit':
+        await _edit();
+      case 'exit':
+        if (widget.onExit case final exit?) {
+          exit();
+        } else {
+          await Navigator.maybePop(context);
+        }
+    }
   }
 
   Widget _canvas() => LayoutBuilder(
@@ -694,166 +772,162 @@ class _WorkbenchState extends State<StreamWorkbench>
     _tactile();
   }
 
-  Widget _top() => LayoutBuilder(
-    builder: (context, box) {
-      final tiny = box.maxWidth < 420;
-      final separateReadings = box.maxWidth < 600;
-      final toolbar = Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Flexible(
-            child: _glass(
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _tool(
-                    Icons.arrow_back_ios_new_rounded,
-                    '退出工作台',
-                    widget.onExit ?? () => Navigator.maybePop(context),
-                  ),
-                  if (hud) ...[
-                    Container(width: 1, height: 20, color: Colors.white24),
-                    const SizedBox(width: 10),
-                    Flexible(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            widget.deviceName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          if (widget.practice || !s.ready)
-                            Text(
-                              widget.practice ? '本地练习' : s.status,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: _highlight,
-                                fontSize: 10,
-                              ),
-                            ),
-                          if (!widget.practice && !separateReadings)
-                            _StreamReadings(session: s),
-                        ],
+  Widget _practiceTop() => Row(
+    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    children: [
+      Flexible(
+        child: _glass(
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _tool(
+                Icons.arrow_back_ios_new_rounded,
+                '退出工作台',
+                widget.onExit ?? () => Navigator.maybePop(context),
+              ),
+              if (hud) ...[
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        widget.deviceName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
+                      const Text(
+                        '本地练习',
+                        style: TextStyle(color: _highlight, fontSize: 10),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+              ],
+            ],
+          ),
+        ),
+      ),
+      const SizedBox(width: 8),
+      _glass(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (hud) _tool(Icons.tune_rounded, '会话设置', _settings),
+            if (hud) _tool(Icons.dashboard_customize_outlined, '编辑键位', _edit),
+            _tool(
+              hud ? Icons.unfold_less_rounded : Icons.unfold_more_rounded,
+              hud ? '收起面板' : '展开面板',
+              () => setState(() => hud = !hud),
+            ),
+          ],
+        ),
+      ),
+    ],
+  );
+
+  Widget _remoteChrome() => LayoutBuilder(
+    builder: (context, box) {
+      const size = 48.0;
+      const margin = 8.0;
+      final travelX = math.max(0.0, box.maxWidth - size - margin * 2);
+      final topInset = math.min(
+        46.0,
+        math.max(0.0, box.maxHeight - size - margin),
+      );
+      final travelY = math.max(0.0, box.maxHeight - topInset - size - margin);
+      double x() => travelX * (toolsFraction?.dx ?? 1);
+      double y() =>
+          toolsFraction == null ? travelY * .45 : travelY * toolsFraction!.dy;
+      return Stack(
+        children: [
+          if (showStatus)
+            Positioned(
+              left: margin,
+              right: margin,
+              top: 5,
+              child: IgnorePointer(
+                key: const Key('mobile-passive-status'),
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: _glass(
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      child: s.ready
+                          ? _StreamReadings(session: s)
+                          : Text(
+                              s.status,
+                              style: const TextStyle(color: Colors.white),
+                            ),
                     ),
-                    const SizedBox(width: 13),
-                  ],
-                ],
+                    radius: 12,
+                  ),
+                ),
               ),
             ),
-          ),
-          const SizedBox(width: 8),
-          _glass(
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (hud) ...[
-                  if (box.maxWidth >= 620 && canControl('quality'))
-                    PopupMenuButton<String>(
-                      tooltip: '切换画质',
-                      icon: const Icon(
-                        Icons.high_quality_outlined,
-                        size: 21,
-                        color: Colors.white,
-                      ),
-                      onSelected: (value) => _control(
-                        'quality',
-                        'media.profile.request',
-                        {'preset': value},
-                      ),
-                      itemBuilder: (_) => [
-                        for (final item in [
-                          ('smooth', '流畅'),
-                          ('hd', '高清'),
-                          ('qhd', '超清'),
-                          ('uhd', '原画'),
-                        ])
-                          CheckedPopupMenuItem(
-                            value: item.$1,
-                            checked: s.quality == item.$1,
-                            child: Text(item.$2),
-                          ),
-                      ],
-                    ),
-                  if (box.maxWidth >= 720 &&
-                      canControl('display') &&
-                      s.displays.isNotEmpty)
-                    PopupMenuButton<String>(
-                      tooltip: '切换屏幕',
-                      icon: const Icon(
-                        Icons.desktop_windows_outlined,
-                        size: 18,
-                        color: Colors.white,
-                      ),
-                      onSelected: (id) => _control(
-                        'display',
-                        'display.select',
-                        {'display_id': id},
-                      ),
-                      itemBuilder: (_) => [
-                        for (final entry in s.displays.entries)
-                          CheckedPopupMenuItem(
-                            value: entry.key,
-                            checked: s.displayId == entry.key,
-                            child: Text(entry.value),
-                          ),
-                      ],
-                    ),
-                  if (!tiny && canControl('microphone'))
-                    _tool(
-                      s.microphone ? Icons.mic : Icons.mic_off_outlined,
-                      '麦克风',
-                      canControl('microphone')
-                          ? () => _control('microphone', 'microphone.set', {
-                              'enabled': !s.microphone,
-                            })
-                          : null,
-                      active: s.microphone,
-                    ),
-                  if (hasSettings) _tool(Icons.tune_rounded, '会话设置', _settings),
-                  if (inputEnabled)
-                    _tool(Icons.dashboard_customize_outlined, '编辑键位', _edit),
-                ],
-                _tool(
-                  hud ? Icons.unfold_less_rounded : Icons.unfold_more_rounded,
-                  hud ? '收起面板' : '展开面板',
-                  () => setState(() => hud = !hud),
-                ),
-              ],
-            ),
-          ),
-        ],
-      );
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          toolbar,
-          if (hud && !widget.practice && separateReadings)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: _glass(
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  child: _StreamReadings(session: s),
-                ),
-                radius: 12,
+          if (box.maxWidth >= size && box.maxHeight >= size)
+            Positioned(
+              left: margin + x(),
+              top: topInset + y(),
+              width: size,
+              height: size,
+              child: GestureDetector(
+                key: const Key('mobile-floating-launcher'),
+                behavior: HitTestBehavior.opaque,
+                onPanUpdate: (event) => setState(() {
+                  toolsFraction = Offset(
+                    travelX == 0
+                        ? 0
+                        : ((x() + event.delta.dx) / travelX)
+                              .clamp(0.0, 1.0)
+                              .toDouble(),
+                    travelY == 0
+                        ? 0
+                        : ((y() + event.delta.dy) / travelY)
+                              .clamp(0.0, 1.0)
+                              .toDouble(),
+                  );
+                }),
+                child: _floatingControl(),
               ),
             ),
         ],
       );
     },
   );
+
+  Widget _floatingControl() {
+    final button = IconButton(
+      key: const Key('mobile-open-controls'),
+      tooltip: '会话工具（可拖动）',
+      onPressed: _settings,
+      icon: const KiteMark(size: 30),
+    );
+    if (androidGlassEnabled) {
+      return AndroidGlassSurface(
+        radius: 26,
+        dark: true,
+        lens: true,
+        child: Material(type: MaterialType.transparency, child: button),
+      );
+    }
+    return Material(
+      elevation: 4,
+      shape: const CircleBorder(),
+      color: const Color(0xe8242d3d),
+      child: button,
+    );
+  }
 
   Widget _dock() => _glass(
     Padding(
@@ -928,8 +1002,11 @@ class _WorkbenchState extends State<StreamWorkbench>
                 ),
               if (keysShown && inputEnabled)
                 Positioned.fill(top: 48, bottom: 48, child: _deck()),
-              Positioned(left: 12, right: 12, top: 7, child: _top()),
-              if (hud && inputEnabled)
+              if (widget.practice)
+                Positioned(left: 12, right: 12, top: 7, child: _practiceTop())
+              else
+                Positioned.fill(child: _remoteChrome()),
+              if (widget.practice && hud && inputEnabled)
                 Align(
                   alignment: Alignment.bottomCenter,
                   child: Padding(

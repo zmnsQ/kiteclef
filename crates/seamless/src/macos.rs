@@ -34,7 +34,14 @@ extern "C" {
         previous: *mut c_void,
         selected: *mut *mut c_void,
     ) -> NativeResult;
+    fn rd_mac_key(
+        wid: u32,
+        pid: i32,
+        json: *const c_char,
+        selected_field: *mut c_void,
+    ) -> NativeResult;
     fn rd_mac_release_field(field: *mut c_void);
+    fn rd_mac_window_input(wid: u32, pid: i32, json: *const c_char) -> NativeResult;
     fn rd_mac_capture_frame(window: u32, pid: i32, handle: *mut *mut c_void) -> NativeResult;
     fn rd_mac_capture_stop(handle: *mut c_void) -> i32;
     fn rd_mac_free(bytes: *mut c_void);
@@ -70,8 +77,9 @@ impl Drop for NativeResult {
 }
 
 struct SelectedField {
-    frame: crate::protocol::FrameHeader,
-    point: crate::MappedPoint,
+    // Bound to the attachment lease, not to a video frame: refreshing the
+    // picture must not invalidate the caret between two keystrokes.
+    lease: u64,
     handle: ptr::NonNull<c_void>,
 }
 impl Drop for SelectedField {
@@ -120,7 +128,7 @@ impl MacBackend {
         let previous = self
             .fields
             .get(&window.id)
-            .filter(|field| &field.frame == frame && field.point == point)
+            .filter(|field| field.lease == frame.lease)
             .map_or(ptr::null_mut(), |field| field.handle.as_ptr());
         if matches!(action, crate::protocol::BackgroundAction::SetText { .. }) && previous.is_null()
         {
@@ -146,12 +154,33 @@ impl MacBackend {
             self.fields.insert(
                 window.id,
                 SelectedField {
-                    frame: frame.clone(),
-                    point,
+                    lease: frame.lease,
                     handle,
                 },
             );
         }
+        Ok(())
+    }
+    /// Insert into the field armed by a prior in-window click. The lease is
+    /// revalidated here; the host also revalidates the binding on every request.
+    pub fn key_in_window(
+        &mut self,
+        window: &crate::NativeWindow,
+        lease: u64,
+        action: &crate::protocol::KeyAction,
+    ) -> Result<(), BackendError> {
+        let (wid, pid) = self.address(window.id)?;
+        if pid as u32 != window.pid {
+            return Err(BackendError::NotFound);
+        }
+        let field = self
+            .fields
+            .get(&window.id)
+            .filter(|field| field.lease == lease)
+            .ok_or_else(|| BackendError::Failed("请先在窗口中点击目标文本框".into()))?;
+        let payload = CString::new(serde_json::json!({"action":action}).to_string())
+            .map_err(|_| BackendError::Unsupported)?;
+        unsafe { rd_mac_key(wid, pid, payload.as_ptr(), field.handle.as_ptr()) }.check()?;
         Ok(())
     }
     /// Eligible ordinary windows for authenticated, view-only app selection.
@@ -226,6 +255,22 @@ impl WindowBackend for MacBackend {
             Operation::Close => (5, 0, 0),
         };
         unsafe { rd_mac_window(op, window, pid, a, b, ptr::null()) }
+            .check()
+            .map(|_| ())
+    }
+
+    fn window_input(
+        &mut self,
+        window: &NativeWindow,
+        event: &crate::protocol::WindowInput,
+    ) -> Result<(), BackendError> {
+        let (wid, pid) = self.address(window.id)?;
+        if pid as u32 != window.pid {
+            return Err(BackendError::NotFound);
+        }
+        let payload = CString::new(serde_json::to_string(event).map_err(|_| BackendError::Unsupported)?)
+            .map_err(|_| BackendError::Unsupported)?;
+        unsafe { rd_mac_window_input(wid, pid, payload.as_ptr()) }
             .check()
             .map(|_| ())
     }

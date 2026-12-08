@@ -1,0 +1,21 @@
+string(TOLOWER "${CMAKE_INSTALL_CONFIG_NAME}" rd_encoder_config)
+if(rd_encoder_config MATCHES "^(release|profile)$")
+  set(rd_python [===[@Python3_EXECUTABLE@]===])
+  set(rd_exe [===[@RD_WIN_FFMPEG_EXE@]===])
+  set(rd_sha [===[@RD_WIN_FFMPEG_SHA256@]===])
+  set(rd_notices [===[@RD_WIN_FFMPEG_NOTICES@]===])
+  if(NOT EXISTS "${rd_python}" OR NOT EXISTS "${rd_exe}" OR
+     "${rd_sha}" STREQUAL "" OR NOT IS_DIRECTORY "${rd_notices}")
+    message(FATAL_ERROR "Windows runtime bundle requires Python3 and the approved FFmpeg executable, SHA-256, and notices. See docs/windows-encoder-packaging.md.")
+  endif()
+  execute_process(
+    COMMAND "${rd_python}" [===[@RD_REPO@/scripts/stage-windows-encoder.py]===]
+      --arch "@RD_WIN_FFMPEG_ARCH@"
+      --bundle "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}"
+      --ffmpeg "${rd_exe}" --sha256 "${rd_sha}" --notices "${rd_notices}"
+    RESULT_VARIABLE rd_encoder_result
+  )
+  if(NOT "${rd_encoder_result}" STREQUAL "0")
+    message(FATAL_ERROR "Windows runtime bundle refused: the FFmpeg staging step failed (${rd_encoder_result}).")
+  endif()
+endif()

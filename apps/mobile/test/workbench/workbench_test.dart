@@ -94,7 +94,7 @@ void main() {
     },
   );
   testWidgets(
-    'live measurements refresh, wrap and collapse on a narrow screen',
+    'live passive measurements refresh and can be toggled on a narrow screen',
     (t) async {
       t.view.devicePixelRatio = 1;
       t.view.physicalSize = const Size(500, 300);
@@ -132,15 +132,21 @@ void main() {
         '解码 0.7 ms',
       ];
       for (final label in readings) {
-        expect(find.text(label).hitTestable(), findsOneWidget);
+        expect(find.text(label), findsOneWidget);
+        expect(find.text(label).hitTestable(), findsNothing);
       }
-      await t.tap(find.byTooltip('收起面板'));
-      await t.pump();
+      await t.tap(find.byKey(const Key('mobile-open-controls')));
+      await t.pumpAndSettle();
+      final toggle = find.byKey(const Key('mobile-status-toggle'));
+      await t.tap(toggle);
+      await t.pumpAndSettle();
       for (final label in readings) {
         expect(find.text(label), findsNothing);
       }
-      await t.tap(find.byTooltip('展开面板'));
-      await t.pump();
+      await t.tap(toggle);
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('关闭设置'));
+      await t.pumpAndSettle();
       expect(find.text('解码 0.7 ms'), findsOneWidget);
 
       await update(
@@ -208,8 +214,14 @@ void main() {
         expect(find.text(reading), findsOneWidget);
       }
       expect(find.byTooltip('虚拟手柄'), findsNothing);
-      expect(find.byTooltip('直触模式'), findsOneWidget);
-      await t.tap(find.byTooltip('虚拟键位'));
+      expect(find.byTooltip('直触模式'), findsNothing);
+      await t.tap(find.byKey(const Key('mobile-open-controls')));
+      await t.pumpAndSettle();
+      expect(find.text('直触'), findsOneWidget);
+      await t.ensureVisible(find.text('虚拟键位'));
+      await t.tap(find.text('虚拟键位'));
+      await t.pumpAndSettle();
+      Navigator.of(t.element(find.text('虚拟键位'))).pop();
       await t.pumpAndSettle();
       expect(find.byKey(const Key('pad-A')), findsNothing);
     },
@@ -226,7 +238,7 @@ void main() {
       ),
     );
     await t.pumpWidget(view({'microphone', 'clipboard.write'}));
-    await t.tap(find.byTooltip('会话设置'));
+    await t.tap(find.byKey(const Key('mobile-open-controls')));
     await t.pumpAndSettle();
     expect(find.text('麦克风'), findsOneWidget);
     expect(find.text('发送本机剪贴板'), findsOneWidget);

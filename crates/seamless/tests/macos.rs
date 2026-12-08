@@ -1,7 +1,7 @@
 #![cfg(target_os = "macos")]
 use rd_seamless::{
-    macos::MacBackend, AppTarget, BackendError, Binding, Bounds, Frame, Grants, Host, NativeWindow,
-    Operation, WindowBackend, WindowScope,
+    macos::MacBackend, AppTarget, BackendError, BackgroundAccess, Binding, Bounds, Frame, Grants,
+    Host, NativeWindow, Operation, WindowBackend, WindowScope,
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -376,6 +376,8 @@ fn protocol_attaches_maps_and_detaches_an_occluded_fixture_window() {
         capture: true,
         control: true,
         launch_catalog: Default::default(),
+        background: BackgroundAccess::Allowlist,
+        background_control: true,
     };
     let mut backend = MacBackend::default();
     assert_eq!(f.cmd("cover"), "ok");

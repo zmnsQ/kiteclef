@@ -38,7 +38,7 @@ const wireShapes = {
   'Rotate':
       r'''{"type":"object","additionalProperties":false,"properties":{"new_public_key":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"challenge_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"old_proof":{"type":"string","pattern":"^[A-Za-z0-9_-]{86}$"},"new_proof":{"type":"string","pattern":"^[A-Za-z0-9_-]{86}$"}},"required":["new_public_key","challenge_id","old_proof","new_proof"]}''',
   'SocketAuth':
-      r'''{"type":"object","additionalProperties":false,"properties":{"challenge_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"proof":{"type":"string","pattern":"^[A-Za-z0-9_-]{86}$"}},"required":["challenge_id","proof"]}''',
+      r'''{"type":"object","additionalProperties":false,"properties":{"challenge_id":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},"proof":{"type":"string","pattern":"^[A-Za-z0-9_-]{86}$"},"legacy_android_name":{"type":"string","minLength":1,"maxLength":64}},"required":["challenge_id","proof"]}''',
   'SocketTicket':
       r'''{"type":"object","additionalProperties":false,"properties":{"ticket":{"type":"string","pattern":"^[A-Za-z0-9_-]{43}$"},"expires_at":{"type":"string","pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}},"required":["ticket","expires_at"]}''',
   'AclEntry':

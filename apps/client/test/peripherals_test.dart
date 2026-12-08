@@ -137,6 +137,43 @@ void main() {
     },
   );
   testWidgets(
+    'local binding states allow eligible devices and keep release available',
+    (t) async {
+      final d = _UsbController();
+      final data = inventory(
+        local: [
+          device('可绑定的设备', bus: '1-1'),
+          device('已绑定的设备', bus: '1-2'),
+          device('不可绑定的设备', bus: '1-3'),
+          device('等待收回的设备', bus: '1-4'),
+        ],
+        remote: [],
+        drivers: true,
+      );
+      (data['local'] as Map)['export_binding'] = {
+        '1-1': 'can_bind',
+        '1-2': 'bound',
+        '1-3': 'unavailable',
+        '1-4': 'unavailable',
+      };
+      data['offered'] = ['1-4'];
+      d.sessions['first'] = data;
+      await _show(t, d);
+      for (final label in ['可由筝序绑定', '本机已绑定', '本机驱动不可绑定']) {
+        expect(find.text(label), findsOneWidget);
+      }
+      final offers = t.widgetList<TextButton>(
+        find.widgetWithText(TextButton, '共享给对方'),
+      );
+      expect(offers.map((button) => button.onPressed != null), [true, true, false]);
+      final release = t.widget<TextButton>(
+        find.widgetWithText(TextButton, '收回共享'),
+      );
+      expect(release.onPressed, isNotNull);
+      await t.pumpWidget(const SizedBox.shrink());
+    },
+  );
+  testWidgets(
     'mount uses the selected offer and a pending request or a completed mount can be released',
     (t) async {
       final d = _UsbController();
@@ -168,13 +205,13 @@ void main() {
         'bus_id': '1-2',
         'expected_offer': token,
       });
-      expect(find.text('已挂载'), findsOneWidget);
+      expect(find.text('已挂载 · 对端 → 本机'), findsOneWidget);
       await t.tap(find.text('安全卸载'));
       await t.pumpAndSettle();
       final stops = d.calls.where((v) => v.method == 'usb.unmount');
       expect(stops, hasLength(2));
       expect(stops.last.params, {'bus_id': '1-2'});
-      expect(find.text('已挂载'), findsNothing);
+      expect(find.text('已挂载 · 对端 → 本机'), findsNothing);
       await t.pumpWidget(const SizedBox.shrink());
     },
   );

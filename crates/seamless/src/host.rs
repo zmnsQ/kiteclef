@@ -4,13 +4,22 @@ use crate::{
     NativeWindow, Operation, Reply, Request, Snapshot, WindowBackend, WindowInfo, WindowState,
     VERSION,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowScope {
     AllWindows,
     Applications(BTreeSet<String>),
+}
+
+/// How background (accessibility) actions are authorized for an attached window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundAccess {
+    /// Legacy explicit per-application allowlist.
+    Allowlist,
+    /// The current window binding plus this session's control grant.
+    BoundWindow,
 }
 
 /// The application creates a Host only after local approval and peer authentication.
@@ -21,6 +30,9 @@ pub struct Grants {
     pub capture: bool,
     pub control: bool,
     pub launch_catalog: BTreeMap<String, AppTarget>,
+    pub background: BackgroundAccess,
+    /// Explicit host-policy permission for background window operations.
+    pub background_control: bool,
 }
 impl Grants {
     fn includes(&self, app: &str) -> bool {
@@ -43,6 +55,8 @@ pub struct Host<B: WindowBackend> {
     grants: Grants,
     background_apps: BTreeSet<String>,
     windows: BTreeMap<String, Entry>,
+    /// Host-authoritative selection generation: only a confirmed press arms it.
+    selections: HashMap<(String, u64), u64>,
     sequence: u64,
     revision: u64,
     published: BTreeMap<String, WindowInfo>,
@@ -58,6 +72,7 @@ impl<B: WindowBackend> Host<B> {
             grants,
             background_apps: BTreeSet::new(),
             windows: BTreeMap::new(),
+            selections: HashMap::new(),
             sequence: 0,
             revision: 0,
             published: BTreeMap::new(),
@@ -71,6 +86,16 @@ impl<B: WindowBackend> Host<B> {
     /// window or controlling its geometry alone never grants this permission.
     pub fn set_background_apps(&mut self, apps: BTreeSet<String>) {
         self.background_apps = apps;
+    }
+
+    /// Inspect the native process identity only for a currently attached window.
+    pub fn attached_native(&self, binding: &Binding) -> Option<&NativeWindow> {
+        self.bound(binding).ok().map(|e| &e.native)
+    }
+
+    /// Update live window control permission (e.g. when OS accessibility access changes).
+    pub fn set_control(&mut self, control: bool) {
+        self.grants.control = control;
     }
 
     fn live(&self) -> Result<(), ControlError> {
@@ -289,6 +314,7 @@ impl<B: WindowBackend> Host<B> {
     }
 
     fn forget(&mut self, id: &str) {
+        self.selections.retain(|(window, _), _| window != id);
         if let Some(entry) = self.windows.remove(id) {
             self.backend.release_capture(entry.native.id);
             self.revision = self.revision.saturating_add(1);
@@ -366,6 +392,15 @@ impl<B: WindowBackend> Host<B> {
         self.project_current(frame, viewport, x, y)
     }
 
+    /// Shared policy gate for background window input. `BoundWindow` requires the
+    /// host's explicit, live policy grant; `Allowlist` keeps the legacy per-app list.
+    fn background_permitted(&self, window: &NativeWindow) -> bool {
+        match self.grants.background {
+            BackgroundAccess::Allowlist => self.background_apps.contains(&window.bundle_or_exe),
+            BackgroundAccess::BoundWindow => self.grants.background_control,
+        }
+    }
+
     fn project_current(
         &self,
         frame: &FrameHeader,
@@ -405,6 +440,30 @@ impl<B: WindowBackend> Host<B> {
         }
         if let Command::Detach(binding) = command {
             self.detach(binding)?;
+            return Ok(Success::Applied {});
+        }
+        if let Command::Input {
+            window_id,
+            lease,
+            event,
+        } = command
+        {
+            if !self.grants.capture || !self.grants.control {
+                return Err(ControlError::PermissionDenied);
+            }
+            validate_window_input(event)?;
+            let window = self
+                .bound(&Binding {
+                    window_id: window_id.clone(),
+                    lease: *lease,
+                })?
+                .native
+                .clone();
+            let result = self.backend.window_input(&window, event);
+            if matches!(result, Err(BackendError::NotFound)) {
+                self.forget(window_id);
+            }
+            result?;
             return Ok(Success::Applied {});
         }
         self.refresh()?;
@@ -447,6 +506,7 @@ impl<B: WindowBackend> Host<B> {
                 viewport,
                 x,
                 y,
+                seq,
                 action,
             } => {
                 if !self.grants.capture {
@@ -470,10 +530,46 @@ impl<B: WindowBackend> Host<B> {
                     })?
                     .native
                     .clone();
-                if !self.background_apps.contains(&window.bundle_or_exe) {
+                if !self.background_permitted(&window) {
                     return Err(ControlError::PermissionDenied);
                 }
                 self.backend.background(&window, frame, point, action)?;
+                // Only a confirmed press arms the selection; scroll and other
+                // background actions never authorize subsequent keystrokes.
+                if matches!(action, crate::protocol::BackgroundAction::Press) {
+                    self.selections
+                        .insert((frame.window_id.clone(), frame.lease), *seq);
+                }
+                Ok(Success::Applied {})
+            }
+            Command::Key {
+                window_id,
+                lease,
+                seq,
+                action,
+            } => {
+                if !self.grants.capture {
+                    return Err(ControlError::PermissionDenied);
+                }
+                if let crate::protocol::KeyAction::Type { text } = action {
+                    if text.is_empty() || text.len() > 4096 || text.contains('\0') {
+                        return Err(ControlError::BadRequest);
+                    }
+                }
+                let window = self
+                    .bound(&Binding {
+                        window_id: window_id.clone(),
+                        lease: *lease,
+                    })?
+                    .native
+                    .clone();
+                if !self.background_permitted(&window) {
+                    return Err(ControlError::PermissionDenied);
+                }
+                if self.selections.get(&(window_id.clone(), *lease)) != Some(seq) {
+                    return Err(ControlError::StaleSelection);
+                }
+                self.backend.key_in_window(&window, *lease, action)?;
                 Ok(Success::Applied {})
             }
             Command::MapInput {
@@ -492,7 +588,9 @@ impl<B: WindowBackend> Host<B> {
                 let point = self.project_current(frame, *viewport, *x, *y)?;
                 Ok(Success::Mapped { binding, point })
             }
-            Command::Apps {} | Command::Launch { .. } => unreachable!("handled above"),
+            Command::Apps {} | Command::Launch { .. } | Command::Input { .. } => {
+                unreachable!("handled above")
+            }
         }
     }
 
@@ -542,6 +640,8 @@ impl<B: WindowBackend> Host<B> {
             .expect("bound window");
         entry.binding = None;
         entry.presented = None;
+        self.selections
+            .remove(&(binding.window_id.clone(), binding.lease));
         Ok(())
     }
 
@@ -562,4 +662,52 @@ impl<B: WindowBackend> Drop for Host<B> {
     fn drop(&mut self) {
         self.disconnect();
     }
+}
+
+fn validate_unit(v: f64) -> Result<(), ControlError> {
+    if v.is_finite() && (0.0..=1.0).contains(&v) {
+        Ok(())
+    } else {
+        Err(ControlError::OutsideWindow)
+    }
+}
+
+fn validate_window_input(event: &crate::WindowInput) -> Result<(), ControlError> {
+    use crate::WindowInput;
+    match event {
+        WindowInput::MouseMove { nx, ny } | WindowInput::MouseDrag { nx, ny, .. } => {
+            validate_unit(*nx)?;
+            validate_unit(*ny)?;
+        }
+        WindowInput::MouseDown { nx, ny, clicks, .. }
+        | WindowInput::MouseUp { nx, ny, clicks, .. } => {
+            validate_unit(*nx)?;
+            validate_unit(*ny)?;
+            if *clicks == 0 || *clicks > 8 {
+                return Err(ControlError::BadRequest);
+            }
+        }
+        WindowInput::Scroll { nx, ny, dx, dy, .. } => {
+            validate_unit(*nx)?;
+            validate_unit(*ny)?;
+            if !dx.is_finite()
+                || !dy.is_finite()
+                || !(-2000.0..=2000.0).contains(dx)
+                || !(-2000.0..=2000.0).contains(dy)
+            {
+                return Err(ControlError::BadRequest);
+            }
+        }
+        WindowInput::Key { hid, modifiers, .. } => {
+            if *hid < 4 || *hid > 231 || *modifiers > 0x0f {
+                return Err(ControlError::BadRequest);
+            }
+        }
+        WindowInput::Text { text } => {
+            if text.is_empty() || text.len() > 4096 || text.contains('\0') {
+                return Err(ControlError::BadRequest);
+            }
+        }
+    }
+    Ok(())
 }

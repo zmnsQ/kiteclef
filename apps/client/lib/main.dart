@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:io' show Platform, exit;
 import 'dart:ui' show AppExitResponse, FlutterView;
 
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'state/desk_controller.dart';
+import 'state/session_diagnostics.dart';
 import 'state/tray_bridge.dart';
 import 'state/update_checker.dart';
 import 'state/mac_update.dart';
@@ -30,15 +32,49 @@ import 'ui/permission_onboarding.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (await inputDiagnostic()) exit(0);
-  runApp(
-    DeskApp(
-      permissionOnboarding: true,
-      separateWindow: Platform.isMacOS,
-      ensureWindowsGamepadDriver: Platform.isWindows
-          ? WindowsGamepadDriver.local.ensure
-          : null,
-    ),
+  final app = DeskApp(
+    permissionOnboarding: true,
+    separateWindow: Platform.isMacOS,
+    ensureWindowsGamepadDriver: Platform.isWindows
+        ? WindowsGamepadDriver.local.ensure
+        : null,
   );
+  const enableWindowsUia = bool.fromEnvironment('KITECLEF_QA_WINDOWS_UIA');
+  runApp(
+    Platform.isWindows && enableWindowsUia
+        ? WindowsUiaTestScope(child: app)
+        : app,
+  );
+}
+
+/// Keeps Flutter's semantics tree available in a deliberate Windows QA build.
+/// Production builds do not construct this scope unless explicitly enabled.
+class WindowsUiaTestScope extends StatefulWidget {
+  const WindowsUiaTestScope({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<WindowsUiaTestScope> createState() => _WindowsUiaTestScopeState();
+}
+
+class _WindowsUiaTestScopeState extends State<WindowsUiaTestScope> {
+  late final SemanticsHandle _handle;
+
+  @override
+  void initState() {
+    super.initState();
+    _handle = SemanticsBinding.instance.ensureSemantics();
+  }
+
+  @override
+  void dispose() {
+    _handle.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class DeskApp extends StatefulWidget {
@@ -138,7 +174,7 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
           currentVersion: updater.currentVersion,
           mac: release.supportsMacInstallation ? macUpdate : null,
           sessions: d,
-          hasSession: () => [d, ...d.toolSessions].any(
+          hasSession: () => [d, ...d.toolSessions, ...d.viewerWorkspaces].any(
             (session) =>
                 session.sid != null ||
                 session.invite != null ||
@@ -233,9 +269,11 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
 
   @override
   void didChangeMetrics() {
-    if (!mounted || childViewId == null) return;
-    _watchView(childSession!, childViewId!);
-    setState(() {});
+    if (!mounted) return;
+    if (childViewId != null) _watchView(childSession!, childViewId!);
+    if (childViewId != null || NativeDeviceToolWindows.views.value.isNotEmpty) {
+      setState(() {});
+    }
   }
 
   void _watchView(String id, int viewId) {
@@ -273,6 +311,7 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
 
   void _inlineFallback(String id) {
     if (!mounted || childSession != id || outboundSid != id) return;
+    SessionDiagnostics.local.add(SessionTrace.nativeFallback);
     setState(() {
       failedWindow = id;
       childViewId = null;
@@ -360,6 +399,9 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
       }
       return;
     }
+    final trace = SessionDiagnostics.local;
+    final started = trace.elapsedMs();
+    trace.add(SessionTrace.nativeOpen, attempt: d.sessionAttempt);
     try {
       final view = await windows
           .invokeMethod<int>('open', {
@@ -372,6 +414,7 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
           .timeout(const Duration(seconds: 3));
       if (!mounted || outboundSid != id) return;
       if (view == null || view <= 0) {
+        trace.add(SessionTrace.nativeOpenFailed, reason: 'no_view');
         _inlineFallback(id);
         return;
       }
@@ -384,12 +427,16 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
         failedWindow = null;
         _lastFit = size;
       });
+      trace.add(SessionTrace.nativeOpened, elapsed: trace.elapsedMs() - started);
       _watchView(id, view);
     } on PlatformException {
+      trace.add(SessionTrace.nativeOpenFailed, reason: 'platform_error');
       _inlineFallback(id);
     } on MissingPluginException {
+      trace.add(SessionTrace.nativeOpenFailed, reason: 'missing_plugin');
       _inlineFallback(id);
     } on TimeoutException {
+      trace.add(SessionTrace.nativeOpenFailed, reason: 'timeout');
       _inlineFallback(id);
     }
   }
@@ -498,11 +545,15 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
     }
     if (widget.separateWindow) {
       WidgetsBinding.instance.addObserver(this);
+      NativeDeviceToolWindows.start();
       windows.setMethodCallHandler((call) async {
         if (call.method == 'closeRequested' &&
             call.arguments == d.sid &&
             d.sid != null &&
             !d.isSessionHost) {
+          SessionDiagnostics.local.add(
+            SessionTrace.nativeCloseRequested, attempt: d.sessionAttempt,
+          );
           await d.disconnect();
         }
       });
@@ -648,6 +699,7 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
   void dispose() {
     if (widget.separateWindow) {
       WidgetsBinding.instance.removeObserver(this);
+      NativeDeviceToolWindows.stop();
       _viewDeadline?.cancel();
       _openRetry?.cancel();
       d.removeListener(scheduleWindow);
@@ -671,10 +723,26 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final view = childSession == outboundSid ? childView : null;
-    return ViewAnchor(
-      view: view == null
-          ? null
-          : View(
+    return ValueListenableBuilder<Map<int, (int, WidgetBuilder)>>(
+      valueListenable: NativeDeviceToolWindows.views,
+      child: workspace(),
+      builder: (_, tools, workspace) {
+        final extra = <Widget>[
+          for (final flutterView
+              in WidgetsBinding.instance.platformDispatcher.views)
+            if (tools[flutterView.viewId] case final entry?)
+              View(
+                key: ValueKey(flutterView.viewId),
+                view: flutterView,
+                child: MaterialApp(
+                  theme: deskTheme(),
+                  debugShowCheckedModeBanner: false,
+                  home: Scaffold(body: Builder(builder: entry.$2)),
+                ),
+              ),
+          if (view != null)
+            View(
+              key: ValueKey(view.viewId),
               view: view,
               child: MaterialApp(
                 navigatorKey: viewerNav,
@@ -702,7 +770,12 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
                 ),
               ),
             ),
-      child: workspace(),
+        ];
+        return ViewAnchor(
+          view: ViewCollection(views: extra),
+          child: workspace!,
+        );
+      },
     );
   }
 
@@ -796,6 +869,50 @@ class _DeskAppState extends State<DeskApp> with WidgetsBindingObserver {
                                 mac: macUpdate,
                                 open: openUpdate,
                               ),
+                            ),
+                          ),
+                        if (d.viewerWorkspaces.any((s) => s.sid != null))
+                          SizedBox(
+                            height: 48,
+                            child: ListView(
+                              scrollDirection: Axis.horizontal,
+                              children: [
+                                for (final session in d.viewerWorkspaces)
+                                  if (session.sid != null)
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          TextButton.icon(
+                                            icon: const Icon(
+                                              Icons.desktop_windows,
+                                              size: 16,
+                                            ),
+                                            label: Text(session.visitorName),
+                                            onPressed: () => unawaited(
+                                              openViewerWorkspace(
+                                                context,
+                                                session,
+                                              ),
+                                            ),
+                                          ),
+                                          if (Platform.isWindows)
+                                            TextButton(
+                                              onPressed: () => unawaited(
+                                                openViewerWorkspace(
+                                                  context,
+                                                  session,
+                                                  inApp: true,
+                                                ),
+                                              ),
+                                              child: const Text('在应用内打开'),
+                                            ),
+                                        ],
+                                      ),
+                                    ),
+                              ],
                             ),
                           ),
                         if (d.toolSessions.any(

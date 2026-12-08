@@ -78,7 +78,7 @@ mod tests {
             assert!(scopes(&["view".into(), item.into()]).is_err());
         }
         assert!(scopes(&["audio".into()]).is_err());
-        assert!(policy(true).automatic(true, false, &limits).is_none());
+        assert!(policy(true).automatic(false, false, &limits).is_none());
         assert!(incoming_patch(&json!({"enabled":true,"auto_scopes":["input"]})).is_err());
         for method in [
             "connect",

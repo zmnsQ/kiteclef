@@ -186,7 +186,7 @@ class RtcSession extends ChangeNotifier {
   bool _peerTelemetry = false;
   bool _peerProjection = false;
   bool get _offerProjection =>
-      Platform.isAndroid && host && grants.contains('view');
+      Platform.isAndroid && host && screenExpected && grants.contains('view');
   bool get _projectionNegotiated =>
       _offerProjection &&
       _peerProjection &&
@@ -357,7 +357,8 @@ class RtcSession extends ChangeNotifier {
     }
   }
 
-  bool get awaitingCapture => host && !_hostAcceptSent && !ended;
+  bool get awaitingCapture =>
+      host && screenExpected && !_hostAcceptSent && !ended;
   bool _channels = false,
       _localDescriptionSent = false,
       _verified = false,
@@ -466,7 +467,7 @@ class RtcSession extends ChangeNotifier {
   }
 
   Future<void> start({List<String>? accepted}) async {
-    if (host) {
+    if (host && screenExpected) {
       final expiry = DateTime.parse(invite['payload']['expires_at']);
       final remaining =
           expiry.difference(DateTime.now()) - const Duration(seconds: 1);
@@ -500,34 +501,36 @@ class RtcSession extends ChangeNotifier {
         .listen((_) {}, onError: (Object e) => fail(e.toString()));
     if (host) {
       _format = mobileCaptureFormat(invite['payload']['formats'] as List);
-      _screen = NativeBridge.screenFrames.listen(
-        (bytes) {
-          if (ended) return;
-          if (Platform.isAndroid) _projection.capture(bytes);
-          if (_projection.sending) return;
-          // A static screen can produce just one image before the handshake completes.
-          _latestScreen = bytes;
-          unawaited(_drawScreen());
-        },
-        onError: (Object error) {
-          if (ended) return;
-          if (error is PlatformException && error.code == 'share_ended') {
-            unawaited(finish('系统已停止屏幕共享', wireReason: 'revoked'));
-          } else {
-            fail('屏幕共享已停止');
-          }
-        },
-      );
-      try {
-        await NativeBridge.startScreenShare();
-      } on PlatformException catch (error) {
-        final declined =
-            error.code == 'share_declined' || error.code == 'share_cancelled';
-        await finish(
-          declined ? '已取消系统屏幕共享' : '系统屏幕共享不可用',
-          wireReason: declined ? 'declined' : 'unsupported',
+      if (screenExpected) {
+        _screen = NativeBridge.screenFrames.listen(
+          (bytes) {
+            if (ended) return;
+            if (Platform.isAndroid) _projection.capture(bytes);
+            if (_projection.sending) return;
+            // A static screen can produce just one image before the handshake completes.
+            _latestScreen = bytes;
+            unawaited(_drawScreen());
+          },
+          onError: (Object error) {
+            if (ended) return;
+            if (error is PlatformException && error.code == 'share_ended') {
+              unawaited(finish('系统已停止屏幕共享', wireReason: 'revoked'));
+            } else {
+              fail('屏幕共享已停止');
+            }
+          },
         );
-        return;
+        try {
+          await NativeBridge.startScreenShare();
+        } on PlatformException catch (error) {
+          final declined =
+              error.code == 'share_declined' || error.code == 'share_cancelled';
+          await finish(
+            declined ? '已取消系统屏幕共享' : '系统屏幕共享不可用',
+            wireReason: declined ? 'declined' : 'unsupported',
+          );
+          return;
+        }
       }
       if (ended) {
         return;
@@ -647,7 +650,12 @@ class RtcSession extends ChangeNotifier {
       case 'session.reject':
         await finish(switch (p['reason']) {
           'expired' => '对端未在有效期内确认',
-          'unsupported' => '对端无法提供本次屏幕共享',
+          'unsupported' =>
+            screenExpected
+                ? '对端无法提供本次屏幕共享'
+                : (invite['payload']['scopes'] as List).contains('terminal')
+                ? '此版本不支持直接打开远程终端，请使用支持独立终端的桌面客户端'
+                : '对端暂不支持此次工具连接',
           'untrusted' => '对端未能验证设备身份',
           _ => '对方已拒绝',
         }, notifyPeer: false);
@@ -1084,8 +1092,8 @@ class RtcSession extends ChangeNotifier {
     if (_offerProjection) {
       _projection.activate(negotiated: _projectionNegotiated);
     }
-    if (host) unawaited(_drawScreen());
-    if (host) {
+    if (host && screenExpected) unawaited(_drawScreen());
+    if (host && screenExpected) {
       status = '正在共享屏幕 · 对端仅可观看';
     } else if (screenExpected) {
       status = '等待对端首帧';
@@ -1367,7 +1375,7 @@ class RtcSession extends ChangeNotifier {
             );
       unawaited(notify.then<void>((_) {}, onError: (Object _) {}));
     }
-    if (host) {
+    if (host && screenExpected) {
       try {
         await NativeBridge.stopScreenShare();
       } catch (_) {}

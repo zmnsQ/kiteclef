@@ -214,6 +214,25 @@ fn remote_updates_do_not_echo_and_metadata_does_not_discard_drag() {
     assert!(m.poll(ms(100)).unwrap().is_empty());
 }
 #[test]
+fn an_intermediate_host_resize_does_not_drop_the_final_user_size() {
+    let log = Rc::new(RefCell::new(Log::default()));
+    let mut m = WindowManager::new(Factory(log.clone()));
+    let mut host = info("A");
+    m.attach(host.clone(), 3).unwrap();
+    geom(&log, "A", area(host.bounds.x, host.bounds.y, 440, 240));
+    assert_eq!(m.poll(ms(1)).unwrap()[0].operation, Operation::Resize { w: 440, h: 240 });
+    geom(&log, "A", area(host.bounds.x, host.bounds.y, 480, 280));
+    assert!(m.poll(ms(10)).unwrap().is_empty());
+    host.bounds.w = 440;
+    host.bounds.h = 240;
+    m.update(host, 3).unwrap();
+    let next = m.poll(ms(41)).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].lease, 3);
+    assert_eq!(next[0].operation, Operation::Resize { w: 480, h: 280 });
+}
+
+#[test]
 fn close_waits_for_remote_removal_and_obeys_closable() {
     let log = Rc::new(RefCell::new(Log::default()));
     let mut m = WindowManager::new(Factory(log.clone()));

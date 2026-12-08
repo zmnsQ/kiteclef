@@ -9,6 +9,7 @@ import 'session/rtc_session.dart';
 import 'shell/account.dart';
 import 'shell/incoming_policy.dart';
 import 'shell/design.dart';
+import 'shell/android_glass.dart';
 import 'shell/devices.dart';
 import 'shell/login.dart';
 import 'shell/session_permissions.dart';
@@ -37,7 +38,7 @@ class RemoteMobile extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
     debugShowCheckedModeBanner: false,
     title: '筝序 · Kiteclef',
-    theme: theme,
+    theme: androidGlassEnabled ? androidGlassTheme(theme) : theme,
     locale: const Locale('zh', 'CN'),
     supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
     localizationsDelegates: GlobalMaterialLocalizations.delegates,
@@ -166,7 +167,7 @@ class _HomeState extends State<MobileHome> {
         throw StateError('请先结束当前设备会话');
       }
       if (!room.terminalAvailable) {
-        throw StateError('当前会话未开通终端。请断开后从设备卡重新申请终端授权。');
+        throw StateError('当前会话未开通终端。请从设备列表打开终端。');
       }
       await _showTerminal(room, dedicated: false);
       return;
@@ -466,205 +467,266 @@ class _HomeState extends State<MobileHome> {
       _profile(),
     ];
     return Scaffold(
-      body: SafeArea(
-        bottom: false,
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 640),
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(22, 16, 16, 12),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text(
-                              '筝序 · Kiteclef',
-                              style: TextStyle(
-                                fontSize: 12,
-                                letterSpacing: .4,
-                                color: muted,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            Text(
-                              titles[tab],
-                              style: const TextStyle(
-                                fontSize: 32,
-                                letterSpacing: -1,
-                                fontWeight: FontWeight.w800,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      if (tab == 0)
-                        IconButton.filledTonal(
-                          tooltip: '刷新设备',
-                          icon: const Icon(Icons.refresh_rounded),
-                          onPressed: () async {
-                            try {
-                              await a.reconnect();
-                              await a.refresh();
-                            } catch (e) {
-                              a.setNotice(friendly(e));
-                            }
-                          },
-                        ),
-                    ],
-                  ),
-                ),
-                if (a.notice.isNotEmpty)
-                  MaterialBanner(
-                    content: Text(a.notice),
-                    actions: [
-                      TextButton(
-                        onPressed: () => a.setNotice(''),
-                        child: const Text('收起'),
-                      ),
-                    ],
-                  ),
-                if (room != null && !room.ended)
-                  Container(
-                    margin: const EdgeInsets.fromLTRB(20, 0, 20, 10),
-                    decoration: BoxDecoration(
-                      color: const Color(0xfffdefeb),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(color: const Color(0xfffbd5cc)),
-                    ),
-                    child: Material(
-                      type: MaterialType.transparency,
-                      child: ListTile(
-                        dense: true,
-                        leading: Icon(
-                          room.host
-                              ? Icons.screen_share_outlined
-                              : Icons.cast_connected_rounded,
-                          color: accent,
-                        ),
-                        title: Text(room.peerName),
-                        subtitle: Text(room.status),
-                        onTap: room.host ? null : () => _work(room: room),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (manager?.hasFileAccess(room) == true)
-                              IconButton(
-                                tooltip: '会话文件传输',
-                                onPressed: () => _openFiles(room),
-                                icon: Badge(
-                                  isLabelVisible: manager!.pendingOffers > 0,
-                                  label: Text('${manager!.pendingOffers}'),
-                                  child: const Icon(Icons.folder_open),
-                                ),
-                              ),
-                            if (room.ready &&
-                                !room.host &&
-                                room.terminalAvailable)
-                              IconButton(
-                                tooltip: '打开远程终端',
-                                icon: const BrandArtwork(
-                                  'nav_terminal',
-                                  size: 24,
-                                ),
-                                onPressed: () =>
-                                    _showTerminal(room, dedicated: false),
-                              ),
-                            if (room.host && room.ready)
-                              IconButton(
-                                tooltip: '管理共享权限',
-                                icon: const BrandArtwork(
-                                  'badge_security',
-                                  size: 26,
-                                ),
-                                onPressed: () => showModalBottomSheet<void>(
-                                  context: context,
-                                  showDragHandle: true,
-                                  builder: (_) => SessionPermissionSheet(room),
-                                ),
-                              ),
-                            TextButton(
-                              onPressed: () => room.finish('已结束会话'),
-                              child: const Text('断开'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                if (room != null && room.ended && tab == 0)
+      body: androidGlassBackdrop(
+        SafeArea(
+          bottom: false,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 640),
+              child: Column(
+                children: [
                   Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Text(
-                      room.status,
-                      style: const TextStyle(color: muted),
+                    padding: androidGlassEnabled
+                        ? const EdgeInsets.fromLTRB(16, 5, 12, 6)
+                        : const EdgeInsets.fromLTRB(22, 16, 16, 12),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              if (androidGlassEnabled)
+                                const Padding(
+                                  padding: EdgeInsets.only(bottom: 4),
+                                  child: Row(
+                                    children: [
+                                      BrandArtwork(
+                                        'kiteclef_logo_mark_alpha',
+                                        size: 17,
+                                      ),
+                                      SizedBox(width: 7),
+                                      Text(
+                                        '筝序 · Kiteclef',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: glassMuted,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: .45,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                )
+                              else
+                                const Text(
+                                  '筝序 · Kiteclef',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    letterSpacing: .4,
+                                    color: muted,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              Text(
+                                titles[tab],
+                                style: TextStyle(
+                                  fontSize: androidGlassEnabled ? 23 : 32,
+                                  letterSpacing: -1,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (tab == 0) _refreshDevicesButton(a),
+                      ],
                     ),
                   ),
-                if (room?.host == true && room!.browser != null && !room.ended)
-                  SizedBox(
-                    width: 1,
-                    height: 1,
-                    child: ExcludeSemantics(
-                      child: WebViewWidget(controller: room.browser!),
+                  if (a.notice.isNotEmpty)
+                    MaterialBanner(
+                      content: Text(a.notice),
+                      actions: [
+                        TextButton(
+                          onPressed: () => a.setNotice(''),
+                          child: const Text('收起'),
+                        ),
+                      ],
                     ),
-                  ),
-                if (room != null &&
-                    room.ready &&
-                    !room.ended &&
-                    room.clipboard != null &&
-                    room.grants.contains(
-                      room.host ? 'clipboard.write' : 'clipboard.read',
-                    ))
-                  ListTile(
-                    dense: true,
-                    title: const Text('对端发来剪贴板文本'),
-                    trailing: TextButton(
-                      onPressed: () async {
-                        await Clipboard.setData(
-                          ClipboardData(text: room.clipboard!),
-                        );
-                        room.clearClipboard();
-                      },
-                      child: const Text('复制到本机'),
+                  if (room != null && !room.ended)
+                    Container(
+                      margin: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                      decoration: BoxDecoration(
+                        color: const Color(0xfffdefeb),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(color: const Color(0xfffbd5cc)),
+                      ),
+                      child: Material(
+                        type: MaterialType.transparency,
+                        child: ListTile(
+                          dense: true,
+                          leading: Icon(
+                            room.host
+                                ? Icons.screen_share_outlined
+                                : Icons.cast_connected_rounded,
+                            color: accent,
+                          ),
+                          title: Text(room.peerName),
+                          subtitle: Text(room.status),
+                          onTap: room.host ? null : () => _work(room: room),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (manager?.hasFileAccess(room) == true)
+                                IconButton(
+                                  tooltip: '会话文件传输',
+                                  onPressed: () => _openFiles(room),
+                                  icon: Badge(
+                                    isLabelVisible: manager!.pendingOffers > 0,
+                                    label: Text('${manager!.pendingOffers}'),
+                                    child: const Icon(Icons.folder_open),
+                                  ),
+                                ),
+                              if (room.ready &&
+                                  !room.host &&
+                                  room.terminalAvailable)
+                                IconButton(
+                                  tooltip: '打开远程终端',
+                                  icon: const BrandArtwork(
+                                    'nav_terminal',
+                                    size: 24,
+                                  ),
+                                  onPressed: () =>
+                                      _showTerminal(room, dedicated: false),
+                                ),
+                              if (room.host && room.ready)
+                                IconButton(
+                                  tooltip: '管理共享权限',
+                                  icon: const BrandArtwork(
+                                    'badge_security',
+                                    size: 26,
+                                  ),
+                                  onPressed: () => showModalBottomSheet<void>(
+                                    context: context,
+                                    showDragHandle: true,
+                                    builder: (_) =>
+                                        SessionPermissionSheet(room),
+                                  ),
+                                ),
+                              TextButton(
+                                onPressed: () => room.finish('已结束会话'),
+                                child: const Text('断开'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
-                Expanded(child: pages[tab]),
-              ],
+                  if (room != null && room.ended && tab == 0)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        room.status,
+                        style: const TextStyle(color: muted),
+                      ),
+                    ),
+                  if (room?.host == true &&
+                      room!.browser != null &&
+                      !room.ended)
+                    SizedBox(
+                      width: 1,
+                      height: 1,
+                      child: ExcludeSemantics(
+                        child: WebViewWidget(controller: room.browser!),
+                      ),
+                    ),
+                  if (room != null &&
+                      room.ready &&
+                      !room.ended &&
+                      room.clipboard != null &&
+                      room.grants.contains(
+                        room.host ? 'clipboard.write' : 'clipboard.read',
+                      ))
+                    ListTile(
+                      dense: true,
+                      title: const Text('对端发来剪贴板文本'),
+                      trailing: TextButton(
+                        onPressed: () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: room.clipboard!),
+                          );
+                          room.clearClipboard();
+                        },
+                        child: const Text('复制到本机'),
+                      ),
+                    ),
+                  Expanded(child: pages[tab]),
+                ],
+              ),
             ),
           ),
         ),
       ),
-      bottomNavigationBar: DecoratedBox(
-        decoration: const BoxDecoration(
-          color: Colors.white,
-          boxShadow: [
-            BoxShadow(
-              color: Color(0x0a101828),
-              blurRadius: 16,
-              offset: Offset(0, -2),
-            ),
-          ],
-        ),
-        child: NavigationBar(
-          height: 69,
-          elevation: 0,
-          backgroundColor: Colors.white,
-          indicatorColor: const Color(0xfffdefeb),
-          selectedIndex: tab,
-          onDestinationSelected: (i) => setState(() => tab = i),
-          destinations: [
-            for (var i = 0; i < titles.length; i++)
-              NavigationDestination(
-                icon: Icon(brandGlyph(navAssets[i]), size: 23),
-                label: titles[i],
+      bottomNavigationBar: androidGlassEnabled
+          ? ColoredBox(
+              color: Colors.white,
+              child: SafeArea(
+                top: false,
+                minimum: EdgeInsets.zero,
+                child: Center(
+                  heightFactor: 1,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 550),
+                    child: AndroidGlassTabs(
+                      key: const Key('android-glass-navigation'),
+                      labels: titles,
+                      icons: navAssets.map(brandGlyph).toList(growable: false),
+                      selected: tab,
+                      onSelected: (i) => setState(() => tab = i),
+                    ),
+                  ),
+                ),
               ),
-          ],
-        ),
-      ),
+            )
+          : DecoratedBox(
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                boxShadow: [
+                  BoxShadow(
+                    color: Color(0x0a101828),
+                    blurRadius: 16,
+                    offset: Offset(0, -2),
+                  ),
+                ],
+              ),
+              child: NavigationBar(
+                height: 69,
+                elevation: 0,
+                backgroundColor: Colors.white,
+                indicatorColor: const Color(0xfffdefeb),
+                selectedIndex: tab,
+                onDestinationSelected: (i) => setState(() => tab = i),
+                destinations: [
+                  for (var i = 0; i < titles.length; i++)
+                    NavigationDestination(
+                      icon: Icon(brandGlyph(navAssets[i]), size: 23),
+                      label: titles[i],
+                    ),
+                ],
+              ),
+            ),
     );
+  }
+
+  Widget _refreshDevicesButton(Account a) {
+    final button = IconButton.filledTonal(
+      tooltip: '刷新设备',
+      style: androidGlassEnabled
+          ? IconButton.styleFrom(
+              backgroundColor: Colors.transparent,
+              minimumSize: const Size(48, 48),
+            )
+          : null,
+      icon: const Icon(Icons.refresh_rounded),
+      onPressed: () async {
+        try {
+          await a.reconnect();
+          await a.refresh();
+        } catch (e) {
+          a.setNotice(friendly(e));
+        }
+      },
+    );
+    return button;
   }
 
   Widget _profile() => ListView(
@@ -722,10 +784,9 @@ class _HomeState extends State<MobileHome> {
           children: [
             ListTile(
               leading: const Glyph(Icons.screen_share_outlined),
-              title: const Text('本机屏幕共享'),
+              title: const Text('接收连接'),
               subtitle: Text(switch (account.incomingMode) {
-                IncomingMode.auto => '同账号直接请求观看，协助码每次询问',
-                IncomingMode.ask => '所有设备每次询问',
+                IncomingMode.auto => '同账号直接连接；协助码需确认',
                 IncomingMode.disabled => '已关闭接收',
               }),
               trailing: PopupMenuButton<IncomingMode>(
@@ -740,11 +801,7 @@ class _HomeState extends State<MobileHome> {
                   }
                 },
                 itemBuilder: (_) => const [
-                  PopupMenuItem(
-                    value: IncomingMode.auto,
-                    child: Text('同账号直接请求观看'),
-                  ),
-                  PopupMenuItem(value: IncomingMode.ask, child: Text('每次询问')),
+                  PopupMenuItem(value: IncomingMode.auto, child: Text('开启接收')),
                   PopupMenuItem(
                     value: IncomingMode.disabled,
                     child: Text('关闭接收'),

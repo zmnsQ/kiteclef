@@ -1,7 +1,14 @@
 //! Private stdin/stdout worker. AppKit and HWND creation live on the main thread.
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(windows)]
+mod native_picker;
+
 #[cfg(any(target_os = "macos", windows))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--seamless-picker")) {
+        return native_picker::run().map_err(Into::into);
+    }
     use rd_seamless::{
         client::{DesktopMapping, NativeWindows, WindowManager},
         protocol::FrameHeader,
@@ -27,34 +34,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let native = NativeWindows::new()?;
     let area = native.work_area()?;
     let mut manager = None;
+    #[cfg(target_os = "macos")]
+    let mut dock_badges = std::collections::BTreeMap::<(String, u64), u32>::new();
+    let mut active_mapping: Option<DesktopMapping> = None;
     let mut out = io::stdout().lock();
     let start = Instant::now();
-    let mut clicks = Vec::<Value>::new();
+    let mut events = Vec::<Value>::new();
     let mut pending = Vec::<Command>::new();
     loop {
         if let Some(m) = manager.as_mut() as Option<&mut WindowManager<NativeWindows>> {
             for intent in m.poll(start.elapsed())? {
                 let command = Command::from(intent);
+                if let Command::Resize {
+                    window_id, lease, ..
+                } = &command
+                {
+                    pending.retain(|older| {
+                        !matches!(older, Command::Resize { window_id: id, lease: l, .. }
+                            if id == window_id && l == lease)
+                    });
+                    // Final sizes cannot disappear while waiting for the next IPC poll.
+                    // There is at most one retained size per attached window.
+                    pending.push(command);
+                    continue;
+                }
                 // WindowManager emits Close only once per lease. Keep it even
                 // during bursts of geometry changes or scroll input.
                 if pending.len() < 32 || matches!(command, Command::Close(_)) {
                     pending.push(command);
                 }
             }
-            #[cfg(target_os = "macos")]
             for (surface, header) in m.presented_surfaces() {
-                while let Some((x, y, viewport, scroll)) = surface.take_content_event() {
-                    if clicks.len() < 32 {
-                        let mut point = json!({"frame":header,"viewport":viewport,"x":x,"y":y});
-                        if scroll != [0., 0.] {
-                            point["scroll"] = json!(scroll);
+                // Drained from one ordered queue: clicks, drags, scrolls and keystrokes
+                // preserve exact user order.
+                let mut saturated = false;
+                for mut item in surface.take_content_events() {
+                    if events.len() >= 96 {
+                        if !saturated {
+                            // Explicit saturation feedback, never silent truncation.
+                            events.push(json!({"kind":"overflow"}));
+                            saturated = true;
                         }
-                        clicks.push(point);
+                        continue;
+                    }
+                    if item["kind"] == "click" {
+                        let viewport =
+                            json!({"x":item["vx"],"y":item["vy"],"w":item["vw"],"h":item["vh"]});
+                        let mut point =
+                            json!({"frame":header,"viewport":viewport,"x":item["x"],"y":item["y"]});
+                        let dx = item["dx"].as_f64().unwrap_or(0.);
+                        let dy = item["dy"].as_f64().unwrap_or(0.);
+                        if dx != 0. || dy != 0. {
+                            point["scroll"] = json!([dx, dy]);
+                        }
+                        events.push(point);
+                    } else {
+                        item["window_id"] = json!(header.window_id);
+                        item["lease"] = json!(header.lease);
+                        events.push(item);
                     }
                 }
             }
         }
-        let (meta, body) = match rx.recv_timeout(Duration::from_millis(12)) {
+        let (meta, body) = match rx.recv_timeout(Duration::from_millis(8)) {
             Ok(v) => v,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break,
@@ -63,24 +105,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let method = meta["op"].as_str().ok_or("invalid operation")?;
             if method == "attach" && manager.is_none() {
                 let info: WindowInfo = serde_json::from_value(meta["window"].clone())?;
-                // Keep the remote window inside the user's actual local work area.
-                let scale = (f64::from(area.w) / f64::from(info.bounds.w.max(1)))
-                    .min(f64::from(area.h) / f64::from(info.bounds.h.max(1)))
+                // Keep the remote window comfortably inside the user's actual local work area.
+                let usable_w = area.w.saturating_sub(48).max(320);
+                let usable_h = area.h.saturating_sub(48).max(240);
+                let scale = (f64::from(usable_w) / f64::from(info.bounds.w.max(1)))
+                    .min(f64::from(usable_h) / f64::from(info.bounds.h.max(1)))
                     .min(1.);
                 let mapping = DesktopMapping::new(
                     (info.bounds.x, info.bounds.y),
-                    (area.x + 20, area.y + 20),
+                    (area.x + 24, area.y + 24),
                     scale,
                 )?;
+                active_mapping = Some(mapping);
                 manager = Some(WindowManager::with_mapping(NativeWindows::new()?, mapping));
             }
             let m = manager.as_mut().ok_or("no attached window")?;
             if method == "poll" {
-                return Ok(
-                    json!({"intents":std::mem::take(&mut pending),"content_presses":std::mem::take(&mut clicks)}),
-                );
+                return Ok(json!({
+                    "intents":std::mem::take(&mut pending),
+                    "content_events":std::mem::take(&mut events),
+                }));
             }
             let b: Binding = serde_json::from_value(meta["binding"].clone())?;
+            // These operations are private helper IPC only. The regular
+            // poll never contains file paths, nor can a peer IPC message arm it.
+            if matches!(
+                method,
+                "arm_local_file_drop" | "cancel_local_file_drop" | "take_local_file_drop"
+            ) {
+                let surface = m.surface(&b.window_id, b.lease)?;
+                return match method {
+                    "arm_local_file_drop" => {
+                        m.presented_stamp(&b.window_id, b.lease)?
+                            .ok_or("no current presented frame")?;
+                        surface.arm_local_file_drop()?;
+                        Ok(json!({"armed":true}))
+                    }
+                    "cancel_local_file_drop" => {
+                        surface.cancel_local_file_drop();
+                        Ok(json!({"armed":false}))
+                    }
+                    _ => Ok(json!({
+                        "binding": b,
+                        "local_paths": surface.take_local_file_drop(),
+                    })),
+                };
+            }
             match method {
                 "attach" | "update" => {
                     let mut win: WindowInfo = serde_json::from_value(meta["window"].clone())?;
@@ -91,13 +161,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("window identity mismatch".into());
                     }
                     if method == "attach" {
+                        if let Some(mapping) = active_mapping {
+                            if let Ok(local) = mapping.to_local(win.bounds) {
+                                let off_x = local.x < area.x
+                                    || local.x + local.w as i32 > area.x + area.w as i32;
+                                let off_y = local.y < area.y
+                                    || local.y + local.h as i32 > area.y + area.h as i32;
+                                if off_x || off_y {
+                                    let step = (m.len() as i32) * 28;
+                                    let clamped = rd_seamless::Bounds {
+                                        x: area.x + 24 + step,
+                                        y: area.y + 24 + step,
+                                        w: local.w.min(area.w.saturating_sub(48).max(320)),
+                                        h: local.h.min(area.h.saturating_sub(48).max(240)),
+                                    };
+                                    if let Ok(remapped) = mapping.to_remote(clamped) {
+                                        win.bounds = remapped;
+                                    }
+                                }
+                            }
+                        }
                         m.attach(win, b.lease)?;
                     } else {
                         m.update(win, b.lease)?;
                     }
+                    #[cfg(target_os = "macos")]
+                    {
+                        let key = (b.window_id.clone(), b.lease);
+                        if let Some(n) = meta["window"]["dock_badge"]
+                            .as_u64()
+                            .filter(|&n| n <= 99_999)
+                        {
+                            dock_badges.insert(key, n as u32);
+                        } else {
+                            dock_badges.remove(&key);
+                        }
+                        // Multiple windows for one app share its one Dock tile.
+                        m.factory()
+                            .set_dock_badge(dock_badges.values().copied().max().unwrap_or(0));
+                    }
                 }
                 "detach" => {
                     m.detach(&b.window_id, b.lease)?;
+                    #[cfg(target_os = "macos")]
+                    {
+                        dock_badges.remove(&(b.window_id.clone(), b.lease));
+                        m.factory()
+                            .set_dock_badge(dock_badges.values().copied().max().unwrap_or(0));
+                    }
                     return Ok(json!({"native_surfaces":m.factory().live_surface_count()}));
                 }
                 "frame" => {
@@ -108,6 +219,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let frame = decode(&stamp, &body)?;
                     m.present_captured(&stamp, &frame)?;
                 }
+                #[cfg(windows)]
+                "activate_desktop" => m.surface(&b.window_id, b.lease)?.activate_desktop(),
                 "map" => {}
                 "inspect" => {}
                 _ => return Err("unsupported operation".into()),

@@ -52,19 +52,39 @@ impl Account {
     /// Serialize across processes as the server consumes a refresh token on use.
     pub async fn rotate(&self) -> Result<(Duration, u64)> {
         let mut locked = self.store.lock(&self.endpoint.server).await?;
-        let session = locked
+        // Bind this rotation to a durable id. Persisting it before the first
+        // send means a lost response, a retry or a process restart all replay
+        // the same key and retrieve the same server-side result instead of
+        // re-consuming the refresh credential.
+        let request_id = match locked.data.session.as_ref() {
+            Some(s) if s.family == self.family => match &s.refresh_request_id {
+                Some(id) => id.clone(),
+                None => {
+                    let id = Uuid::new_v4().to_string();
+                    if let Some(s) = locked.data.session.as_mut() {
+                        s.refresh_request_id = Some(id.clone());
+                    }
+                    locked.save()?;
+                    id
+                }
+            },
+            _ => bail!("EXPIRED: saved login was replaced"),
+        };
+        let refresh_token = locked
             .data
             .session
             .as_ref()
-            .filter(|s| s.family == self.family)
-            .context("EXPIRED: saved login was replaced")?;
+            .context("missing saved session")?
+            .refresh_token
+            .clone();
         let response = self
             .endpoint
-            .request(
+            .request_keyed(
                 Method::POST,
                 "/auth/refresh",
-                Some(&json!({"refresh_token":session.refresh_token})),
+                Some(&json!({"refresh_token":refresh_token})),
                 false,
+                Some(&request_id),
             )
             .await;
         let v = match response {
@@ -74,7 +94,7 @@ impl Account {
                 locked.save()?;
                 return Err(e);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e), // keep the id on disk for a later replay
         };
         let t = Tokens::read(&v, true)?;
         ensure!(
@@ -90,6 +110,7 @@ impl Account {
             .refresh
             .context("invalid refresh response: missing rotated credential")?;
         session.refresh_expires_at = t.refresh_expiry;
+        session.refresh_request_id = None;
         session.revision = session
             .revision
             .checked_add(1)
@@ -230,6 +251,7 @@ impl Node {
             device_name: name.clone(),
             refresh_token,
             refresh_expires_at: t.refresh_expiry,
+            refresh_request_id: None,
         });
         if matches!(grant, GrantKind::RememberDevice) {
             if let Some(token) = v["trust_token"].as_str().filter(|s| !s.is_empty()) {

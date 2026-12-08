@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../core/protocol/mobile_client.dart';
 import 'account.dart';
+import 'android_glass.dart';
 import 'design.dart';
 
 bool isDesktopTarget(Object? platform) =>
@@ -87,6 +88,108 @@ class _DevicesState extends State<DevicesPage> {
     }
   }
 
+  Widget _compactDevice(Json d, bool available) {
+    final platform = d['platform'];
+    final online = d['presence'] == 'online';
+    final desktop = isDesktopTarget(platform);
+    final mobile = _mobileTarget(platform);
+    final primary = available && (desktop || mobile && online);
+    final more = available && online && (desktop || mobile);
+    final id = d['device_id'];
+    final List<Widget> actions = [
+      if (primary)
+        TextButton(
+          key: ValueKey('android-device-primary-$id'),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+          ),
+          onPressed: busy != null ? null : () => act(d),
+          child: Text(
+            busy == id
+                ? '处理中'
+                : !online
+                ? '唤醒设备'
+                : mobile
+                ? '观看屏幕'
+                : '远程控制',
+          ),
+        ),
+      if (more)
+        PopupMenuButton<String>(
+          tooltip: '更多操作',
+          constraints: const BoxConstraints(minWidth: 150),
+          enabled: busy == null,
+          onSelected: (value) => value == 'terminal'
+              ? act(d, terminal: true)
+              : act(d, share: value),
+          itemBuilder: (_) => [
+            if (desktop)
+              const PopupMenuItem(value: 'terminal', child: Text('终端')),
+            const PopupMenuItem(value: 'files', child: Text('请求文件传输')),
+            const PopupMenuItem(value: 'clipboard', child: Text('请求共享剪贴板')),
+          ],
+        ),
+    ];
+    final info = Row(
+      children: [
+        _deviceMark(platform),
+        const SizedBox(width: 9),
+        Expanded(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                d['display_name'],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                '${platformName(platform)}  ·  ${online ? '在线' : '离线'}',
+                style: const TextStyle(fontSize: 12, color: glassMuted),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    return LayoutBuilder(
+      key: ValueKey('android-device-row-$id'),
+      builder: (context, constraints) {
+        final stacked =
+            actions.isNotEmpty &&
+            (constraints.maxWidth < 300 ||
+                MediaQuery.textScalerOf(context).scale(14) > 18);
+        return ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 60),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
+            child: stacked
+                ? Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      info,
+                      Wrap(alignment: WrapAlignment.end, children: actions),
+                    ],
+                  )
+                : Row(
+                    children: [
+                      Expanded(child: info),
+                      ...actions,
+                    ],
+                  ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final a = widget.account,
@@ -109,21 +212,29 @@ class _DevicesState extends State<DevicesPage> {
       },
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+        padding: androidGlassEnabled
+            ? const EdgeInsets.fromLTRB(16, 0, 16, 16)
+            : const EdgeInsets.fromLTRB(20, 4, 20, 24),
         children: [
           Panel(
+            padding: androidGlassEnabled
+                ? const EdgeInsets.symmetric(vertical: 4)
+                : const EdgeInsets.all(18),
             Row(
               children: [
-                const BrandArtwork('nav_devices', size: 48),
-                const SizedBox(width: 14),
+                BrandArtwork(
+                  'nav_devices',
+                  size: androidGlassEnabled ? 30 : 48,
+                ),
+                SizedBox(width: androidGlassEnabled ? 8 : 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         a.name,
-                        style: const TextStyle(
-                          fontSize: 17,
+                        style: TextStyle(
+                          fontSize: androidGlassEnabled ? 15 : 17,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -141,24 +252,38 @@ class _DevicesState extends State<DevicesPage> {
             ),
           ),
           section('我的设备', detail: '$online 台在线'),
-          Row(
-            children: [
-              ChoiceChip(
-                label: Text('全部  ${remote.length}'),
-                selected: !onlyOnline,
-                showCheckmark: false,
-                onSelected: (_) => setState(() => onlyOnline = false),
+          if (androidGlassEnabled)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: SizedBox(
+                width: 184,
+                child: AndroidGlassTabs(
+                  key: const Key('android-device-filter'),
+                  labels: ['全部  ${remote.length}', '在线'],
+                  selected: onlyOnline ? 1 : 0,
+                  onSelected: (i) => setState(() => onlyOnline = i == 1),
+                ),
               ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                label: const Text('在线'),
-                selected: onlyOnline,
-                showCheckmark: false,
-                onSelected: (_) => setState(() => onlyOnline = true),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
+            )
+          else
+            Row(
+              children: [
+                ChoiceChip(
+                  label: Text('全部  ${remote.length}'),
+                  selected: !onlyOnline,
+                  showCheckmark: false,
+                  onSelected: (_) => setState(() => onlyOnline = false),
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: const Text('在线'),
+                  selected: onlyOnline,
+                  showCheckmark: false,
+                  onSelected: (_) => setState(() => onlyOnline = true),
+                ),
+              ],
+            ),
+          SizedBox(height: androidGlassEnabled ? 3 : 12),
           if (rows.isEmpty)
             DeviceCover(
               art: 'empty',
@@ -187,123 +312,132 @@ class _DevicesState extends State<DevicesPage> {
               ),
             ),
           for (final d in rows)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 14),
-              child: Panel(
-                padding: const EdgeInsets.all(8),
-                Column(
-                  children: [
-                    DeviceCover(
-                      platform: d['platform'],
-                      height: 130,
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            StatusPill(
-                              d['presence'] == 'online' ? '在线' : '离线',
-                              online: d['presence'] == 'online',
-                            ),
-                            Text(
-                              d['display_name'],
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 22,
-                                fontWeight: FontWeight.bold,
-                                letterSpacing: -.4,
-                                color: ink,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(8, 9, 4, 2),
-                      child: Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 8,
-                        runSpacing: 2,
-                        children: [
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
+            if (androidGlassEnabled) ...[
+              _compactDevice(d, available),
+              const Divider(height: 1),
+            ] else
+              Padding(
+                padding: EdgeInsets.only(bottom: androidGlassEnabled ? 6 : 14),
+                child: Panel(
+                  padding: const EdgeInsets.all(8),
+                  Column(
+                    children: [
+                      DeviceCover(
+                        platform: d['platform'],
+                        height: 130,
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              _deviceMark(d['platform']),
-                              const SizedBox(width: 6),
+                              StatusPill(
+                                d['presence'] == 'online' ? '在线' : '离线',
+                                online: d['presence'] == 'online',
+                              ),
                               Text(
-                                platformName(d['platform']),
+                                d['display_name'],
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                  color: muted,
-                                  fontWeight: FontWeight.w600,
+                                  fontSize: 22,
+                                  fontWeight: FontWeight.bold,
+                                  letterSpacing: -.4,
+                                  color: ink,
                                 ),
                               ),
                             ],
                           ),
-                          if (available &&
-                              d['presence'] == 'online' &&
-                              (isDesktopTarget(d['platform']) ||
-                                  _mobileTarget(d['platform'])))
-                            PopupMenuButton<String>(
-                              tooltip: '更多共享方式',
-                              enabled: busy == null,
-                              onSelected: (value) => act(d, share: value),
-                              itemBuilder: (_) => const [
-                                PopupMenuItem(
-                                  value: 'files',
-                                  child: Text('请求文件传输'),
-                                ),
-                                PopupMenuItem(
-                                  value: 'clipboard',
-                                  child: Text('请求共享剪贴板'),
-                                ),
-                              ],
-                            ),
-                          if (available &&
-                              d['presence'] == 'online' &&
-                              isDesktopTarget(d['platform']))
-                            TextButton.icon(
-                              onPressed: busy != null
-                                  ? null
-                                  : () => act(d, terminal: true),
-                              icon: const BrandArtwork(
-                                'nav_terminal',
-                                size: 20,
-                              ),
-                              label: const Text('终端'),
-                            ),
-                          if (available &&
-                              (isDesktopTarget(d['platform']) ||
-                                  _mobileTarget(d['platform']) &&
-                                      d['presence'] == 'online'))
-                            FilledButton.icon(
-                              onPressed: busy != null ? null : () => act(d),
-                              icon: Icon(
-                                d['presence'] == 'online'
-                                    ? Icons.arrow_outward_rounded
-                                    : Icons.power_settings_new_rounded,
-                                size: 15,
-                              ),
-                              label: Text(
-                                busy == d['device_id']
-                                    ? '处理中'
-                                    : d['presence'] == 'online'
-                                    ? (_mobileTarget(d['platform'])
-                                          ? '观看屏幕'
-                                          : '远程控制')
-                                    : '唤醒设备',
-                              ),
-                            ),
-                        ],
+                        ),
                       ),
-                    ),
-                  ],
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(8, 9, 4, 2),
+                        child: SizedBox(
+                          width: androidGlassEnabled ? double.infinity : null,
+                          child: Wrap(
+                            alignment: androidGlassEnabled
+                                ? WrapAlignment.start
+                                : WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 8,
+                            runSpacing: androidGlassEnabled ? 6 : 2,
+                            children: [
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _deviceMark(d['platform']),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    platformName(d['platform']),
+                                    style: const TextStyle(
+                                      color: muted,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              if (available &&
+                                  d['presence'] == 'online' &&
+                                  (isDesktopTarget(d['platform']) ||
+                                      _mobileTarget(d['platform'])))
+                                PopupMenuButton<String>(
+                                  tooltip: '更多共享方式',
+                                  enabled: busy == null,
+                                  onSelected: (value) => act(d, share: value),
+                                  itemBuilder: (_) => const [
+                                    PopupMenuItem(
+                                      value: 'files',
+                                      child: Text('请求文件传输'),
+                                    ),
+                                    PopupMenuItem(
+                                      value: 'clipboard',
+                                      child: Text('请求共享剪贴板'),
+                                    ),
+                                  ],
+                                ),
+                              if (available &&
+                                  d['presence'] == 'online' &&
+                                  isDesktopTarget(d['platform']))
+                                TextButton.icon(
+                                  onPressed: busy != null
+                                      ? null
+                                      : () => act(d, terminal: true),
+                                  icon: const BrandArtwork(
+                                    'nav_terminal',
+                                    size: 20,
+                                  ),
+                                  label: const Text('终端'),
+                                ),
+                              if (available &&
+                                  (isDesktopTarget(d['platform']) ||
+                                      _mobileTarget(d['platform']) &&
+                                          d['presence'] == 'online'))
+                                FilledButton.icon(
+                                  onPressed: busy != null ? null : () => act(d),
+                                  icon: Icon(
+                                    d['presence'] == 'online'
+                                        ? Icons.arrow_outward_rounded
+                                        : Icons.power_settings_new_rounded,
+                                    size: 15,
+                                  ),
+                                  label: Text(
+                                    busy == d['device_id']
+                                        ? '处理中'
+                                        : d['presence'] == 'online'
+                                        ? (_mobileTarget(d['platform'])
+                                              ? '观看屏幕'
+                                              : '远程控制')
+                                        : '唤醒设备',
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ),
           if (a.wake != null)
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
@@ -313,9 +447,16 @@ class _DevicesState extends State<DevicesPage> {
             ),
           const SizedBox(height: 8),
           Panel(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            padding: EdgeInsets.symmetric(
+              horizontal: androidGlassEnabled ? 0 : 10,
+              vertical: 4,
+            ),
             ListTile(
-              leading: const BrandArtwork('nav_assist', size: 42),
+              contentPadding: androidGlassEnabled ? EdgeInsets.zero : null,
+              leading: BrandArtwork(
+                'nav_assist',
+                size: androidGlassEnabled ? 26 : 42,
+              ),
               title: const Text('协助其他账号'),
               subtitle: const Text('使用对方的 8 位协助码'),
               trailing: const Icon(Icons.chevron_right_rounded),
@@ -382,28 +523,27 @@ class _AssistanceState extends State<AssistancePage> {
         valid = until > 0,
         raw = valid ? c!['code'] as String : '';
     return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+      padding: androidGlassEnabled
+          ? const EdgeInsets.fromLTRB(16, 0, 16, 16)
+          : const EdgeInsets.fromLTRB(20, 4, 20, 24),
       children: [
-        DeviceCover(
-          art: 'assist',
-          height: 168,
-          child: Padding(
-            padding: const EdgeInsets.all(20),
+        if (androidGlassEnabled)
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 4),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const Icon(Icons.key_outlined, color: muted, size: 20),
                 Text(
                   valid
                       ? '${raw.substring(0, 4)}  ${raw.substring(4)}'
                       : '分享本机屏幕',
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: ink,
-                    fontSize: 28,
-                    fontWeight: FontWeight.bold,
+                    fontSize: valid ? 21 : 17,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
+                const SizedBox(height: 4),
                 Text(
                   valid
                       ? '有效期 ${until ~/ 60} 分 ${until % 60} 秒'
@@ -412,8 +552,38 @@ class _AssistanceState extends State<AssistancePage> {
                 ),
               ],
             ),
+          )
+        else
+          DeviceCover(
+            art: 'assist',
+            height: 168,
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Icon(Icons.key_outlined, color: muted, size: 20),
+                  Text(
+                    valid
+                        ? '${raw.substring(0, 4)}  ${raw.substring(4)}'
+                        : '分享本机屏幕',
+                    style: const TextStyle(
+                      color: ink,
+                      fontSize: 28,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  Text(
+                    valid
+                        ? '有效期 ${until ~/ 60} 分 ${until % 60} 秒'
+                        : '对方输入协助码后，你可以允许或拒绝。',
+                    style: const TextStyle(color: muted, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ),
         const SizedBox(height: 10),
         Row(
           children: [
@@ -436,6 +606,9 @@ class _AssistanceState extends State<AssistancePage> {
         ),
         section('连接伙伴设备'),
         Panel(
+          padding: androidGlassEnabled
+              ? EdgeInsets.zero
+              : const EdgeInsets.all(18),
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -447,7 +620,10 @@ class _AssistanceState extends State<AssistancePage> {
                   LengthLimitingTextInputFormatter(8),
                 ],
                 onChanged: (_) => setState(() {}),
-                style: const TextStyle(fontSize: 24, letterSpacing: 4),
+                style: TextStyle(
+                  fontSize: androidGlassEnabled ? 17 : 24,
+                  letterSpacing: androidGlassEnabled ? 2 : 4,
+                ),
                 decoration: const InputDecoration(
                   labelText: '对方的 8 位协助码',
                   labelStyle: TextStyle(fontSize: 14, letterSpacing: 0),

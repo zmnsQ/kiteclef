@@ -1,7 +1,7 @@
 use super::{invalid, valid_frame, valid_info, LocalEvents, LocalWindow, WindowFactory};
 use crate::{BackendError, Bounds, Frame, WindowInfo, WindowState};
 use std::{
-    ffi::{c_char, c_void, CString},
+    ffi::{c_char, c_void, CStr, CString},
     marker::PhantomData,
     ptr::NonNull,
     rc::Rc,
@@ -35,6 +35,7 @@ extern "C" {
     fn rd_client_mac_number(handle: *mut c_void) -> u64;
     fn rd_client_mac_ready() -> bool;
     fn rd_client_mac_pump();
+    fn rd_client_mac_set_dock_badge(count: u32);
     fn rd_client_mac_create(
         title: *const c_char,
         b: Rect,
@@ -58,6 +59,11 @@ extern "C" {
     ) -> bool;
     fn rd_client_mac_request_close(handle: *mut c_void);
     fn rd_client_mac_take_click(handle: *mut c_void, values: *mut f64) -> bool;
+    fn rd_client_mac_arm_local_file_drop(handle: *mut c_void) -> bool;
+    fn rd_client_mac_cancel_local_file_drop(handle: *mut c_void);
+    fn rd_client_mac_take_local_file_drop(handle: *mut c_void) -> *mut c_char;
+    fn rd_client_mac_take_events(handle: *mut c_void) -> *mut c_char;
+    fn rd_client_mac_free_string(s: *mut c_char);
     fn rd_client_mac_viewport(handle: *mut c_void, values: *mut f64) -> bool;
     fn rd_client_mac_events(handle: *mut c_void) -> Events;
     fn rd_client_mac_set_local_bounds(handle: *mut c_void, b: Rect);
@@ -77,6 +83,10 @@ fn state(s: &WindowState) -> u32 {
 pub struct NativeWindows(PhantomData<Rc<()>>);
 pub struct NativeWindow(NonNull<c_void>);
 impl NativeWindows {
+    /// AppKit main-thread worker, no change in accessory/fallback mode.
+    pub fn set_dock_badge(&self, count: u32) {
+        unsafe { rd_client_mac_set_dock_badge(count) };
+    }
     /// Counts native seamless windows on this AppKit desktop for lifecycle diagnostics.
     pub fn live_surface_count(&self) -> usize {
         unsafe { rd_client_mac_surface_count() }
@@ -221,6 +231,40 @@ impl NativeWindow {
             },
             [v[6], v[7]],
         ))
+    }
+    /// Clicks and keystrokes in the exact order the native view produced them.
+    pub fn arm_local_file_drop(&self) -> Result<(), BackendError> {
+        if unsafe { rd_client_mac_arm_local_file_drop(self.0.as_ptr()) } {
+            Ok(())
+        } else {
+            Err(invalid("no live native surface"))
+        }
+    }
+
+    pub fn cancel_local_file_drop(&self) {
+        unsafe { rd_client_mac_cancel_local_file_drop(self.0.as_ptr()) }
+    }
+
+    pub fn take_local_file_drop(&self) -> Option<Vec<String>> {
+        let raw = unsafe { rd_client_mac_take_local_file_drop(self.0.as_ptr()) };
+        if raw.is_null() {
+            return None;
+        }
+        let parsed = unsafe { serde_json::from_slice(CStr::from_ptr(raw).to_bytes()) };
+        unsafe { rd_client_mac_free_string(raw) };
+        parsed.ok()
+    }
+
+    pub fn take_content_events(&self) -> Vec<serde_json::Value> {
+        unsafe {
+            let p = rd_client_mac_take_events(self.0.as_ptr());
+            if p.is_null() {
+                return Vec::new();
+            }
+            let json = CStr::from_ptr(p).to_string_lossy().into_owned();
+            rd_client_mac_free_string(p);
+            serde_json::from_str(&json).unwrap_or_default()
+        }
     }
     /// RGB at the center of the window's rendered client area, for display diagnostics.
     pub fn center_pixel(&self) -> Result<[u8; 3], BackendError> {

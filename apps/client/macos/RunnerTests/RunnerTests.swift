@@ -22,8 +22,22 @@ struct RunnerTests {
     button.performClick(nil)
     #expect(!window.isVisible)
     #expect(!closed.received)
+    #expect(NSApp.delegate?.applicationShouldTerminateAfterLastWindowClosed?(NSApp) == false)
     _ = NSApp.delegate?.applicationShouldHandleReopen?(NSApp, hasVisibleWindows: false)
     #expect(window.isVisible)
+  }
+
+  @Test @MainActor
+  func disablesCloseToTrayAllowsTerminationAfterLastWindowClosed() throws {
+    let defaults = UserDefaults.standard
+    let domain = UserDefaults.argumentDomain
+    let previous = defaults.volatileDomain(forName: domain)
+    var forced = previous
+    forced["KiteclefCloseToTray"] = false
+    defaults.setVolatileDomain(forced, forName: domain)
+    defer { defaults.setVolatileDomain(previous, forName: domain) }
+
+    #expect(NSApp.delegate?.applicationShouldTerminateAfterLastWindowClosed?(NSApp) == true)
   }
 }
 

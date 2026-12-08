@@ -35,6 +35,41 @@ export function recommendation({
   return { cards: [], label: "" };
 }
 
+const releaseBase = "https://github.com/zmnsQ/kiteclef/releases/";
+const requiredAssets = ["macos", "windows-x64", "windows-arm64", "android", "sha256"];
+
+export function applyRelease(doc, release) {
+  if (typeof release?.tag !== "string" || !/^v(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})$/.test(release?.tag) ||
+      !release.assets) return false;
+  const prefix = releaseBase + "download/" + release.tag + "/";
+  const valid = (key) => typeof release.assets[key] === "string" &&
+    release.assets[key].startsWith(prefix) &&
+    /^[A-Za-z0-9._-]+$/.test(release.assets[key].slice(prefix.length));
+  if (!requiredAssets.every(valid)) return false;
+  for (const link of doc.querySelectorAll("[data-release-asset]")) {
+    const key = link.dataset.releaseAsset;
+    link.classList.toggle("release-asset-unavailable", !valid(key));
+    if (valid(key)) link.href = release.assets[key];
+    else link.removeAttribute("href");
+  }
+  for (const badge of doc.querySelectorAll("[data-release-version]")) {
+    badge.textContent = release.tag;
+  }
+  const ctaBadge = doc.querySelector(".button-version");
+  if (!ctaBadge.hidden) ctaBadge.textContent = release.tag;
+  doc.querySelector(".release-link").href = releaseBase + "tag/" + release.tag;
+  return true;
+}
+
+async function loadRelease() {
+  try {
+    const response = await fetch("/web/release", { credentials: "omit" });
+    if (response.ok) applyRelease(document, await response.json());
+  } catch {
+    // The pinned, internally consistent release remains usable offline.
+  }
+}
+
 async function highlight() {
   const ua = navigator.userAgentData;
   let hints = {};
@@ -110,5 +145,6 @@ if (typeof document !== "undefined") {
   } else {
     enableMenu();
     highlight();
+    loadRelease();
   }
 }

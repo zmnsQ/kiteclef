@@ -58,18 +58,21 @@ void main() {
         room.update(() => room.ready = true);
         await tester.pumpAndSettle();
         final desktop = platform == 'windows';
-        expect(find.byTooltip('虚拟键位'), desktop ? findsOneWidget : findsNothing);
-        expect(find.byTooltip('麦克风'), desktop ? findsOneWidget : findsNothing);
         expect(find.byTooltip('虚拟手柄'), findsNothing);
+        expect(find.byTooltip('虚拟键位'), findsNothing);
+        expect(find.byTooltip('麦克风'), findsNothing);
+        await tester.tap(find.byKey(const Key('mobile-open-controls')));
+        await tester.pumpAndSettle();
+        expect(find.text('虚拟键位'), desktop ? findsOneWidget : findsNothing);
+        expect(find.text('麦克风'), desktop ? findsOneWidget : findsNothing);
         room.update(() {
           room.grants.removeAll({'audio', 'input'});
           room.grants.add('file.write');
         });
         await tester.pumpAndSettle();
-        expect(find.byTooltip('麦克风'), findsNothing);
-        expect(find.byTooltip('虚拟键位'), findsNothing);
-        await tester.tap(find.byTooltip('会话设置'));
-        await tester.pumpAndSettle();
+        expect(find.text('麦克风'), findsNothing);
+        expect(find.text('虚拟键位'), findsNothing);
+        await tester.ensureVisible(find.text('文件传输'));
         await tester.tap(find.text('文件传输'));
         await tester.pumpAndSettle();
         expect(find.text('对端设备 · 文件传输'), findsOneWidget);

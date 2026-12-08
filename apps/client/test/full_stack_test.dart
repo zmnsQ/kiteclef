@@ -592,7 +592,7 @@ void main() {
       );
       expect(
         find.descendant(
-          of: find.byKey(const Key('hud-toggle')),
+          of: find.byKey(const Key('hud-metrics')),
           matching: find.textContaining('LAN'),
         ),
         findsOneWidget,
@@ -670,7 +670,7 @@ void main() {
         'complete',
       );
       if (find.byKey(const Key('disconnect')).evaluate().isEmpty) {
-        await tester.tap(find.byKey(const Key('hud-toggle')));
+        await tester.tap(find.byKey(const Key('session-open-controls')));
         await tester.pump();
       }
       final disconnect = find.byKey(const Key('disconnect')).hitTestable();
@@ -724,6 +724,39 @@ void main() {
         for (final end in [viewer, host]) {
           await end.event('session.closed', (p) => p['sid'] == wsid);
         }
+      }
+
+      // Start a real data-only USB session and issue runtime RPCs after ready.
+      // The earlier desktop exerciseUsb call independently covers legacy view.
+      final previousTools =
+          (await host.call('incoming.get'))['account_capabilities']
+              as List<dynamic>;
+      await host.call('incoming.set', {
+        'account_capabilities': [...previousTools, 'usb'],
+      });
+      final usbSession = await viewer.call('connect', {
+        'peer_id': hi['device_id'],
+        'capability': 'usb',
+        'scopes': ['usb'],
+      });
+      final usbSid = usbSession['sid'] as String;
+      bool signedUsbSession(Obj p) => p['sid'] == usbSid;
+      for (final end in [host, viewer]) {
+        final ready = await end.event('session.ready', signedUsbSession);
+        expect(ready['scopes'], ['usb']);
+        expect(ready['extensions'], ['usb']);
+        final rpc = workbenchRpc(end, usbSid);
+        expect((await rpc('usb.status'))['remote'], isEmpty);
+        await rpc('usb.refresh');
+        expect((await rpc('usb.status'))['local']['devices'], isNotEmpty);
+      }
+      await host.call('incoming.set', {'account_capabilities': previousTools});
+      for (final end in [host, viewer]) {
+        await end.event('session.closed', signedUsbSession);
+        await expectLater(
+          workbenchRpc(end, usbSid)('usb.status'),
+          throwsA(isA<RpcFailure>()),
+        );
       }
 
       final desk = await workbench();

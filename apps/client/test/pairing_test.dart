@@ -62,6 +62,8 @@ class PairDesk extends DeskController {
     String? grantId,
     String? capability,
     String? platform,
+    Future<bool> Function()? confirmHandoff,
+    Future<void> Function()? onHandoffStarted,
   }) async {
     attempts.add({
       'device': device,

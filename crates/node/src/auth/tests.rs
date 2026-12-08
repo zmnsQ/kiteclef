@@ -389,3 +389,47 @@ async fn slow_startup_restore_yields_to_guest_and_preserves_the_account() -> Res
     close(&mut restarted).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn lost_refresh_response_replays_across_process_restart() -> Result<()> {
+    let mock = Mock::start()?;
+    let temp = tempdir()?;
+    let server = format!("{}/v1", mock.1);
+    let p = json!({"server":server,"email":"owner@example.test","password":"fixture-password"});
+    let id;
+    {
+        let mut n = node(temp.path());
+        n.rpc("account.register", &p).await?;
+
+        // The server consumes the token and rotates, but the response is lost.
+        mock.state(json!({"lose_refresh_response": true})).await?;
+        assert!(n.rpc("auth.restore", &p).await.is_err());
+
+        // The request identity is persisted before the send, so it survives a
+        // process restart and is reused rather than replaying the old token.
+        let saved: Value = serde_json::from_slice(&std::fs::read(
+            temp.path().join("identity/auth-v1/desktop")
+                .join(format!("{}.json", rd_identity::sha256_hex(server.as_bytes()))),
+        )?)?;
+        id = saved["session"]["refresh_request_id"].as_str().context("missing request id")?.to_owned();
+        assert!(!id.is_empty());
+
+        // Same process retry retrieves the same rotation result.
+        let first = n.rpc("auth.restore", &p).await?;
+        assert_eq!(first["restored"], true);
+        close(&mut n).await;
+    }
+
+    // A fresh process over the same store restores with the persisted id.
+    let state = mock.state(json!({})).await?;
+    let keys = state["refresh_keys"].as_array().context("refresh keys")?;
+    assert!(keys.len() >= 2, "expected a lost attempt and a replay, got {keys:?}");
+    assert!(keys.iter().all(|k| k.as_str() == Some(id.as_str())), "request id changed: {keys:?}");
+    assert!(state["resends"].as_u64().unwrap_or(0) >= 1, "no idempotent replay occurred");
+
+    let mut restarted = node(temp.path());
+    let me = restarted.rpc("auth.restore", &p).await?;
+    assert_eq!(me["restored"], true);
+    close(&mut restarted).await;
+    Ok(())
+}

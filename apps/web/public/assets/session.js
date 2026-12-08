@@ -88,14 +88,30 @@ const ice = (sdp) => ({
   mid: sdp.match(/^a=group:BUNDLE (\S+)/m)?.[1],
   ufrag: sdp.match(/^a=ice-ufrag:(\S+)/m)?.[1],
 });
+// Some hosts release a native capture process before sending signed close.
+export const PEER_CLOSE_GRACE_MS = 1800;
+export const WINDOW_CHANNEL = "rd.seamless.v1";
+export const WINDOW_MAX_CHUNK = 12 * 1024;
+export function validWindowGrant(scopes, granted) {
+  return Array.isArray(granted) && granted.includes("seamless") &&
+    granted.length <= scopes.length && new Set(granted).size === granted.length &&
+    granted.every(scope => scopes.includes(scope));
+}
+const onlyData = sdp => {
+  const media = sdp.split(/\r?\n/).filter(line => line.startsWith("m="));
+  insist(media.length === 1 && /^m=application [1-9][0-9]* (?:UDP\/DTLS\/SCTP|TCP\/DTLS\/SCTP|DTLS\/SCTP) /.test(media[0]),
+    "应用窗口会话只允许数据通道", "identity");
+};
 export class Session {
-  constructor(api, signals, device, video, events) {
+  constructor(api, signals, device, video, events, { seamless = false, windowInput = false } = {}) {
     Object.assign(this, {
       api,
       signals,
       device,
       video,
       events,
+      seamless,
+      windowInput,
       sid: id(),
       epoch: 0,
       motionX: 0,
@@ -110,7 +126,9 @@ export class Session {
       inbound: Promise.resolve(),
       outbound: Promise.resolve(),
       queued: 0,
-      stream: new MediaStream(),
+      stream: seamless ? null : new MediaStream(),
+      earlyWindow: [],
+      earlyWindowBytes: 0,
     });
   }
   async start(grant) {
@@ -120,9 +138,16 @@ export class Session {
       grant || this.device.account_id === this.api.tokens.account_id,
       "跨账号连接需要协助码",
     );
+    if (this.seamless) insist(
+      !grant && this.device.account_id === this.api.tokens.account_id &&
+      ["macos", "windows"].includes(this.device.platform),
+      "应用窗口只允许同账号 Mac 或 Windows 设备", "unsupported",
+    );
+    insist(!this.windowInput || (this.seamless && this.device.platform === "macos"),
+      "此平台不能进行按画面校验的应用窗口操作", "unsupported");
     await pin(this.api.tokens.account_id, this.device);
     if (this.ended) return;
-    this.scopes = ["view", "audio", "input"].filter(
+    this.scopes = this.seamless ? (this.windowInput ? ["seamless", "input"] : ["seamless"]) : ["view", "audio", "input"].filter(
       (s) => !grant || grant.scopes.includes(s),
     );
     if (grant)
@@ -132,7 +157,7 @@ export class Session {
           Date.parse(grant.expires_at) > Date.now(),
         "协助授权无效",
       );
-    insist(this.scopes.includes("view"), "未获画面权限");
+    insist(this.scopes.includes(this.seamless ? "seamless" : "view"), "未获画面权限");
     this.deadline = setTimeout(() => {
       if (!this.acceptHash && Date.now() >= this.expires) this.end("expired", "邀请已过期");
       else this.end("transport", this.selectIds.size ? "等待远端首帧超时" : "等待对端超时");
@@ -145,7 +170,7 @@ export class Session {
       "session.invite",
       {
         mode: "builtin.rtc",
-        formats,
+        formats: this.seamless ? [] : formats,
         scopes: this.scopes,
         expires_at,
         ...(grant ? { grant_id: grant.grant_id } : {}),
@@ -238,7 +263,8 @@ export class Session {
           expires <= Date.now() + 3600000 &&
           p.mode === "builtin.rtc" &&
           Array.isArray(p.granted) &&
-          p.granted.includes("view") &&
+          p.granted.includes(this.seamless ? "seamless" : "view") &&
+          (!this.seamless || validWindowGrant(this.scopes, p.granted)) &&
           p.granted.every((s) => this.scopes.includes(s)),
         "对端授权无效",
       );
@@ -248,7 +274,7 @@ export class Session {
         expires - Date.now(),
       );
       this.grants = p.granted;
-      this.canInput = this.grants.includes("input");
+      this.canInput = !this.seamless && this.grants.includes("input");
       this.acceptHash = await frameHash(f);
       this.events.stage("正在建立加密连接");
       return this.offer();
@@ -262,6 +288,7 @@ export class Session {
           fingerprint(p.sdp) === p.fingerprint_sha256,
         "应答或媒体证书无效", "identity",
       );
+      if (this.seamless) onlyData(p.sdp);
       this.remoteFP = p.fingerprint_sha256;
       this.remoteTransport = ice(p.sdp);
       this.answerHash = await frameHash(f);
@@ -317,23 +344,31 @@ export class Session {
       bundlePolicy: "max-bundle",
     }));
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed") this.transportLost("媒体连接失败");
+      if (pc !== this.pc || this.ended) return;
+      if (pc.connectionState === "failed") {
+        this.transportLost(this.active ? "媒体连接已中断" : "新会话未建立媒体连接，请重新连接");
+      }
     };
+    if (this.seamless) pc.ondatachannel = ({ channel }) => channel.close();
     pc.ontrack = (e) => {
+      if (this.seamless) return this.fail(Error("应用窗口不得接收屏幕媒体"));
       if (
         e.track.kind === "video" ||
         (e.track.kind === "audio" && this.grants.includes("audio"))
       )
         this.stream.addTrack(e.track);
     };
-    const vt = pc.addTransceiver("video", { direction: "recvonly" });
-    const codecs = globalThis.RTCRtpReceiver?.getCapabilities?.(
-      "video",
-    )?.codecs?.filter((c) => c.mimeType.toLowerCase() === "video/h264");
-    if (codecs?.length) vt.setCodecPreferences?.(codecs);
-    if (this.grants.includes("audio"))
-      pc.addTransceiver("audio", { direction: "recvonly" });
-    for (const label of ["rd.ctrl.v1", "rd.motion.v1", "rd.file.v1"]) {
+    if (!this.seamless) {
+      const vt = pc.addTransceiver("video", { direction: "recvonly" });
+      const codecs = globalThis.RTCRtpReceiver?.getCapabilities?.(
+        "video",
+      )?.codecs?.filter((c) => c.mimeType.toLowerCase() === "video/h264");
+      if (codecs?.length) vt.setCodecPreferences?.(codecs);
+      if (this.grants.includes("audio"))
+        pc.addTransceiver("audio", { direction: "recvonly" });
+    }
+    const labels = this.seamless ? ["rd.ctrl.v1", WINDOW_CHANNEL] : ["rd.ctrl.v1", "rd.motion.v1", "rd.file.v1"];
+    for (const label of labels) {
       const ch = pc.createDataChannel(
         label,
         label === "rd.motion.v1" ? { ordered: false, maxRetransmits: 0 } : {},
@@ -341,7 +376,13 @@ export class Session {
       this.channels.set(label, ch);
       ch.onopen = () => this.secure().catch((e) => this.fail(e));
       ch.onclose = () => this.transportLost("媒体通道已断开");
-      if (label === "rd.ctrl.v1")
+      if (label === WINDOW_CHANNEL) {
+        ch.binaryType = "arraybuffer";
+        ch.onmessage = ({ data }) => {
+          try { this.windowData(data); }
+          catch (err) { this.fail(err); }
+        };
+      } else if (label === "rd.ctrl.v1")
         ch.onmessage = (e) => {
           try {
             this.data(e.data);
@@ -361,6 +402,7 @@ export class Session {
     await pc.setLocalDescription(offer);
     if (this.ended) return;
     const sdp = pc.localDescription.sdp;
+    if (this.seamless) onlyData(sdp);
     this.localTransport = ice(sdp);
     await this.send(
       "rtc.offer",
@@ -388,7 +430,7 @@ export class Session {
       this.ended ||
       this.verifying ||
       !this.answerHash ||
-      this.channels.size !== 3 ||
+      this.channels.size !== (this.seamless ? 2 : 3) ||
       [...this.channels.values()].some((c) => c.readyState !== "open")
     )
       return;
@@ -414,8 +456,8 @@ export class Session {
     this.wire("session.ready", {
       answer_hash: this.answerHash,
       profile_requests: false,
-      live_permissions: true,
-      extensions: ["media.telemetry"],
+      live_permissions: !this.seamless,
+      extensions: this.seamless ? [WINDOW_CHANNEL] : ["media.telemetry"],
     });
     if (this.earlyReady) this.acceptReady(this.earlyReady);
   }
@@ -424,10 +466,41 @@ export class Session {
       !this.peerReady && p.answer_hash === this.answerHash,
       "会话确认摘要无效", "identity",
     );
+    if (this.seamless) {
+      insist(Array.isArray(p.extensions) && p.extensions.includes(WINDOW_CHANNEL),
+        "被控端没有确认独立应用窗口能力", "unsupported");
+      this.peerReady = true;
+      this.active = true;
+      clearTimeout(this.deadline);
+      this.events.windowReady(this.grants);
+      for (const part of this.earlyWindow.splice(0)) this.events.windowData(part);
+      this.earlyWindowBytes = 0;
+      return;
+    }
     this.peerReady = true;
     this.livePermissions = p.live_permissions === true;
     this.telemetryAllowed =
       Array.isArray(p.extensions) && p.extensions.includes("media.telemetry");
+  }
+  windowData(raw) {
+    if (this.ended || this.transportTimer) return;
+    if (Date.now() >= this.expires) return this.end("expired", "应用窗口授权已到期");
+    insist(raw instanceof ArrayBuffer && raw.byteLength > 0 && raw.byteLength <= WINDOW_MAX_CHUNK,
+      "无效的应用窗口数据");
+    if (this.active) return this.events.windowData(raw);
+    // SCTP channels can deliver out of order relative to each other. Hold at most
+    // one initial state record, render nothing until authenticated bilateral ready.
+    this.earlyWindowBytes += raw.byteLength;
+    insist(this.earlyWindowBytes <= 96 * 1024 + 8, "未确认的应用窗口数据过多");
+    this.earlyWindow.push(raw);
+  }
+  sendWindow(raw) {
+    const ch = this.channels.get(WINDOW_CHANNEL);
+    insist(this.seamless && this.active && this.secured && this.peerReady && !this.ended &&
+      !this.transportTimer && Date.now() < this.expires && ch?.readyState === "open" &&
+      ch.bufferedAmount <= 96 * 1024 && raw instanceof Uint8Array &&
+      raw.byteLength > 0 && raw.byteLength <= WINDOW_MAX_CHUNK, "应用窗口连接不可用");
+    ch.send(raw);
   }
   data(raw) {
     if (this.ended || this.transportTimer || typeof raw !== "string" || raw.length > 65536) return;
@@ -435,6 +508,7 @@ export class Session {
       p = f.payload;
     if (f.v !== 1 || f.sid !== this.sid) return;
     if (f.type === "media.telemetry") {
+      if (this.seamless) return;
       if (
         this.active &&
         this.telemetryAllowed &&
@@ -465,6 +539,7 @@ export class Session {
       return;
     }
     insist(this.secured && this.peerReady, "媒体会话尚未确认");
+    if (this.seamless) return; // Never enter the desktop media path.
     if (f.type === "media.select") {
       insist(
         p && Object.keys(p).length === 1 && this.invitedFormats.has(canonical(p.format)),
@@ -543,6 +618,7 @@ export class Session {
   }
   move(dx, dy) {
     if (
+      this.seamless ||
       !this.active ||
       this.ended ||
       !this.canInput ||
@@ -561,6 +637,7 @@ export class Session {
   }
   input(type, payload) {
     if (
+      this.seamless ||
       !this.active ||
       this.ended ||
       !this.canInput ||
@@ -602,8 +679,11 @@ export class Session {
   transportLost(message) {
     if (this.ended || this.transportTimer) return;
     this.active = false;
-    // A signed close can arrive on the signaling socket just after SCTP closes.
-    this.transportTimer = setTimeout(() => this.end("transport", message), 500);
+    if (this.seamless) this.events.windowLost();
+    // SCTP/ICE can close before the host finishes stopping native capture.
+    // Keep the signaling receiver alive for an authenticated close; a genuine
+    // media failure still ends after a bounded delay and never reconnects itself.
+    this.transportTimer = setTimeout(() => this.end("transport", message), PEER_CLOSE_GRACE_MS);
   }
   fail(error) {
     this.end(error.reason ?? "transport", error.message);
@@ -627,9 +707,15 @@ export class Session {
     clearInterval(this.statsTimer);
     clearTimeout(this.deadline);
     clearTimeout(this.expiryTimer);
-    for (const track of this.stream.getTracks()) track.stop();
-    this.video.srcObject = null;
-    this.video.muted = true;
+    if (this.earlyWindow) this.earlyWindow.length = 0;
+    this.earlyWindowBytes = 0;
+    for (const track of this.stream?.getTracks() ?? []) track.stop();
+    // The element is shared by consecutive sessions. Cleanup may only detach
+    // the stream that belongs to this ending session.
+    if (this.stream != null && this.video.srcObject === this.stream) {
+      this.video.srcObject = null;
+      this.video.muted = true;
+    }
     this.events.end(message, reason);
   }
 }

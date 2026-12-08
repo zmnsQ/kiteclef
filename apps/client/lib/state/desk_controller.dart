@@ -1,6 +1,7 @@
 import '../rpc/native_media.dart';
 import 'device_names.dart';
 import 'desk_notice.dart';
+import 'session_diagnostics.dart';
 
 export 'desk_notice.dart';
 
@@ -33,14 +34,19 @@ const capabilityLabels = {
   'ports': '端口映射',
   'seamless': '融合桌面',
   'terminal': '远程终端',
+  'usb': '外设与 USB/IP',
 };
 const capabilityScopes = <String, Set<String>>{
   'files': {'file.read', 'file.write'},
   'ports': {'ports'},
   'terminal': {'terminal'},
-  'seamless': {'seamless'},
+  // Ask for optional input, but let the host's existing authorization decide.
+  // The dedicated session still only exposes the window protocol.
+  'seamless': {'seamless', 'input'},
+  'usb': {'usb'},
 };
 const scopeNames = {
+  'usb': '外设与 USB/IP',
   'ports': '端口映射',
   'terminal': '远程终端',
   'seamless': '融合桌面',
@@ -63,6 +69,7 @@ const _disconnectMessages = {
   'user': '远程连接已结束',
   'peer offline': '对方设备已离线',
   'peer closed or declined': '对方已结束或拒绝连接',
+  'occupied': '对方设备正在被另一台设备控制。当前连接未被断开。',
   'incoming disabled': '本机已关闭被控访问',
   'expired': '访问请求已过期',
   'transport': '网络连接已中断',
@@ -148,7 +155,63 @@ class DeskController extends ChangeNotifier {
   final NodeConfig config;
   final _tools = <(String, String), _ToolDesk>{};
   final _early = <String, List<NodeEvent>>{};
-  List<DeskController> get toolSessions => List.unmodifiable(_tools.values);
+  static const _viewerKind = 'desktop-viewer-workspace';
+  List<DeskController> get toolSessions => List.unmodifiable(
+    _tools.values.where((desk) => desk.kind != _viewerKind),
+  );
+  List<DeskController> get viewerWorkspaces => List.unmodifiable(
+    _tools.values.where((desk) => desk.kind == _viewerKind),
+  );
+
+  // The operating-system clipboard is shared by all views. Keep implicit
+  // mirroring off whenever another peer's workspace is active; explicit
+  // clipboard commands still target the selected signed session.
+  bool get clipboardAutoIsolated {
+    final root = this is _ToolDesk ? (this as _ToolDesk).owner : this;
+    final live = [
+      root,
+      ...root.viewerWorkspaces,
+    ].where((desk) => desk.ready || desk.connecting || desk.sid != null);
+    return live.length <= 1;
+  }
+
+  /// Keep the primary native renderer where it is. Additional devices get
+  /// independent, explicitly preview-only workspaces on the authenticated node.
+  DeskController viewerWorkspace(String peer) {
+    if (!signedIn || peer.isEmpty) {
+      throw const RpcFailure('FORBIDDEN', '此账号无法打开远程会话');
+    }
+    if (isSessionHost || invite != null) {
+      throw const RpcFailure('CONFLICT', '请先结束本机共享或处理访问请求');
+    }
+    final key = (peer, _viewerKind);
+    if (_tools[key] case final existing?) {
+      existing.syncOwner();
+      return existing;
+    }
+    if ((!ready && !connecting && invite == null) || this.peer == peer) {
+      return this;
+    }
+    final max = identity?['desktop_viewers_max'];
+    if (max is! int || max <= 1) {
+      throw const RpcFailure('CONFLICT', '当前节点不支持同时连接多台设备，请更新客户端');
+    }
+    final active =
+        viewerWorkspaces.where((desk) => desk._hasVisit).length +
+        (!isSessionHost && (ready || connecting) ? 1 : 0);
+    if (active >= max.clamp(1, 4)) {
+      throw const RpcFailure('CONFLICT', '远程会话已达上限，请先关闭一条连接');
+    }
+    // Keep dormant workspace instances bounded and isolate late callbacks by
+    // identity rather than reviving a disposed controller.
+    if (_tools.length >= 16) {
+      final idle = _tools.entries.where((e) => !e.value._hasVisit).firstOrNull;
+      if (idle == null) throw const RpcFailure('CONFLICT', '活动工作区已达上限');
+      _tools.remove(idle.key)?.dispose();
+    }
+    return _tools.putIfAbsent(key, () => _ToolDesk(this, peer, _viewerKind))
+      ..syncOwner();
+  }
 
   DeskController deviceTool(String peer, String capability) {
     if (!signedIn ||
@@ -783,6 +846,20 @@ class DeskController extends ChangeNotifier {
       _tools.values.any((t) => t._hasVisit);
   String? sessionRole, sessionCapability;
   int sessionAttempt = 0;
+  bool get toolWindowAlive => !_disposed && authenticated;
+  (int, String, String, String)? _toolEnd;
+
+  /// A prior window must not show a later device or tool's exit reason.
+  String? toolEndMessage(int attempt, String device, String capability) {
+    final ended = _toolEnd;
+    return ended != null &&
+            ended.$1 == attempt &&
+            ended.$2 == device &&
+            ended.$3 == capability
+        ? ended.$4
+        : null;
+  }
+
   String? viewingPlatform;
   bool get viewingMobile => isMobileShareHost(viewingPlatform);
   Timer? _projectionDeadline;
@@ -838,7 +915,10 @@ class DeskController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  Future<void> Function(String)? _handoffPrompt;
+
   void _resetSession() {
+    _handoffPrompt = null;
     _projectionDeadline?.cancel();
     _projectionDeadline = null;
     viewingPlatform = null;
@@ -1411,13 +1491,52 @@ class DeskController extends ChangeNotifier {
     changed();
   }
 
+  final _sessionTrace = SessionDiagnostics.local;
+  int _nextTraceSample = 0;
+  int _nextSeamlessSample = 0;
+
+  void _recordSession(SessionTrace event, {Object? reason, Object? rtt, int? elapsed}) {
+    _sessionTrace.add(
+      event, attempt: sessionAttempt, host: isSessionHost,
+      fusion: sessionCapability == 'seamless', input: scopes.contains('input'),
+      wasReady: ready, elapsed: elapsed, reason: reason, rtt: rtt,
+    );
+  }
+
   Future<Obj> call(String m, [Obj p = const {}]) {
     final node = _node;
     if (m == 'assist.create' && guestReconnecting) {
       return Future.error(const RpcFailure('OFFLINE', '协助服务正在重连'));
     }
     if (node == null) return Future.error(const RpcFailure('CLOSED', '请先登录节点'));
-    return node.call(m, p);
+    if (m != 'seamless.status' && m != 'seamless.window.attach' &&
+        m != 'seamless.local.list') {
+      return node.call(m, p);
+    }
+    return _traceSeamlessRpc(node, m, p);
+  }
+
+  Future<Obj> _traceSeamlessRpc(NodeTransport node, String method, Obj p) async {
+    final start = _sessionTrace.elapsedMs();
+    final attempt = sessionAttempt, host = isSessionHost;
+    final input = scopes.contains('input');
+    Object? failure;
+    try {
+      return await node.call(method, p);
+    } catch (e) {
+      failure = e is RpcFailure ? e.code : 'other';
+      rethrow;
+    } finally {
+      final now = _sessionTrace.elapsedMs();
+      if (failure != null || method == 'seamless.window.attach' ||
+          now >= _nextSeamlessSample) {
+        _nextSeamlessSample = now + 2000;
+        _sessionTrace.add(
+          SessionTrace.seamlessRpc, attempt: attempt, host: host, fusion: true,
+          input: input, elapsed: now - start, reason: failure,
+        );
+      }
+    }
   }
 
   Future<Obj> active(String m, [Obj p = const {}]) {
@@ -1438,11 +1557,45 @@ class DeskController extends ChangeNotifier {
     String? grantId,
     String? capability,
     String? platform,
+    Future<bool> Function()? confirmHandoff,
+    Future<void> Function()? onHandoffStarted,
+  }) => _connect(
+    null,
+    device: device,
+    key: key,
+    grants: grants,
+    mode: mode,
+    fallback: fallback,
+    approval: approval,
+    grantId: grantId,
+    capability: capability,
+    platform: platform,
+    confirmHandoff: confirmHandoff,
+    onHandoffStarted: onHandoffStarted,
+  );
+
+  Future<void> _connect(
+    Obj? verifiedInvitation, {
+    required String device,
+    String? key,
+    required Set<String> grants,
+    required String mode,
+    required bool fallback,
+    String? approval,
+    String? grantId,
+    String? capability,
+    String? platform,
+    Future<bool> Function()? confirmHandoff,
+    Future<void> Function()? onHandoffStarted,
+    String? handoffNonce,
   }) async {
+    final pending = verifiedInvitation ?? invite;
     if (!signedIn && approval == null) {
       throw const RpcFailure('UNAUTHENTICATED', '请先登录再发起远控');
     }
-    if (connecting || ready || (invite != null && approval == null)) {
+    if (connecting ||
+        ready ||
+        (invite != null && (approval == null || verifiedInvitation != null))) {
       throw const RpcFailure('CONFLICT', '请先完成当前连接或审批');
     }
     final targetPlatform =
@@ -1462,7 +1615,7 @@ class DeskController extends ChangeNotifier {
         config.bidirectional &&
         (!allowIncoming ||
             _incomingIntent == false ||
-            invite?['sid'] != approval)) {
+            pending?['sid'] != approval)) {
       throw const RpcFailure('FORBIDDEN', '此访问请求已失效');
     }
     final epoch = _epoch;
@@ -1470,11 +1623,43 @@ class DeskController extends ChangeNotifier {
     sessionRole = expectedRole;
     sessionCapability =
         capability ??
-        (approval != null ? (invite?['capability'] as String?) : null);
+        (approval != null ? (pending?['capability'] as String?) : null);
     final attempt = ++sessionAttempt;
+    final offerHandoff = approval == null && grantId == null &&
+        capability == null && !mobile && requested.contains('input') &&
+        (confirmHandoff != null || handoffNonce != null);
+    if (offerHandoff && confirmHandoff != null && handoffNonce == null) {
+      final openTool = openToolOnConnect;
+      _handoffPrompt = (nonce) async {
+        final elapsed = Stopwatch()..start();
+        if (_epoch != epoch || sessionAttempt != attempt || !signedIn) return;
+        try {
+          if (!await confirmHandoff() ||
+              _epoch != epoch ||
+              sessionAttempt != attempt ||
+              !signedIn ||
+              connecting ||
+              ready) {
+            return;
+          }
+          if (elapsed.elapsed >= const Duration(seconds: 25)) {
+            alert('接管确认已过期，请重新连接。', kind: NoticeKind.warning);
+            return;
+          }
+          openToolOnConnect = openTool;
+          await _connect(null, device: device, key: key, grants: requested,
+            mode: mode, fallback: fallback, platform: platform, handoffNonce: nonce);
+          await onHandoffStarted?.call();
+        } catch (e) {
+          if (e is! RpcFailure || e.code != 'CANCELLED') {
+            alert(userActionError(e), kind: NoticeKind.error);
+          }
+        }
+      };
+    }
     viewingPlatform = approval == null ? targetPlatform : null;
     if (approval != null) {
-      peerDisplayName = invite?['peer_name'] as String?;
+      peerDisplayName = pending?['peer_name'] as String?;
       inboundStarted = DateTime.now();
     }
     _pendingPeerKey =
@@ -1505,6 +1690,8 @@ class DeskController extends ChangeNotifier {
       });
     }
     changed();
+    final started = _sessionTrace.elapsedMs();
+    _recordSession(SessionTrace.connecting);
     try {
       final res = await call(approval == null ? 'connect' : 'approve', {
         'peer_id': device,
@@ -1515,6 +1702,9 @@ class DeskController extends ChangeNotifier {
         'allow_fallback': fallback,
         'sid': ?approval,
         'grant_id': ?grantId,
+        if (offerHandoff) 'desktop_handoff': true,
+        if (offerHandoff) 'handoff_nonce': ?handoffNonce,
+        if (this case _ToolDesk(isViewerWorkspace: true)) 'preview_only': true,
       });
       if (epoch != _epoch) return;
       if (attempt != sessionAttempt || (!connecting && !ready)) {
@@ -1532,6 +1722,7 @@ class DeskController extends ChangeNotifier {
       }
       sid = res['sid'] as String;
       invite = null;
+      _recordSession(SessionTrace.connectAccepted, elapsed: _sessionTrace.elapsedMs() - started);
       _claimPending(sid!);
     } catch (e) {
       if (epoch != _epoch ||
@@ -1539,6 +1730,10 @@ class DeskController extends ChangeNotifier {
           (!connecting && !ready)) {
         throw const RpcFailure('CANCELLED', '连接已取消');
       }
+      _recordSession(
+        SessionTrace.connectFailed, reason: e is RpcFailure ? e.code : 'other',
+        elapsed: _sessionTrace.elapsedMs() - started,
+      );
       _resetSession();
       if (e is RpcFailure && e.code == 'IDENTITY_MISMATCH') {
         throw const RpcFailure('IDENTITY_MISMATCH', '这台设备的身份已变化，连接已停止。');
@@ -1546,6 +1741,86 @@ class DeskController extends ChangeNotifier {
       rethrow;
     } finally {
       changed();
+    }
+  }
+
+  // A legacy tool-only invitation uses view as a transport marker. Older
+  // desktop nodes cannot guarantee that approving it won't start capture.
+  static bool _legacyToolOnly(Set<String> requested) =>
+      requested.length > 1 &&
+      requested.every(
+        const {
+          'view',
+          'terminal',
+          'seamless',
+          'file.read',
+          'file.write',
+          'clipboard.read',
+          'clipboard.write',
+        }.contains,
+      );
+
+  Future<void> _answerVerifiedAccountInvite(String id, Obj event) async {
+    final remote = event['peer_id'], key = event['peer_key'];
+    final raw = event['scopes'];
+    final tool = event['capability'];
+    final permitted = tool == null ? autoScopes : capabilityScopes[tool];
+    final asked = raw is List && raw.every((scope) => scope is String)
+        ? Set<String>.from(raw)
+        : <String>{};
+    final granted = permitted == null
+        ? <String>{}
+        : asked.intersection(permitted);
+    if (tool != null && !autoScopes.contains('input')) granted.remove('input');
+    final eligible =
+        remote is String &&
+        key is String &&
+        key.isNotEmpty &&
+        (tool == null
+            ? granted.contains('view') && !_legacyToolOnly(asked)
+            : accountCapabilities.contains(tool) &&
+                  permitted != null &&
+                  asked.every(permitted.contains) &&
+                  granted.isNotEmpty &&
+                  !(granted.length == 1 && granted.contains('input')));
+    try {
+      if (!eligible) {
+        await _declineVerifiedAccountInvite(id, event);
+        return;
+      }
+      await _connect(
+        event,
+        device: remote,
+        key: key,
+        grants: granted,
+        mode: 'builtin.rtc',
+        fallback: false,
+        approval: id,
+        capability: tool as String?,
+      );
+    } catch (_) {
+      // The node re-checks the identity, pairing, expiry and signed scopes on
+      // approve. A failed compatibility approval must never become a prompt.
+      try {
+        await _declineVerifiedAccountInvite(id, event);
+      } catch (_) {}
+      alert('同账号连接未能建立，请检查两端版本和本机访问设置。', kind: NoticeKind.error);
+      changed();
+    }
+  }
+
+  Future<void> _declineVerifiedAccountInvite(String id, Obj event) async {
+    // _dispatch() has already routed the verified event by peer and tool. A
+    // rejected request must not become the tool's current session or visible
+    // invite merely to pass the public RPC's current-session check.
+    final self = this;
+    if (self is _ToolDesk &&
+        event['peer_id'] == self.boundPeer &&
+        event['capability'] == self.kind &&
+        self.owner._tools[(self.boundPeer, self.kind)] == self) {
+      await self.owner.call('decline', {'sid': id});
+    } else {
+      await decline(id);
     }
   }
 
@@ -1561,7 +1836,7 @@ class DeskController extends ChangeNotifier {
   /// End screen sharing with this device in either desktop mode. Other peers
   /// and independent file, terminal and port-forwarding jobs keep their leases.
   Future<void> stopSharingWith(String device) async {
-    final sessions = [this, ...toolSessions]
+    final sessions = [this, ...toolSessions, ...viewerWorkspaces]
         .where(
           (s) =>
               s.peer == device &&
@@ -1701,16 +1976,18 @@ class DeskController extends ChangeNotifier {
         return;
       case 'node.exit':
       case 'signal.closed':
+        _recordSession(
+          e.method == 'node.exit' ? SessionTrace.nodeExited : SessionTrace.signalingLost,
+          reason: p['reason'],
+        );
         if (identity != null) {
           error = p['reason']?.toString() ?? '服务连接已中断';
           final recover = signedIn && _restoreEnabled && !_signingOut;
-          final attempt = _identityAttempt + 1;
           unawaited(
-            disconnectIdentity(keepError: true, recoverAccount: recover).then((
-              _,
-            ) {
-              if (recover && attempt == _identityAttempt) _retryRestore();
-            }),
+            _handleIdentityLoss(
+              recover: recover,
+              sessionsEnded: e.method == 'signal.closed',
+            ),
           );
         }
         return;
@@ -1755,16 +2032,36 @@ class DeskController extends ChangeNotifier {
             (config.bidirectional && p['role'] != 'host')) {
           return;
         }
+        final directAccount =
+            config.bidirectional &&
+            signedIn &&
+            p['same_account'] == true &&
+            p['grant_id'] == null;
+        if (directAccount && p['approval_policy'] == 'ask') {
+          // An older local node can emit Ask even for a verified account device.
+          unawaited(_answerVerifiedAccountInvite(id, p));
+          return;
+        }
+        if (directAccount &&
+            p['capability'] != null &&
+            p['approval_policy'] != 'auto') {
+          // Dedicated account tools never fall through to the assistance
+          // dialog. Missing or unsupported approval metadata isn't authority
+          // to proceed; reject the exact pending invite without broadening it.
+          _rememberClosed(id);
+          unawaited(
+            _declineVerifiedAccountInvite(id, p).catchError((Object _) {}),
+          );
+          alert('对方没有提供可验证的工具连接，请更新两端后重试。', kind: NoticeKind.error);
+          return;
+        }
         if (p['approval_policy'] == 'auto' && config.bidirectional) {
           final granted = p['granted_scopes'];
           final requested = p['scopes'];
           final tool = p['capability'];
           final toolScopes = capabilityScopes[tool];
           final eligible =
-              signedIn &&
-              p['same_account'] == true &&
-              p['grant_id'] == null &&
-              sameAccountApproval == 'auto' &&
+              directAccount &&
               p['peer_id'] is String &&
               granted is List &&
               requested is List &&
@@ -1776,7 +2073,9 @@ class DeskController extends ChangeNotifier {
                   : accountCapabilities.contains(tool) &&
                         toolScopes != null &&
                         granted.every(toolScopes.contains) &&
-                        requested.every(toolScopes.contains));
+                        requested.every(toolScopes.contains) &&
+                        (!granted.contains('input') ||
+                            autoScopes.contains('input')));
           if (!eligible) {
             _rememberClosed(id);
             unawaited(
@@ -1829,14 +2128,40 @@ class DeskController extends ChangeNotifier {
     sid = id;
     switch (e.method) {
       case 'session.closed':
+        _recordSession(SessionTrace.closed, reason: p['reason']);
         final expiredProjection =
             viewingMobile && !ready && p['reason'] == 'expired';
+        final usbUnavailable =
+            sessionCapability == 'usb' &&
+            !ready &&
+            const {
+              'unsupported',
+              'peer closed or declined',
+            }.contains(p['reason']);
+        final endedMessage = usbUnavailable
+            ? 'USB 工具不可用。请确认对端软件支持且已启用 USB 工具。'
+            : expiredProjection
+            ? '观看请求已过期。请打开手机上的筝序后重试，并留意系统共享提示。'
+            : _disconnectMessage(p);
+        if (!isSessionHost) {
+          if ((peer, sessionCapability) case (
+            final String device,
+            final String capability,
+          )) {
+            _toolEnd = (sessionAttempt, device, capability, endedMessage);
+          }
+        }
+        final prompt = !ready && !isSessionHost && p['reason'] == 'occupied'
+            ? _handoffPrompt : null;
+        final nonce = p['handoff_nonce'];
         _rememberClosed(id);
         _resetSession();
+        if (prompt != null && nonce is String) {
+          unawaited(prompt(nonce));
+          break;
+        }
         alert(
-          expiredProjection
-              ? '观看请求已过期。请打开手机上的筝序后重试，并留意系统共享提示。'
-              : _disconnectMessage(p),
+          endedMessage,
           kind: switch (p['reason']) {
             'user' || 'peer closed or declined' => NoticeKind.info,
             'ice_failed' ||
@@ -1870,7 +2195,10 @@ class DeskController extends ChangeNotifier {
         if (p['role'] != null && p['role'] != sessionRole) return;
         final degraded =
             !isSessionHost && p['reason'] == 'host_input_permission';
-        if (degraded) inputDegradedReason = 'host_input_permission';
+        if (degraded) {
+          _recordSession(SessionTrace.inputDegraded, reason: 'host_input_permission');
+          inputDegradedReason = 'host_input_permission';
+        }
         if (e.method == 'session.permissions.changed' && ready) {
           try {
             _effective(p);
@@ -1976,6 +2304,7 @@ class DeskController extends ChangeNotifier {
       case 'session.ready':
         _projectionDeadline?.cancel();
         if (p['capability'] != sessionCapability) {
+          _recordSession(SessionTrace.connectFailed, reason: 'capability_mismatch');
           unawaited(disconnect().catchError((_) {}));
           alert('会话用途与请求不一致，连接已停止。', kind: NoticeKind.error);
           return;
@@ -2028,10 +2357,16 @@ class DeskController extends ChangeNotifier {
         ready = true;
         connecting = false;
         path = _readPath(p['path']);
+        _recordSession(SessionTrace.ready, rtt: path['rtt_ms']);
         break;
       case 'session.stats':
         stats = {...p};
         if (p.containsKey('path')) path = _readPath(p['path']);
+        final now = _sessionTrace.elapsedMs();
+        if (now >= _nextTraceSample) {
+          _nextTraceSample = now + 2000;
+          _recordSession(SessionTrace.pathSample, rtt: path['rtt_ms']);
+        }
         break;
       case 'media.renderer':
         if (!ready || p['kind'] != 'video' || p['active'] is! bool) return;
@@ -2146,6 +2481,29 @@ class DeskController extends ChangeNotifier {
     }
   }
 
+  Future<void> _handleIdentityLoss({
+    required bool recover,
+    required bool sessionsEnded,
+  }) async {
+    final attempt = _identityAttempt + 1;
+    try {
+      await disconnectIdentity(keepError: true, recoverAccount: recover);
+    } catch (_) {
+      if (_disposed || attempt != _identityAttempt) return;
+      // The node emits signal.closed only after ending all sessions and
+      // disabling incoming access. A pipe/protocol failure alone gives us
+      // no such confirmation when closing the old transport also fails.
+      if (!sessionsEnded) {
+        _recovery = AccountRecovery.idle;
+        _cachedAccountEmail = null;
+        error = '旧连接未能安全关闭，请重新启动客户端后登录。';
+        changed();
+        return;
+      }
+    }
+    if (recover && attempt == _identityAttempt) _retryRestore();
+  }
+
   // Transport shutdown preserves the account cache across sleep and process exit.
   Future<void> disconnectIdentity({
     bool keepError = false,
@@ -2184,10 +2542,13 @@ class DeskController extends ChangeNotifier {
     openToolOnConnect = null;
     if (!keepError) error = null;
     changed();
-    await Future.wait([cleanup, _detach(guest: wasGuest)]);
-    if (stamp == _epoch) {
-      busy = false;
-      changed();
+    try {
+      await Future.wait([cleanup, _detach(guest: wasGuest)]);
+    } finally {
+      if (stamp == _epoch) {
+        busy = false;
+        changed();
+      }
     }
   }
 

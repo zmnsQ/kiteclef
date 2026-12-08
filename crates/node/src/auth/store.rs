@@ -22,6 +22,11 @@ pub(super) struct Session {
     pub device_name: String,
     pub refresh_token: String,
     pub refresh_expires_at: Option<String>,
+    /// Identity of the in-flight rotation. Persisted before the request is
+    /// sent so a replay after a lost response (or a process restart) carries
+    /// the same idempotency key and retrieves the same server-side result.
+    #[serde(default)]
+    pub refresh_request_id: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Trust {

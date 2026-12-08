@@ -215,6 +215,46 @@ void main() {
     await t.pump();
   }
 
+  for (final accept in [false, true]) {
+    testWidgets('an occupied desktop retries only after confirmation: $accept', (t) async {
+      final (n, d) = await mount(t);
+      await t.tap(find.byKey(const Key('account-login')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('login')));
+      await t.pumpAndSettle();
+      await t.runAsync(() => Future<void>.delayed(Duration.zero));
+      await t.pumpAndSettle();
+      expect(d.signedIn, isTrue);
+      const nonce = '5ba51b08-e89e-45fc-baf0-24142bffd6f6';
+      final decision = Completer<bool>();
+      var prompts = 0;
+      await d.connect(device: FakeNode.peer, grants: {'view', 'input'},
+        mode: 'builtin.rtc', fallback: false, platform: 'macos',
+        confirmHandoff: () { prompts++; return decision.future; });
+      List<(String, Obj)> connecting() =>
+          n.calls.where((c) => c.$1 == 'connect').toList();
+      expect(connecting(), hasLength(1));
+      n.stream.add(const NodeEvent('session.closed', {
+        'sid': 'obsolete', 'generation': 1, 'role': 'viewer',
+        'reason': 'occupied', 'handoff_nonce': nonce,
+      }));
+      expect(prompts, 0);
+      n.stream.add(const NodeEvent('session.closed', {
+        'sid': 'session', 'generation': 1, 'role': 'viewer',
+        'reason': 'occupied', 'handoff_nonce': nonce,
+      }));
+      await t.pump();
+      expect(prompts, 1);
+      expect(connecting(), hasLength(1));
+      decision.complete(accept);
+      await t.pump();
+      expect(connecting(), hasLength(accept ? 2 : 1));
+      if (accept) expect(connecting().last.$2['handoff_nonce'], nonce);
+      expect(connecting().first.$2.containsKey('handoff_nonce'), isFalse);
+      await clean(t, d);
+    });
+  }
+
   testWidgets(
     'Local device is in the footer and both device toolbars keep only settings',
     (t) async {
@@ -318,6 +358,24 @@ void main() {
       );
       await t.pump();
       expect(find.text('LAN'), findsOneWidget);
+      const launcher = Key('session-open-controls');
+      const status = Key('session-passive-status');
+      const toggle = Key('session-toggle-status');
+      expect(find.byKey(status), findsOneWidget);
+      expect(find.byKey(const Key('disconnect')), findsNothing);
+      await t.tap(find.byKey(launcher));
+      await t.pump();
+      expect(find.byKey(const Key('disconnect')), findsOneWidget);
+      await t.tap(find.byKey(toggle));
+      await t.pump();
+      expect(find.byKey(status), findsNothing);
+      expect(find.byKey(launcher), findsOneWidget);
+      await t.tap(find.byKey(launcher));
+      await t.pump();
+      await t.tap(find.byKey(toggle));
+      await t.pump();
+      expect(find.byKey(status), findsOneWidget);
+      expect(find.byKey(const Key('disconnect')), findsNothing);
       await t.tap(find.text('正在接收画面'));
       await t.pump();
       expect(node.calls.where((p) => p.$1 == 'input.button'), isEmpty);
@@ -584,12 +642,12 @@ void main() {
       expect(d.autoScopes, {'view', 'audio', 'input'});
       await t.tap(find.byKey(const Key('nav-settings')));
       await t.pumpAndSettle();
-      await t.tap(find.byKey(const Key('incoming-approval-policy')));
-      await t.pumpAndSettle();
-      await t.tap(find.text('每次询问').last);
-      await t.pumpAndSettle();
+      expect(find.byKey(const Key('incoming-approval-policy')), findsNothing);
+      expect(find.text('同账号设备直接连接'), findsOneWidget);
+      // Simulate a saved legacy node preference; it must not veto a verified
+      // node-initiated same-account connection.
+      await d.setIncomingPolicy(approval: 'ask');
       expect(d.sameAccountApproval, 'ask');
-      await d.setIncomingPolicy(approval: 'auto');
       await d.setIncomingPolicy(scopes: {'view', 'input'});
       final request = {
         'sid': 'auto-session',
@@ -679,6 +737,203 @@ void main() {
       await clean(t, d);
     },
   );
+
+  test(
+    'legacy node asks auto-approve only verified same-account allowed scopes',
+    () async {
+      final node = FakeNode()..approval = 'ask';
+      final d = DeskController(
+        initial: NodeConfig(bidirectional: true),
+        starter: (_) async => node,
+      );
+      addTearDown(d.dispose);
+      await d.login();
+      node.stream.add(
+        const NodeEvent('session.invited', {
+          'sid': 'old-same-account',
+          'role': 'host',
+          'peer_id': FakeNode.peer,
+          'peer_key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          'same_account': true,
+          'approval_policy': 'ask',
+          'scopes': ['view', 'input', 'file.write'],
+        }),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(d.invite, isNull);
+      expect(d.sid, 'old-same-account');
+      final approval = node.calls.singleWhere((c) => c.$1 == 'approve').$2;
+      expect((approval['scopes'] as List).toSet(), {'view', 'input'});
+    },
+  );
+
+  testWidgets(
+    'a verified same-account seamless invite never opens the approval dialog',
+    (t) async {
+      final (node, d) = await mount(t);
+      await t.tap(find.byKey(const Key('account-login')));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const Key('login')));
+      await t.pumpAndSettle();
+      await t.runAsync(() => Future<void>.delayed(Duration.zero));
+      await t.pumpAndSettle();
+      await d.setIncomingPolicy(scopes: {'view'});
+      node.stream.add(
+        const NodeEvent('session.invited', {
+          'sid': 'account-window-only',
+          'generation': 1,
+          'role': 'host',
+          'peer_id': FakeNode.peer,
+          'peer_key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          'same_account': true,
+          'approval_policy': 'ask',
+          'capability': 'seamless',
+          'scopes': ['seamless', 'input'],
+        }),
+      );
+      await t.pumpAndSettle();
+      final tool = d.deviceTool(FakeNode.peer, 'seamless');
+      expect(d.invite, isNull);
+      expect(tool.invite, isNull);
+      expect(find.byType(PairDialog), findsNothing);
+      final approval = node.calls.singleWhere((c) => c.$1 == 'approve').$2;
+      expect(approval['sid'], 'account-window-only');
+      expect(approval['scopes'], ['seamless']);
+      await clean(t, d);
+    },
+  );
+
+  test('missing dedicated account approval metadata does not prompt or grant access', () async {
+    final node = FakeNode();
+    final d = DeskController(
+      initial: NodeConfig(bidirectional: true),
+      starter: (_) async => node,
+    );
+    addTearDown(d.dispose);
+    await d.login();
+    node.stream.add(
+      const NodeEvent('session.invited', {
+        'sid': 'unknown-tool-approval',
+        'generation': 1,
+        'role': 'host',
+        'peer_id': FakeNode.peer,
+        'peer_key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+        'same_account': true,
+        'capability': 'seamless',
+        'scopes': ['seamless', 'input'],
+      }),
+    );
+    await Future<void>.delayed(Duration.zero);
+    final tool = d.deviceTool(FakeNode.peer, 'seamless');
+    expect(tool.invite, isNull);
+    expect(tool.sid, isNull);
+    expect(node.calls.where((c) => c.$1 == 'approve'), isEmpty);
+    expect(node.calls.where((c) => c.$1 == 'decline').single.$2, {
+      'sid': 'unknown-tool-approval',
+    });
+  });
+
+  test(
+    'tool window preserves only the matching session close reason',
+    () async {
+      final node = FakeNode();
+      final d = DeskController(
+        initial: NodeConfig(bidirectional: true),
+        starter: (_) async => node,
+      );
+      addTearDown(d.dispose);
+      await d.login();
+      final tool = d.deviceTool(FakeNode.peer, 'seamless');
+      await tool.connect(
+        device: FakeNode.peer,
+        grants: {'seamless', 'input'},
+        platform: 'macos',
+        mode: 'builtin.rtc',
+        fallback: false,
+        capability: 'seamless',
+      );
+      final attempt = tool.sessionAttempt;
+      node.stream.add(
+        const NodeEvent('session.closed', {
+          'sid': 'session',
+          'generation': 1,
+          'role': 'viewer',
+          'reason': 'peer offline',
+          'detail': 'secret do not display',
+        }),
+      );
+      expect(tool.sid, isNull);
+      expect(
+        tool.toolEndMessage(attempt, FakeNode.peer, 'seamless'),
+        '对方设备已离线',
+      );
+      expect(
+        tool.toolEndMessage(attempt + 1, FakeNode.peer, 'seamless'),
+        isNull,
+      );
+      expect(tool.toolEndMessage(attempt, FakeNode.peer, 'terminal'), isNull);
+      expect(tool.toolEndMessage(attempt, FakeNode.local, 'seamless'), isNull);
+      expect(d.toolEndMessage(attempt, FakeNode.peer, 'seamless'), isNull);
+    },
+  );
+
+  test('dedicated terminal is direct but a legacy capture-shaped request is not upgraded', () async {
+    final node = FakeNode()..approval = 'ask';
+    final d = DeskController(
+      initial: NodeConfig(bidirectional: true),
+      starter: (_) async => node,
+    );
+    addTearDown(d.dispose);
+    await d.login();
+    const request = {
+      'role': 'host',
+      'peer_id': FakeNode.peer,
+      'peer_key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+      'same_account': true,
+      'approval_policy': 'ask',
+    };
+    node.stream.add(
+      const NodeEvent('session.invited', {
+        'sid': 'terminal-off',
+        'capability': 'terminal',
+        'scopes': ['terminal'],
+        ...request,
+      }),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(d.invite, isNull);
+    expect(node.calls.where((c) => c.$1 == 'approve'), isEmpty);
+    expect(node.calls.last.$1, 'decline');
+    expect(node.calls.last.$2, {'sid': 'terminal-off'});
+    await d.setIncomingPolicy(
+      capabilities: {...d.accountCapabilities, 'terminal'},
+    );
+    node.stream.add(
+      const NodeEvent('session.invited', {
+        'sid': 'terminal-legacy',
+        'scopes': ['view', 'terminal'],
+        ...request,
+      }),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(d.invite, isNull);
+    expect(node.calls.where((c) => c.$1 == 'approve'), isEmpty);
+    expect(node.calls.last.$1, 'decline');
+    node.stream.add(
+      const NodeEvent('session.invited', {
+        'sid': 'terminal-on',
+        'capability': 'terminal',
+        'scopes': ['terminal'],
+        ...request,
+      }),
+    );
+    await Future<void>.delayed(Duration.zero);
+    final terminal = d.deviceTool(FakeNode.peer, 'terminal');
+    expect(terminal.invite, isNull);
+    expect(terminal.sid, 'terminal-on');
+    final approval = node.calls.singleWhere((c) => c.$1 == 'approve').$2;
+    expect((approval['scopes'] as List).toSet(), {'terminal'});
+  });
 
   test('pinned device mismatch is blocked across login and forgetting requires the exact stored key', () async {
     final store = {FakeNode.peer: 'A' * 43};

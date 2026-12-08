@@ -5,6 +5,7 @@ import 'package:remote_mobile/main.dart';
 import 'package:remote_mobile/core/native/native_bridge.dart';
 import 'package:remote_mobile/core/protocol/mobile_client.dart';
 import 'package:remote_mobile/shell/account.dart';
+import 'package:remote_mobile/shell/android_glass.dart';
 import 'package:remote_mobile/shell/devices.dart';
 
 class LoginFixture extends Account {
@@ -110,7 +111,10 @@ void main() {
       expect(find.text('观看屏幕'), findsOneWidget);
       expect(find.text('远程控制'), findsNothing);
       expect(find.text('终端'), findsNothing);
-      await tester.tap(find.byTooltip('更多共享方式'));
+      final moreActions = find.byTooltip(
+        androidGlassEnabled ? '更多操作' : '更多共享方式',
+      );
+      await tester.tap(moreActions);
       await tester.pumpAndSettle();
       expect(find.text('请求文件传输'), findsOneWidget);
       expect(find.text('请求共享剪贴板'), findsOneWidget);
@@ -118,12 +122,16 @@ void main() {
       await tester.pumpAndSettle();
       await show('ios', 'offline');
       expect(find.text('唤醒设备'), findsNothing);
-      expect(find.byTooltip('更多共享方式'), findsNothing);
+      expect(moreActions, findsNothing);
       await show('unknown', 'online');
       expect(find.text('远程控制'), findsNothing);
-      expect(find.byTooltip('更多共享方式'), findsNothing);
+      expect(moreActions, findsNothing);
       await show('windows', 'online');
       expect(find.text('远程控制'), findsOneWidget);
+      if (androidGlassEnabled) {
+        await tester.tap(moreActions);
+        await tester.pumpAndSettle();
+      }
       expect(find.text('终端'), findsOneWidget);
     },
   );
@@ -252,10 +260,21 @@ void main() {
       await tester.pumpAndSettle();
       expect(a.server, 'https://test.invalid');
       expect(find.text('剪辑工作站'), findsOneWidget);
-      expect(find.byType(NavigationDestination), findsNWidgets(3));
+      if (androidGlassEnabled) {
+        expect(
+          find.byKey(const Key('android-glass-navigation')),
+          findsOneWidget,
+        );
+      } else {
+        expect(find.byType(NavigationDestination), findsNWidgets(3));
+      }
       await tester.tap(find.text('远程控制'));
       await tester.pumpAndSettle();
       expect(a.invited, '剪辑工作站');
+      if (androidGlassEnabled) {
+        await tester.tap(find.byTooltip('更多操作'));
+        await tester.pumpAndSettle();
+      }
       await tester.tap(find.text('终端'));
       await tester.pumpAndSettle();
       expect(a.terminalPeer, '剪辑工作站');
@@ -268,7 +287,7 @@ void main() {
       expect(find.text('外设'), findsNothing);
       await tester.tap(find.text('我的'));
       await tester.pumpAndSettle();
-      expect(find.text('本机屏幕共享'), findsOneWidget);
+      expect(find.text('接收连接'), findsOneWidget);
       expect(find.text('操控练习与键位编辑'), findsNothing);
       expect(find.textContaining('00000000-'), findsNothing);
       await tester.pumpWidget(const SizedBox());

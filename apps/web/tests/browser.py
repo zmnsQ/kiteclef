@@ -19,7 +19,7 @@ import m3
 from home import check_home
 
 
-def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots):
+def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots, remote_windows):
     subprocess.run(
         ["go", "build", "-o", str(work / "control"), "./cmd/control"],
         cwd=ROOT / "services/control",
@@ -217,7 +217,12 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
 
     page.locator("#install").wait_for()
     login(email)
-    page.locator(".device button").wait_for()
+    page.locator(".device .connect-device").wait_for()
+    assert page.locator(".device .device-actions button").all_text_contents() == ["连接"]
+    for selector in ("#applicationPicker", "#applicationPreview", "#applicationControls"):
+        assert page.locator(selector).count() == 0
+    for selector in ("#video", "#keyboard", "#fullscreen", "#detachWindow", "#pictureWindow"):
+        assert page.locator(selector).count() == 1
     # A separate browser profile owns a different signing key. Neither the live
     # browser nor its offline record belongs in this account's host directory.
     other = browser.new_context(**pw.devices["iPhone 13"], ignore_https_errors=True)
@@ -243,7 +248,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
         page.screenshot(path=ROOT / "apps/web/docs/devices.png")
     page.locator("#dismiss").click()
     assert not page.locator("#install").is_visible()
-    page.locator(".device button").click()
+    page.locator(".device .connect-device").click()
     approve(["view", "input", "audio"])
     wait_js(
         "['path','encode','network','decode','fps','size'].every(k=>document.querySelector('#hud-'+k).textContent!=='—')",
@@ -345,6 +350,39 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
         "Browser HUD:", page.locator("#hud").inner_text().replace("\n", " "), flush=True
     )
     tools(False)
+    if remote_windows:
+        page.evaluate("""() => {
+          globalThis.testOriginalVideo = document.querySelector('#video');
+          globalThis.testOriginalStream = testOriginalVideo.srcObject;
+          globalThis.testOriginalPeer = testPeer;
+        }""")
+        if engine == "chromium":
+            tools(True)
+            with page.expect_popup() as popup_info:
+                page.locator("#detachWindow").tap()
+            popup = popup_info.value
+            assert popup.url == "about:blank"
+            popup.locator("#returnWindow").wait_for()
+            popup.locator("#video").wait_for()
+            popup.locator("#video").tap()
+            host.event("input.absolute")
+            host.event("input.state", lambda p: p["state"]["buttons"] == ["left"])
+            popup.locator("#video").press("z")
+            host.event("input.state", lambda p: p["state"]["keys"] == [29])
+            assert page.locator("#detachedSession").is_visible()
+            assert page.evaluate("testOriginalVideo.srcObject === testOriginalStream && testOriginalPeer === testPeer")
+            popup.close()
+            wait_js("document.querySelector('#video') === testOriginalVideo")
+            assert not page.locator("#detachedSession").is_visible()
+            assert page.evaluate("testOriginalVideo.srcObject === testOriginalStream && testOriginalPeer === testPeer")
+        # Safari's no-PiP/blocked-popup fallback stays interactive without reconnecting.
+        page.evaluate("window.open = () => null")
+        tools(True)
+        page.locator("#detachWindow").tap()
+        wait_js("document.querySelector('#remote').classList.contains('immersive')")
+        assert page.evaluate("testOriginalVideo.srcObject === testOriginalStream && testOriginalPeer === testPeer")
+        assert "本页全屏" in page.locator("#remoteNotice").inner_text()
+
     page.set_viewport_size({"width": 844, "height": 390})
     assert_stage()
     assert page.evaluate(
@@ -394,7 +432,7 @@ def run(stack, work, screenshots, engine, legacy, force_relay, home_screenshots)
             for p in cached
         )
     )
-    page.locator(".device button").click()
+    page.locator(".device .connect-device").click()
     host.event("session.invited")
     m3.close_process(host.proc)
     page.locator("#home").wait_for(timeout=10000)
@@ -424,6 +462,7 @@ if __name__ == "__main__":
     parser.add_argument("--relay-host", action="store_true")
     parser.add_argument("--home-screenshots", action="store_true")
     parser.add_argument("--screenshots", action="store_true")
+    parser.add_argument("--remote-windows", action="store_true")
     parser.add_argument("--engine", choices=["chromium", "webkit"], default="chromium")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -435,4 +474,5 @@ if __name__ == "__main__":
             args.legacy_ed25519,
             args.relay_host,
             args.home_screenshots,
+            args.remote_windows,
         )

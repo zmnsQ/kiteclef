@@ -259,7 +259,10 @@ void main() {
     await choose('ports', 'ports', {'ports'});
     await t.tap(find.byTooltip('更多设备功能'));
     await t.pumpAndSettle();
-    await choose('usb', 'usb', {'view'});
+    await choose('usb', 'usb', {'usb'});
+    expect(d.attempts.last['capability'], 'usb');
+    expect(d.openToolOnConnect, isNull);
+    expect(d.sid, isNull);
     await t.tap(find.byTooltip('更多设备功能'));
     await t.pumpAndSettle();
     await choose('avinput', 'avinput', {'view', 'audio', 'input'});
