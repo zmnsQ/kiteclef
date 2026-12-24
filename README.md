@@ -15,6 +15,7 @@
 | 麦克风、手柄与双向 USB | 麦克风和手柄逐场授权，支持 Opus 音频、手柄槽位与反向震动。USB/IP 导出、导入依赖两端驱动。macOS 当前可枚举 USB 设备，iOS 的公开接口限制通用挂载。物理外设的适配范围见平台说明。[节点扩展](crates/node/README.md) · [Windows 驱动](deploy/windows/README.md) |
 | 持久终端 | 多标签使用 Unix PTY 或 Windows ConPTY。主机进程持有会话期间，客户端可断开并按字节游标恢复输出。须取得独立的 `terminal` 授权并协商 `rd.term.v1`。[终端实现与接入状态](crates/terminal/README.md) · [移动端终端](apps/mobile/README.md) |
 | 融合桌面 | macOS 与 Windows 原生模块可采集单个远端窗口并将其呈现在本地独立窗口。已验证的本机采集、绘制与生命周期，以及跨网络接入的条件，见[融合桌面验证记录](crates/seamless/README.md)。 |
+| RIV 实验性支持 | 0.3.5 发布包集成 [sqlpxc/riv](https://github.com/sqlpxc/riv)。桌面融合窗口可传输无损更新，整桌面支持 H.264 记录，Android 可接收。默认关闭，见[启用方法与限制](docs/riv.md)。 |
 
 ## 在两台设备上连接
 
